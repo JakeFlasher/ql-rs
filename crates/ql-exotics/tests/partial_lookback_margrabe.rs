@@ -19,6 +19,131 @@ fn assert_rel_close(got: f64, expected: f64, rel_tol: f64, abs_tol: f64, label: 
 }
 
 #[test]
+fn narrow_fixed_lookback_keeps_the_skew_normal_delta_and_density() {
+    fn price<T: Real>(spot: T, vol: T, t1: T, option_type: OptionType) -> T {
+        price_continuous_partial_fixed_lookback(&ContinuousPartialFixedLookbackSpec {
+            option_type,
+            spot,
+            strike: T::one(),
+            lookback_start: t1,
+            expiry: T::one(),
+            rate: T::zero(),
+            div_yield: T::zero(),
+            vol,
+        })
+        .unwrap()
+    }
+    for option_type in [OptionType::Call, OptionType::Put] {
+        let sign = if option_type.is_call() { 1. } else { -1. };
+        for sigma in [1e-16, 1e-100, 1e-180] {
+            let x = Dual2::<3>::variable;
+            let p = price(x(1., 0), x(sigma, 1), x(0.75, 2), option_type);
+            let density = 1. / std::f64::consts::TAU.sqrt();
+            assert_rel_close(p.d1[0], sign * 2. / 3., 0., 1e-13, "ATM delta");
+            assert_rel_close(p.d2[0][0] * sigma, density, 0., 1e-13, "ATM gamma");
+            assert_rel_close(p.d1[1], 1.5 * density, 0., 1e-13, "ATM vega");
+            assert_rel_close(p.d1[2] / sigma, -density, 0., 1e-13, "start");
+            // Integrating (M²−tau) 1{M>0} against the joint density of
+            // the maximum on [3/4,1] and the time when it is reached.
+            let volga = sign * (7. / 48. + 3_f64.sqrt() / (8. * std::f64::consts::PI));
+            assert_rel_close(p.d2[1][1], volga, 0., 1e-12, "ATM curvature");
+            let _guard = TapeScope::guard_with_capacity(131072);
+            let s = TapeScope::with_active(|t| t.input(sigma));
+            let out = price(TapeVar::one(), s, TapeVar::from_f64(0.75), option_type);
+            assert_rel_close(
+                TapeScope::gradient_from(out).gradient(s),
+                p.d1[1],
+                0.,
+                1e-13,
+                "reverse vega",
+            );
+        }
+    }
+}
+
+#[test]
+fn positive_monitoring_windows_do_not_disappear_when_the_clock_changes() {
+    for option_type in [OptionType::Call, OptionType::Put] {
+        let run = |t: f64| {
+            let v = 0.2 / t.sqrt();
+            let fixed =
+                price_continuous_partial_fixed_lookback(&ContinuousPartialFixedLookbackSpec {
+                    spot: 1.,
+                    strike: 1.,
+                    lookback_start: t * 0.25,
+                    expiry: t,
+                    rate: 0.,
+                    div_yield: 0.,
+                    vol: v,
+                    option_type,
+                })
+                .unwrap();
+            let floating = price_continuous_partial_floating_lookback(
+                &ContinuousPartialFloatingLookbackSpec {
+                    spot: 1.,
+                    minmax: 1.,
+                    lambda: 1.,
+                    lookback_end: t * 0.25,
+                    expiry: t,
+                    rate: 0.,
+                    div_yield: 0.,
+                    vol: v,
+                    option_type,
+                },
+            )
+            .unwrap();
+            [fixed, floating]
+        };
+        for (x, y) in run(1e-22).into_iter().zip(run(1.)) {
+            assert_rel_close(x, y, 1e-13, 1e-14, "clock");
+        }
+    }
+}
+
+#[test]
+fn narrow_partial_lookbacks_match_the_brownian_maximum_limit() {
+    // At vanishing volatility the maximum over [a,1] has law sqrt(a) Z
+    // + sqrt(1−a) |Y| for independent standard normals. Time reversal gives
+    // the floating result on [0,a].
+    for option_type in [OptionType::Call, OptionType::Put] {
+        for vol in [1e-12, 1e-16, 1e-30, 1e-180] {
+            for a in [0.125_f64, 0.5, 0.75] {
+                let fixed =
+                    price_continuous_partial_fixed_lookback(&ContinuousPartialFixedLookbackSpec {
+                        spot: 1.,
+                        strike: 1.,
+                        lookback_start: a,
+                        expiry: 1.,
+                        rate: 0.,
+                        div_yield: 0.,
+                        vol,
+                        option_type,
+                    })
+                    .unwrap();
+                let floating = price_continuous_partial_floating_lookback(
+                    &ContinuousPartialFloatingLookbackSpec {
+                        spot: 1.,
+                        minmax: 1.,
+                        lambda: 1.,
+                        lookback_end: a,
+                        expiry: 1.,
+                        rate: 0.,
+                        div_yield: 0.,
+                        vol,
+                        option_type,
+                    },
+                )
+                .unwrap();
+                for (p, w) in [(fixed, 1. - a), (floating, a)] {
+                    let expected = (1. + w.sqrt()) / std::f64::consts::TAU.sqrt();
+                    assert_rel_close(p / vol, expected, 1e-12, 1e-13, "Brownian limit");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn low_vol_partial_fixed_lookback_dual2_rate_and_div_smooth_across_cutoff() {
     let vol = 0.01_f64;
     let q0 = 0.02_f64;
@@ -375,7 +500,7 @@ fn low_vol_partial_floating_lookback_dual2_rate_and_div_smooth_across_cutoff() {
 }
 
 #[test]
-fn moderate_and_high_vol_partial_lookbacks_smooth_across_taylor_cutoff() {
+fn moderate_and_high_vol_partial_lookbacks_smooth_across_small_carry_cutoff() {
     let q0 = 0.03_f64;
     for &(vol, expiry, t1) in &[(0.20, 1.0, 0.35), (0.80, 2.0, 0.60), (2.0, 5.0, 1.5)] {
         for &x_pair in &[(-0.0251, -0.0249), (0.0249, 0.0251)] {
@@ -1238,7 +1363,7 @@ fn partial_floating_lookback_clamps_prior_extremum_consistently_with_spot() {
 }
 
 #[test]
-fn near_endpoint_partial_lookbacks_dual2_smooth_across_taylor_cutoff() {
+fn near_endpoint_partial_lookbacks_dual2_smooth_across_small_carry_cutoff() {
     let vol = 0.01_f64;
     let q0 = 0.02_f64;
     let expiry = 1.0_f64;
@@ -2592,7 +2717,7 @@ fn tiny_active_strike_spot_minmax_deep_asymptotic_ad() {
 }
 
 #[test]
-fn exp_bvn_jets_tiny_complement_smooth_dual2_across_cutoff() {
+fn bvn_slope_tiny_complement_smooth_dual2_across_cutoff() {
     // Valid finite-discount regime with c_u = sqrt(t1 / T) = 1e-12:
     // removing the complement <= 1e-12 step keeps Dual2 d2V/dr2 smooth across |x| = 0.025.
     let spot = 100.0_f64;
@@ -2822,5 +2947,585 @@ fn exp_bvn_jets_tiny_complement_smooth_dual2_across_cutoff() {
             1e-4,
             &format!("floating {option_type:?} d2V/drdt1"),
         );
+    }
+}
+
+fn turned_forward<T: Real>(peak: T, a: T, b: T) -> (Date, Date, Date, DatedEquityMarket<T>) {
+    let today = Date::from_ymd(2026, 1, 2).unwrap();
+    let middle = today.add_days(180);
+    let expiry = today.add_days(360);
+    let payment = expiry.add_days(5);
+    let market = DatedEquityMarket {
+        risk_free: EquityDiscountCurve::new(
+            today,
+            DayCounter::Act365Fixed,
+            vec![(expiry, T::one()), (payment, T::from_f64(0.97))],
+        )
+        .unwrap(),
+        carry: EquityDiscountCurve::from_log_discounts(
+            today,
+            DayCounter::Act360,
+            vec![(middle, peak), (expiry, T::zero())],
+        )
+        .unwrap(),
+        variance: EquityVarianceCurve::new(
+            today,
+            DayCounter::Act365Fixed,
+            vec![(middle, a * a), (expiry, a * a + b * b)],
+        )
+        .unwrap(),
+    };
+    (today, middle, expiry, market)
+}
+
+#[test]
+fn positive_variance_outside_the_window_keeps_the_monitored_forwards() {
+    for (side, f) in [(OptionType::Call, 1.1_f64), (OptionType::Put, 0.9)] {
+        let (today, middle, expiry, m) = turned_forward(f.ln(), 0.1, 0.);
+        let payment = expiry.add_days(5);
+        let fixed = DatedFixedLookbackOption::new(side, 100., expiry, payment)
+            .unwrap()
+            .with_monitoring_start(Some(middle))
+            .unwrap();
+        // After the first fixing no noise remains and the forward moves away
+        // from the best observed price, so the first fixing always wins.
+        let vanilla = ql_vol::black76_price(100. * f, 100., 0.1, 1., 0.97, side.is_call());
+        assert_rel_close(
+            fixed.price(today, 100., None, &m).unwrap(),
+            vanilla,
+            1e-14,
+            1e-14,
+            "fixed",
+        );
+        let (_, _, _, m) = turned_forward((2. - f).ln(), 0., 0.1);
+        let floating = DatedFloatingLookbackOption::new(side, expiry, payment)
+            .unwrap()
+            .with_monitoring_window(None, Some(middle))
+            .unwrap();
+        let vanilla = ql_vol::black76_price(100., 100. * (2. - f), 0.1, 1., 0.97, side.is_call());
+        assert_rel_close(
+            floating.price(today, 100., None, &m).unwrap(),
+            vanilla,
+            1e-14,
+            1e-14,
+            "floating",
+        );
+        let (_, _, _, variable) = turned_forward(f.ln(), 0.005_f64.sqrt(), 0.005_f64.sqrt());
+        let target = if side.is_call() {
+            12.871_825_518_754_82
+        } else {
+            12.141_048_732_190_71
+        };
+        // Integrate the conditional vanilla over the second-half log extremum.
+        assert_rel_close(
+            fixed.price(today, 100., None, &variable).unwrap(),
+            0.97 * target,
+            2e-14,
+            1e-14,
+            "two positive variances",
+        );
+    }
+}
+
+#[test]
+fn nonflat_reflection_prices_and_sensitivities_match_stock_conditioning() {
+    fn price<T: Real>(jump: T, a: T) -> (T, T) {
+        let c = T::from_f64;
+        let (asof, _, expiry, m) = turned_forward(jump, a, c(0.18));
+        let fx = DatedFixedLookbackOption::new(OptionType::Call, c(105.), expiry, expiry).unwrap();
+        let fl = DatedFloatingLookbackOption::new(OptionType::Put, expiry, expiry).unwrap();
+        (
+            fx.price(asof, c(100.), Some(c(105.)), &m).unwrap(),
+            fl.price(asof, c(100.), Some(c(105.)), &m).unwrap(),
+        )
+    }
+    let var = Dual2::<2>::variable;
+    let (a, b) = price(var(0.08, 0), var(0.11, 1));
+    // Independent stock-measure conditioning at the midpoint. Integrate
+    // the excess of the next maximum over the initial drawdown and apply
+    // high-precision central differences in the jump and first deviation.
+    let reference = [
+        17.572_555_399_267_484,
+        62.199_319_504_739_63,
+        44.424_981_976_051_47,
+        289.145_498_316_739_74,
+        -67.062_329_794_427_84,
+        403.538_491_864_780_6,
+    ];
+    for v in [a, b - 5.] {
+        let got = [v.val, v.d1[0], v.d1[1], v.d2[0][0], v.d2[0][1], v.d2[1][1]];
+        for (x, y) in got.into_iter().zip(reference) {
+            assert_rel_close(x, y, 1e-12, 1e-12, "stock-measure derivatives");
+        }
+    }
+    let guard = TapeScope::guard_with_hessian();
+    let [x, y] = TapeScope::with_active(|t| [t.input(0.08), t.input(0.11)]);
+    let out = price(x, y).0;
+    let (v, g, h) = guard.stop().unwrap().value_grad_and_hessian(&out, &[x, y]);
+    for (value, expected) in [v, g[0], g[1], h[0][0], h[0][1], h[1][1]]
+        .into_iter()
+        .zip(reference)
+    {
+        assert_rel_close(value, expected, 1e-12, 1e-11, "reverse");
+    }
+    let _guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.variable(0.08));
+    let out = price(
+        ql_ad::Jet1::<TapeVar>::constant(x),
+        ql_ad::Jet1::variable(TapeVar::from_f64(0.11)),
+    )
+    .0;
+    let mixed = TapeScope::gradient_from(out.dv).gradient(x);
+    assert_rel_close(mixed, reference[4], 1e-12, 1e-11, "forward over reverse");
+    assert!(TapeScope::with_active(|t| t.len()) < 1_000);
+}
+
+#[test]
+fn real_clock_splitting_at_a_zero_carry_knot_keeps_fractional_gamma() {
+    for (side, m) in [(OptionType::Call, 90.), (OptionType::Put, 110.)] {
+        let c = Dual2::<1>::from_value;
+        let (asof, _, expiry, market) =
+            turned_forward(c(0.), c(0.02_f64.sqrt()), c(0.02_f64.sqrt()));
+        let multiplier = Dual2::variable(1., 0);
+        let dated = DatedFloatingLookbackOption::new(side, expiry, expiry)
+            .unwrap()
+            .with_lambda(multiplier)
+            .unwrap();
+        let value = dated.price(asof, c(100.), Some(c(m)), &market).unwrap();
+        let flat =
+            price_continuous_partial_floating_lookback(&ContinuousPartialFloatingLookbackSpec {
+                option_type: side,
+                spot: c(100.),
+                minmax: c(m),
+                lambda: multiplier,
+                lookback_end: c(1.),
+                expiry: c(1.),
+                rate: c(0.),
+                div_yield: c(0.),
+                vol: c(0.2),
+            })
+            .unwrap();
+        assert_rel_close(value.val, flat.val, 2e-14, 1e-14, "redundant knot");
+        assert_rel_close(value.d1[0], flat.d1[0], 2e-14, 1e-14, "multiplier delta");
+        assert_rel_close(
+            value.d2[0][0],
+            flat.d2[0][0],
+            2e-14,
+            1e-14,
+            "multiplier gamma",
+        );
+    }
+}
+
+#[test]
+fn deterministic_discrete_monitoring_samples_log_forwards_at_the_fixings() {
+    let (today, _, end, m) = turned_forward(1.1_f64.ln(), 0., 0.);
+    let fixed = DatedFixedLookbackOption::new(OptionType::Call, 100., end, end).unwrap();
+    let floating = DatedFloatingLookbackOption::new(OptionType::Put, end, end).unwrap();
+    for n in [0, 1, 2, 3, 7, usize::MAX] {
+        let monitoring = ql_exotics::MonitoringFrequency::Discrete { observations: n };
+        let fraction = if n == 0 {
+            0.
+        } else {
+            (n / 2) as f64 * 2. / n as f64
+        };
+        let expected = 100. * (1.1_f64.powf(fraction) - 1.);
+        for pv in [
+            fixed
+                .with_monitoring(monitoring)
+                .price(today, 100., None, &m),
+            floating
+                .with_monitoring(monitoring)
+                .price(today, 100., None, &m),
+        ] {
+            assert_rel_close(pv.unwrap(), expected, 1e-14, 5e-14, "equally spaced");
+        }
+    }
+}
+
+#[test]
+fn sub_ulp_fractional_strike_survives_lock_in_and_settlement() {
+    let (today, mid, end, market) = turned_forward(0., 0., 1e-20);
+    for (side, mult) in [(OptionType::Call, 1.15_f64), (OptionType::Put, 0.95)] {
+        let price = 100.;
+        let ext = price / mult;
+        assert_eq!(mult * ext, price);
+        let gap = (-mult).mul_add(ext, price).abs();
+        assert!(gap > 1e-15);
+        let opt = DatedFloatingLookbackOption::new(side, end, end.add_days(5))
+            .unwrap()
+            .with_lambda(mult)
+            .unwrap()
+            .with_monitoring_window(None, Some(today))
+            .unwrap();
+        for date in [today, mid, end, end.add_days(1)] {
+            let df = market
+                .risk_free
+                .relative_discount(date, end.add_days(5))
+                .unwrap();
+            assert_rel_close(
+                opt.price(date, price, Some(ext), &market).unwrap(),
+                gap * df,
+                2e-14,
+                1e-30,
+                "locked",
+            );
+        }
+        let later = opt.with_monitoring_window(None, Some(mid)).unwrap();
+        assert_rel_close(
+            later.price(today, price, Some(ext), &market).unwrap(),
+            gap * 0.97,
+            2e-14,
+            1e-30,
+            "future lock",
+        );
+        let plain =
+            price_continuous_partial_floating_lookback(&ContinuousPartialFloatingLookbackSpec {
+                option_type: side,
+                spot: price,
+                minmax: ext,
+                lambda: mult,
+                lookback_end: 0.,
+                expiry: 1.,
+                rate: 0.,
+                div_yield: 0.,
+                vol: 1e-20,
+            })
+            .unwrap();
+        assert_rel_close(plain, gap, 2e-14, 1e-30, "initial lock");
+    }
+    let pay = end.add_days(5);
+    let fixed = DatedFixedLookbackOption::new(OptionType::Call, 100., end, pay).unwrap();
+    let date = end.add_days(1);
+    let df = market.risk_free.relative_discount(date, pay).unwrap();
+    assert_eq!(
+        fixed.price(date, 115., Some(110.), &market).unwrap(),
+        10. * df
+    );
+}
+
+#[test]
+fn partial_lookbacks_survive_unrepresentable_annual_variance() {
+    for maturity in [1e-310_f64, 1., 1e308] {
+        let c = Dual2::<1>::from_value;
+        let vol = Dual2::variable(0.2, 0) / maturity.sqrt();
+        let value = price_continuous_partial_fixed_lookback(&ContinuousPartialFixedLookbackSpec {
+            option_type: OptionType::Call,
+            spot: c(1.),
+            strike: c(1.),
+            lookback_start: c(maturity * 0.5),
+            expiry: c(maturity),
+            rate: c(0.01 / maturity),
+            div_yield: c(0.),
+            vol,
+        })
+        .unwrap();
+        let expected =
+            price_continuous_partial_fixed_lookback(&ContinuousPartialFixedLookbackSpec {
+                option_type: OptionType::Call,
+                spot: c(1.),
+                strike: c(1.),
+                lookback_start: c(0.5),
+                expiry: c(1.),
+                rate: c(0.01),
+                div_yield: c(0.),
+                vol: Dual2::variable(0.2, 0),
+            })
+            .unwrap();
+        for (x, y) in [
+            (value.val, expected.val),
+            (value.d1[0], expected.d1[0]),
+            (value.d2[0][0], expected.d2[0][0]),
+        ] {
+            assert_rel_close(x, y, 2e-12, 1e-12, "clock");
+        }
+    }
+    for sigma in [1e-160, 1e-200, 1e-310] {
+        let s = ql_exotics::price_floating_lookback_continuous(
+            1.,
+            0.8,
+            0.,
+            0.,
+            sigma,
+            1.,
+            OptionType::Call,
+        );
+        assert_eq!(s, 1. - 0.8);
+        let c = Dual2::<1>::from_value;
+        let fixed = price_continuous_partial_fixed_lookback(&ContinuousPartialFixedLookbackSpec {
+            option_type: OptionType::Call,
+            spot: c(1.),
+            strike: c(0.8),
+            lookback_start: c(0.5),
+            expiry: c(1.),
+            rate: c(0.),
+            div_yield: c(0.),
+            vol: Dual2::variable(sigma, 0),
+        })
+        .unwrap();
+        assert_eq!(fixed.val, 1. - 0.8);
+        assert_rel_close(
+            fixed.d1[0],
+            1. / std::f64::consts::PI.sqrt(),
+            1e-14,
+            1e-14,
+            "minimum-width vega",
+        );
+    }
+}
+
+#[test]
+fn discrete_reports_shift_the_threshold_only_between_observation_dates() {
+    use ql_exotics::*;
+    for count in [1, 12] {
+        let call = evaluate_conze_viswanathan_floating_and_fixed_lookback_extremum_option(
+            &ConzeViswanathanLookbackSpec {
+                spot_price_s0: 100.,
+                observed_running_minimum_s_min: 92.,
+                risk_free_rate_r: 0.03,
+                dividend_yield_q: 0.,
+                volatility_sigma: 0.2,
+                discrete_monitoring_steps_m: count as f64,
+                maturity_years_t: 1.,
+            },
+        );
+        let shift = if count == 1 {
+            0.
+        } else {
+            BGK_BETA * 0.2 / (count as f64).sqrt()
+        };
+        assert_rel_close(
+            call.continuity_adjusted_minimum_s_min,
+            92. * (-shift).exp(),
+            1e-14,
+            1e-14,
+            "shifted minimum",
+        );
+        for (sigma, extra) in [(0., 0.04), (0.2, 0.), (0.1, 0.03)] {
+            let put = evaluate_kou_petrella_euler_laplace_lookback_extrema(
+                &KouPetrellaEulerLaplaceLookbackSpec {
+                    spot_price_s0: 100.,
+                    realized_running_maximum_m0: 109.,
+                    risk_free_rate_r: 0.03,
+                    diffusive_volatility_sigma: sigma,
+                    jump_variance_contribution_nu_j: extra,
+                    discrete_monitoring_count_m: count as f64,
+                    maturity_years_t: 1.,
+                },
+            );
+            let expected = price_floating_lookback_discrete(
+                100.,
+                109.,
+                0.03,
+                0.,
+                0.2,
+                1.,
+                OptionType::Put,
+                count,
+            );
+            assert_rel_close(
+                put.kou_petrella_discrete_lookback_put_price,
+                expected,
+                1e-14,
+                1e-14,
+                "matched volatility",
+            );
+            assert_rel_close(
+                put.spitzer_laplace_shift_factor,
+                (-shift).exp(),
+                1e-14,
+                1e-14,
+                "deflator",
+            );
+            assert_rel_close(
+                put.effective_adjusted_running_maximum,
+                109. * shift.exp(),
+                1e-14,
+                1e-14,
+                "shifted maximum",
+            );
+        }
+    }
+}
+
+#[test]
+fn lognormal_maximum_keeps_both_tails_and_the_small_carry_limit() {
+    // At zero carry the reflected premium equals S v (phi(z) + z Phi(z))
+    // with z=d1. Both terms have finite cash values even when phi underflows.
+    let actual = ql_exotics::price_fixed_lookback_continuous(
+        1e80,
+        1e80,
+        2.440_601_977_624_500_6e83,
+        0.,
+        0.,
+        0.2,
+        1.,
+        OptionType::Call,
+    );
+    assert_rel_close(actual, 2.702_249_112_428_400_5e-253, 5e-13, 0., "39 sigma");
+    // With opposing drift the image weight itself can underflow.
+    // Use the drifted maximum law evaluated with 84 decimal digits.
+    for (side, k, q, v, target) in [
+        (
+            OptionType::Put,
+            9.999_600_007_999_894e199,
+            -0.1,
+            0.0001,
+            1.833_937_295_048_292_7e-155,
+        ),
+        (
+            OptionType::Call,
+            1.004_008_010_677_341_8e200,
+            0.04,
+            0.0006,
+            4.108_403_061_911_861e-192,
+        ),
+    ] {
+        let full = ql_exotics::price_fixed_lookback_continuous(1e200, 1e200, k, 0., q, v, 1., side);
+        assert_rel_close(full, target, 1e-12, 0., "image");
+    }
+    // Adaptive integration of the conditional Black delta against the
+    // maximum's survival function over the last 70% of the year.
+    let value = price_continuous_partial_fixed_lookback(&ContinuousPartialFixedLookbackSpec {
+        option_type: OptionType::Call,
+        spot: 1.,
+        strike: 0.740_818_220_681_717_9,
+        lookback_start: 0.3,
+        expiry: 1.,
+        rate: 0.146_249_857_309_554_37,
+        div_yield: 0.,
+        vol: 4.640_674_930_397_865,
+    })
+    .unwrap();
+    assert_rel_close(value, 8.817_224_500_189_18, 1e-14, 0., "high volatility");
+}
+
+#[test]
+fn leap_day_can_move_the_forward_before_variance_begins() {
+    // Risk-free discounting accrues on both days. The other clocks skip
+    // 29 February. The first-day high is certain before volatility starts.
+    let today = Date::from_ymd(2024, 2, 28).unwrap();
+    let expiry = today.add_days(2);
+    let market = DatedEquityMarket {
+        risk_free: EquityDiscountCurve::new(today, DayCounter::Act365Fixed, vec![(expiry, 0.81)])
+            .unwrap(),
+        carry: EquityDiscountCurve::new(today, DayCounter::Act365NoLeap, vec![(expiry, 0.81)])
+            .unwrap(),
+        variance: EquityVarianceCurve::new(today, DayCounter::Act365NoLeap, vec![(expiry, 0.01)])
+            .unwrap(),
+    };
+    let value = DatedFixedLookbackOption::new(OptionType::Call, 100., expiry, expiry)
+        .unwrap()
+        .price(today, 100., None, &market)
+        .unwrap();
+    let high = 100. / 0.9;
+    let rate = -0.9_f64.ln();
+    let expected = ql_exotics::price_fixed_lookback_continuous(
+        high,
+        high,
+        100.,
+        rate,
+        2. * rate,
+        0.1,
+        1.,
+        OptionType::Call,
+    );
+    assert_rel_close(value, 0.9 * expected, 5e-14, 5e-14, "leap day");
+}
+
+#[test]
+fn splitting_the_forward_at_a_one_day_cell_preserves_risk_and_tape() {
+    let _guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.variable(0.08));
+    let c = TapeVar::from_f64;
+    let (today, mid, end, mut market) = turned_forward(x, c(0.11), c(0.18));
+    market.carry = EquityDiscountCurve::from_log_discounts(
+        today,
+        DayCounter::Act360,
+        vec![
+            (mid.add_days(-1), x * (179. / 180.)),
+            (mid, x),
+            (end, c(0.)),
+        ],
+    )
+    .unwrap();
+    let opt = DatedFixedLookbackOption::new(OptionType::Call, c(105.), end, end).unwrap();
+    let value = opt.price(today, c(100.), Some(c(105.)), &market).unwrap();
+    assert_rel_close(
+        value.val(),
+        17.572_555_399_267_484,
+        1e-12,
+        1e-12,
+        "redundant date",
+    );
+    assert_rel_close(
+        TapeScope::gradient_from(value).gradient(x),
+        62.199_319_504_739_63,
+        1e-12,
+        1e-12,
+        "redundant quote",
+    );
+    let len = || TapeScope::with_active(|t| t.len());
+    assert!(
+        len() < 1000,
+        "quadrature nodes escaped to the caller's tape"
+    );
+    let mut invalid = opt;
+    invalid.payment = end.add_days(1000);
+    let before = len();
+    assert!(matches!(
+        invalid.price(today, c(100.), None, &market),
+        Err(ql_exotics::DatedLookbackError::Market(_))
+    ));
+    assert_eq!(len(), before);
+}
+
+#[test]
+fn fixed_window_starting_at_expiry_is_one_vanilla_fixing() {
+    let (today, _, end, market) = turned_forward(0.2, 0.12, 0.16);
+    for side in [OptionType::Call, OptionType::Put] {
+        let expected = ql_vol::black76_price(100., 99., 0.2, 1., 0.97, side.is_call());
+        let fixed = DatedFixedLookbackOption::new(side, 99., end, end.add_days(5))
+            .unwrap()
+            .with_monitoring_start(Some(end))
+            .unwrap();
+        for observations in [0, 1, 12] {
+            let dated =
+                fixed.with_monitoring(ql_exotics::MonitoringFrequency::Discrete { observations });
+            assert_rel_close(
+                dated.price(today, 100., None, &market).unwrap(),
+                expected,
+                1e-14,
+                1e-14,
+                "window collapsed at expiry",
+            );
+        }
+    }
+}
+
+#[test]
+fn discrete_lookback_at_zero_volatility_keeps_the_right_hand_risk() {
+    use ql_exotics::{price_fixed_lookback_discrete, price_floating_lookback_discrete};
+    let c = Dual2::<1>::from_value;
+    let v = Dual2::variable(0., 0);
+    // Integrate the shifted half-normal tail at twelve observations.
+    let slope = 0.640_960_789_489_692;
+    let curvature = 0.271_523_880_091_532;
+    for side in [OptionType::Call, OptionType::Put] {
+        let f =
+            price_fixed_lookback_discrete(c(1.), c(1.), c(1.), c(0.), c(0.), v, c(1.), side, 12);
+        let g = price_floating_lookback_discrete(c(1.), c(1.), c(0.), c(0.), v, c(1.), side, 12);
+        let direction = if side.is_call() { 1. } else { -1. };
+        for (price, sign) in [(f, direction), (g, -direction)] {
+            assert_eq!(price.val, 0.);
+            assert_rel_close(price.d1[0], slope, 0., 1e-14, "right vega");
+            assert_rel_close(
+                price.d2[0][0],
+                curvature * sign,
+                0.,
+                1e-14,
+                "right curvature",
+            );
+        }
     }
 }

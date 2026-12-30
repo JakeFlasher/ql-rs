@@ -276,3 +276,71 @@ fn forward_hazard_hits_do_not_round_through_a_unit_or_subnormal_probability() {
     );
     assert_eq!(hits(0., &[-1e308, -40., 0., 40.]), [0.; 4]);
 }
+
+#[test]
+fn sampled_recovery_pays_premium_even_when_unit_loss_rounds_to_one() {
+    let c = curve(1000.);
+    let m = idio(0.5);
+    let recovery = m.sample(&[], 0., -9.).unwrap().recovery();
+    let pool = Pool::from_paths(day(0), &[alive(1e20, 0.5, &c)], &[m], &[vec![0., -9.]]).unwrap();
+    let (loss, balance) = pool
+        .expected_layer_loss_and_balance(day(365), 0., 1.)
+        .unwrap();
+    assert_eq!(loss, 1.);
+    assert_eq!(balance, recovery);
+    let a = 1f64.next_down();
+    assert_eq!(
+        pool.expected_layer_loss_and_balance(day(365), a, 1.)
+            .unwrap(),
+        ((1. - a) - recovery, recovery)
+    );
+
+    let p = FixedCouponPeriod {
+        accrual_start: day(0),
+        accrual_end: day(365),
+        reference_start: day(0),
+        reference_end: day(365),
+        payment_date: day(365),
+        fraction: 1.,
+    };
+    let deal = DatedSyntheticTranche::from_periods(
+        vec![p],
+        DayCounter::Act365Fixed,
+        SyntheticTrancheTerms {
+            attachment: 0.,
+            detachment: 1.,
+            participation: 1.,
+            side: ProtectionSide::Buyer,
+            protection_start: day(0),
+            protection_end: day(365),
+            running_spread: 0.01,
+            upfront_fraction: 0.,
+            upfront_date: day(0),
+            accrual_on_default: false,
+        },
+    )
+    .unwrap();
+    let v = deal
+        .price(
+            pool.history(),
+            &pool,
+            &FlatForwardCurve::new(day(0), 0.),
+            &DayCounter::Act365Fixed,
+            SwapValuationDates::at(day(0)),
+            TrancheGrid::default(),
+        )
+        .unwrap();
+    close(v.scheduled_annuity, 1e20 * recovery, 2e-14);
+}
+
+#[test]
+fn sampled_full_balance_uses_the_recovery_side_of_the_draw() {
+    let c = curve(1000.);
+    let m = idio(0.5);
+    let r = m.sample(&[], 0., -8.).unwrap().recovery();
+    let pool = Pool::from_paths(day(0), &[alive(1e20, 0.5, &c)], &[m], &[vec![0., -8.]]).unwrap();
+    let (_, b) = pool
+        .expected_layer_loss_and_balance(day(365), 0., 1.)
+        .unwrap();
+    assert_eq!(b, r);
+}

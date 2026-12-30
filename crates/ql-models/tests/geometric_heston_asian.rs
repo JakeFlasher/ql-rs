@@ -348,3 +348,120 @@ fn deep_otm_negative_skew_geometric_asian_clamps_sub_tolerance_overshoot() {
         assert!(c.estimated_error <= cfg.abs_tolerance + cfg.rel_tolerance * c.price);
     }
 }
+
+#[test]
+fn deterministic_fixing_carries_preserve_small_residuals() {
+    let h = HestonParams {
+        v0: 0.,
+        theta: 0.,
+        kappa: 0.,
+        ..p()
+    };
+    for carries in [[0.3, 3e-18, -0.3], [0.3, -0.3, 3e-18]] {
+        let a = GeometricHestonAsian {
+            spot: 100.,
+            ..trade(&[0.1, 0.2, 0.3], &carries)
+        };
+        let call = a
+            .price(&h, true, ForwardStartIntegration::default())
+            .unwrap();
+        close(call.price, 0.953e-16, 1e-31);
+    }
+}
+
+#[test]
+fn deterministic_average_and_random_strike_keep_a_representable_width() {
+    let model = HestonParams {
+        v0: 1e-200,
+        kappa: 0.,
+        theta: 0.,
+        sigma_v: 0.,
+        rho: 0.,
+    };
+    let cfg = ForwardStartIntegration::default();
+    let t = 1e-200;
+    let average = GeometricHestonAsian {
+        spot: 1.,
+        strike: 1.,
+        expiry_time: t,
+        payment_time: t,
+        discount_expiry: 1.,
+        discount_payment: 1.,
+        observed_count: 0,
+        observed_log_sum: 0.,
+        fixing_times: &[0., t],
+        fixing_log_carries: &[0., 0.],
+    };
+    let floating = ql_models::GeometricHestonAverageStrike {
+        spot: 1.,
+        multiplier: 1.,
+        terminal_log_carry: 0.,
+        expiry_time: t,
+        payment_time: t,
+        discount_expiry: 1.,
+        discount_payment: 1.,
+        observed_count: 0,
+        observed_log_sum: 0.,
+        fixing_times: &[0., t],
+        fixing_log_carries: &[0., 0.],
+    };
+    // Both log exposures have magnitude 1/2 over the entire interval.
+    let expected = 0.5e-200 / std::f64::consts::TAU.sqrt();
+    for call in [true, false] {
+        let a = average.price(&model, call, cfg).unwrap();
+        let k = floating.price(&model, call, cfg).unwrap();
+        assert!((a.price / expected - 1.).abs() < 1e-14);
+        assert!((k.price / expected - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn fixing_log_carries_are_netted_before_averaging_or_centering_on_expiry() {
+    use ql_models::GeometricHestonAverageStrike;
+    let model = HestonParams {
+        v0: 0.,
+        theta: 0.,
+        ..p()
+    };
+    let cfg = ForwardStartIntegration::default();
+    let t = [0.1, 0.2, 0.3];
+    let h = 2_f64.powi(-40);
+    for (a, total) in [
+        ([600., -600. + h, -h], 0.),
+        ([1e16, 1., -1e16 + 2.], 3.),
+        ([1e16, -1e16 + 4., -4.], 0.),
+        ([600., 1e-15, -600.], 1e-15),
+    ] {
+        let terms = GeometricHestonAsian {
+            spot: 1.,
+            strike: 1.,
+            discount_payment: 1.,
+            ..trade(&t, &a)
+        };
+        let base = terms.price(&model, true, cfg).unwrap();
+        let log_mean: f64 = total / 3.;
+        close(base.price, log_mean.exp_m1(), base.price * 2e-15);
+        for c in [0., 0.01, 1., 600.] {
+            let option = GeometricHestonAverageStrike {
+                spot: 1.,
+                multiplier: 1.,
+                terminal_log_carry: c,
+                expiry_time: 1.,
+                payment_time: 1.,
+                discount_expiry: 1.,
+                discount_payment: 1.,
+                observed_count: 0,
+                observed_log_sum: 0.,
+                fixing_times: &t,
+                fixing_log_carries: &a,
+            };
+            for call in [true, false] {
+                let v = option.price(&model, call, cfg).unwrap();
+                close(v.mean_average, base.mean_average, 2e-15 * base.mean_average);
+                let gap = c.exp() * (log_mean - c).exp_m1();
+                let expected = (if call { -gap } else { gap }).max(0.);
+                close(v.price, expected, expected * 2e-14);
+            }
+        }
+    }
+}

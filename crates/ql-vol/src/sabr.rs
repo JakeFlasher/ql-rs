@@ -1,121 +1,287 @@
-use ql_ad::Real;
+use ql_ad::{Dual2, Real, ScaledJetCoeff as Wide};
 
-// Integral of x^(-beta) over the CEV chord, divided by F-K.
-fn inverse_cev_chord<T: Real>(f: T, k: T, beta: T) -> T {
-    let h = (f - k) / k;
-    if h.val().abs() <= 0.05 {
-        let mut coefficients = [T::one(); 17];
-        let mut binomial = T::one();
-        for (n, coefficient) in coefficients.iter_mut().enumerate().skip(1) {
-            binomial = binomial * (-beta - (n - 1) as f64) / n as f64;
-            *coefficient = binomial / (n + 1) as f64;
-        }
-        let mut p = coefficients[16];
-        for &coefficient in coefficients[..16].iter().rev() {
-            p = p * h + coefficient;
-        }
-        k.pow(-beta) * p
+// Divide the CEV integral by the chord length. Scaling by the larger
+// endpoint keeps exp(-(1-beta) log(hi/lo)) bounded on the full domain.
+fn cev_chord<T: Real>(f: T, k: T, beta: T) -> (T, T) {
+    use ql_math::ou_moments::{decay_ratio, log_ratio};
+    let (hi, lo) = if f.val() >= k.val() { (f, k) } else { (k, f) };
+    let h = (lo - hi) / hi;
+    let (log, rel) = if h.val() >= -0.5 {
+        (-h.ln_1p(), log_ratio(h))
     } else {
-        let log_fk = h.ln_1p();
-        let x = (T::one() - beta) * log_fk;
-        let exprel = if x.val().abs() <= 0.05 {
-            let mut p = T::one();
-            for n in (2..=17).rev() {
-                p = T::one() + x * p / n as f64;
-            }
-            p
+        let log = if (hi.val() / lo.val()).is_normal() {
+            (hi / lo).ln()
         } else {
-            x.exp_m1() / x
+            hi.ln() - lo.ln()
         };
-        k.pow(T::one() - beta) * log_fk * exprel / (f - k)
+        (log, -log / h)
+    };
+    (hi.pow(beta), rel * decay_ratio((T::one() - beta) * log))
+}
+
+pub(crate) fn inverse_cev_chord<T: Real>(f: T, k: T, beta: T) -> T {
+    let (power, shape) = cev_chord(f, k, beta);
+    shape / power
+}
+
+pub(crate) fn sabr_mid<T: Real>(f: T, k: T, b: T) -> T {
+    if (1e-120..=1e120).contains(&(f.val() * k.val())) {
+        (f * k).pow(b * 0.5)
+    } else {
+        (f.sqrt() * k.sqrt()).pow(b)
+    }
+}
+
+// Asymptotic chi when |q/a| exceeds 1e17. Avoid forming an overflowing ratio.
+pub(crate) fn wing_chi<T: Real>(a: T, q: T, rho: T) -> (T, T) {
+    let sign = q.val().signum();
+    let den = T::one() - rho * sign;
+    (
+        (q.abs().ln() - a.ln() + (T::from_f64(2.) / den).ln()) * sign,
+        den,
+    )
+}
+
+// At near-unit correlation a rounded z can be indistinguishable from rho.
+// Resolve their difference before rounding, retaining the active derivatives.
+pub(crate) fn chi_offset<T: Real>(z: T, rho: T, exact_z: impl FnOnce() -> Wide) -> Option<T> {
+    if rho.val().abs() > 0.99999 && (z.val() - rho.val()).abs() < 1e-4 {
+        let d = z - rho;
+        Some((d - d.val()) + (exact_z() - Wide::from_f64(rho.val())).to_f64())
+    } else {
+        None
     }
 }
 
 pub(crate) fn normal_sabr_z_over_chi<T: Real>(z: T, rho: T) -> T {
-    if z.val().abs() <= 0.05 {
-        // chi'(z) = sum P_n(rho) z^n (Legendre generating function).
-        let mut coefficients = [T::one(); 17];
-        let (mut prev, mut current) = (T::one(), rho);
-        coefficients[1] = rho * 0.5;
-        for (n, coefficient) in coefficients.iter_mut().enumerate().skip(2) {
-            let next = (rho * current * (2 * n - 1) as f64 - prev * (n - 1) as f64) / n as f64;
-            *coefficient = next / (n + 1) as f64;
-            (prev, current) = (current, next);
-        }
-        let mut p = coefficients[16];
-        for &coefficient in coefficients[..16].iter().rev() {
-            p = p * z + coefficient;
-        }
-        T::one() / p
-    } else {
-        let d_minus_one_numerator = z * (z - rho * 2.0);
-        let d = (T::one() + d_minus_one_numerator).sqrt();
-        let dm1 = d_minus_one_numerator / (d + 1.0);
-        let chi = if z.val() >= rho.val() {
-            ((dm1 + z) / (T::one() - rho)).ln_1p()
-        } else {
-            -((dm1 - z) / (T::one() + rho)).ln_1p()
-        };
-        z / chi
-    }
+    z_over_chi::<_, false>(z, rho, None).0
 }
 
 pub(crate) fn normal_sabr_z_over_chi_slope<T: Real>(z: T, rho: T) -> (T, T) {
+    z_over_chi::<_, true>(z, rho, None)
+}
+
+// χ'(z) = 1 / D. Keep the two positive terms when both z and ρ
+// approach the same endpoint, where 1+z(z−2ρ) loses precision.
+pub(crate) fn chi_denominator<T: Real>(z: T, rho: T, u: Option<T>) -> T {
+    if z.val().abs() > 1e150 {
+        return z.abs();
+    }
+    let h = u.unwrap_or_else(|| z - rho);
+    (h * h + (T::one() - rho) * (T::one() + rho)).sqrt()
+}
+
+fn chi_series<T: Real>(rho: T) -> [T; 17] {
+    let one = T::one();
+    // Integrate the Legendre generating function for 1/D.
+    let mut coefficients = [one; 17];
+    let (mut prev, mut current) = (one, rho);
+    coefficients[1] = rho * 0.5;
+    for (n, coefficient) in coefficients.iter_mut().enumerate().skip(2) {
+        let next = (rho * current * (2 * n - 1) as f64 - prev * (n - 1) as f64) / n as f64;
+        *coefficient = next / (n + 1) as f64;
+        (prev, current) = (current, next);
+    }
+    coefficients
+}
+
+pub(crate) fn z_over_chi<T: Real, const SLOPE: bool>(z: T, rho: T, offset: Option<T>) -> (T, T) {
+    let one = T::one();
     if z.val().abs() <= 0.05 {
-        let mut coefficients = [T::one(); 17];
-        let (mut prev, mut current) = (T::one(), rho);
-        coefficients[1] = rho * 0.5;
-        for (n, coefficient) in coefficients.iter_mut().enumerate().skip(2) {
-            let next = (rho * current * (2 * n - 1) as f64 - prev * (n - 1) as f64) / n as f64;
-            *coefficient = next / (n + 1) as f64;
-            (prev, current) = (current, next);
-        }
+        let coefficients = chi_series(rho);
         let (mut p, mut dp) = (coefficients[16], T::zero());
         for &coefficient in coefficients[..16].iter().rev() {
-            dp = dp * z + p;
+            if SLOPE {
+                dp = dp * z + p;
+            }
             p = p * z + coefficient;
         }
-        (T::one() / p, -dp / (p * p))
+        return (one / p, if SLOPE { -dp / (p * p) } else { T::zero() });
+    }
+    let u = offset.unwrap_or_else(|| z - rho);
+    let d = chi_denominator(z, rho, Some(u));
+    let sign = if u.val() >= 0. { 1. } else { -1. };
+    let denom = one - rho * sign;
+    let chi = if z.val().abs() > 1e150 {
+        (z.abs().ln() + (T::from_f64(2.) / denom).ln()) * sign
+    } else if z.val().abs() <= 0.5 {
+        let dm1 = z * (z - rho * 2.0) / (d + 1.0);
+        ((dm1 + z * sign) / denom).ln_1p() * sign
     } else {
-        let numerator = z * (z - rho * 2.0);
-        let d = (T::one() + numerator).sqrt();
-        let dm1 = numerator / (d + 1.0);
-        let chi = if z.val() >= rho.val() {
-            ((dm1 + z) / (T::one() - rho)).ln_1p()
+        ((d + u * sign) / denom).ln() * sign
+    };
+    (
+        z / chi,
+        if SLOPE {
+            (chi - z / d) / (chi * chi)
         } else {
-            -((dm1 - z) / (T::one() + rho)).ln_1p()
-        };
-        (z / chi, (chi - z / d) / (chi * chi))
+            T::zero()
+        },
+    )
+}
+
+pub(crate) fn sabr_log<T: Real>(f: T, k: T, gap: T) -> T {
+    if gap.val().abs() <= 0.5 * k.val() {
+        (gap / k).ln_1p()
+    } else if (f.val() / k.val()).is_normal() {
+        (f / k).ln()
+    } else {
+        f.ln() - k.ln()
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn normal_sabr_vol_kernel<T: Real>(
-    f: T,
-    k: T,
-    expiry: T,
-    alpha: T,
-    beta: T,
-    rho: T,
-    nu: T,
-    pure_normal: bool,
+pub(crate) fn sabr_z_wide(f: f64, k: f64, gap: f64, alpha: f64, beta: f64, nu: f64) -> Wide {
+    use ql_math::scaled_math::{scaled_exp, scaled_ln, scaled_ln_1p};
+    let (x, y) = (Wide::from_f64(f), Wide::from_f64(k));
+    let log = if gap.abs() <= 0.5 * k {
+        scaled_ln_1p(Wide::from_f64(gap) / y)
+    } else {
+        scaled_ln(x / y)
+    };
+    let m = scaled_exp(scaled_ln(x * y) * (Wide::from_f64(1.) - Wide::from_f64(beta)) * 0.5);
+    log * m * nu / alpha
+}
+
+#[derive(Clone, Copy)]
+enum NormalChord {
+    Constant,
+    Cev,
+    Log,
+}
+
+fn normal_sabr_vol_kernel<T: Real>(inputs: [T; 7], pure_normal: bool) -> T {
+    let [f, k, ..] = inputs;
+    let chord = if pure_normal {
+        NormalChord::Constant
+    } else {
+        NormalChord::Cev
+    };
+    normal_vol(inputs, f - k, chord)
+}
+
+impl<T: Real> crate::AdSabrSmile<T> {
+    /// QuantLib's Hagan normal volatility with the two log-chord polynomials.
+    /// Both displaced levels must be positive. Supply forward minus strike
+    /// before displacement. For the exact CEV chord use [`normal_sabr_vol`].
+    pub fn quantlib_normal_vol_with_difference(&self, strike: T, gap: T) -> T {
+        normal_vol(
+            [
+                self.forward,
+                strike,
+                self.expiry,
+                self.alpha,
+                self.beta,
+                self.rho,
+                self.nu,
+            ],
+            gap,
+            NormalChord::Log,
+        )
+    }
+}
+
+fn normal_vol<T: Real>(inputs: [T; 7], gap: T, chord: NormalChord) -> T {
+    // At extreme cash scales a derivative of a dimensionless ratio can
+    // overflow even when the final volatility Hessian fits. Differentiate
+    // in relative units and restore cash units only when contracting the jet.
+    let [f, k, t, alpha, beta, rho, nu] = inputs;
+    let all = [f, k, t, alpha, beta, rho, nu, gap];
+    if !T::has_nested_derivatives()
+        && [f, k, alpha]
+            .into_iter()
+            .any(|v| v.val() != 0. && !(1e-70..=1e70).contains(&v.val().abs()))
+        && all.iter().any(Real::has_nonzero_derivative_lanes)
+    {
+        let mut scale = all.map(|v| if v.val() == 0. { 1. } else { v.val().abs() });
+        if matches!(chord, NormalChord::Log) {
+            scale[7] = k.val();
+        }
+        let mut local = all.map(|x| Dual2::<8>::from_value(x.val()));
+        for (i, v) in local.iter_mut().enumerate() {
+            v.d1[i] = scale[i];
+        }
+        let v = normal_quote(local, chord);
+        return T::lift_jet2_fn(
+            &all,
+            v.val,
+            |i| Wide::from_f64(v.d1[i]) / scale[i],
+            |i, j| Wide::from_f64(v.d2[i][j]) / scale[i] / scale[j],
+        );
+    }
+    normal_quote(all, chord)
+}
+
+fn normal_quote<T: Real>(
+    [f, k, expiry, alpha, beta, rho, nu, gap]: [T; 8],
+    chord: NormalChord,
 ) -> T {
-    let inverse_chord = if pure_normal {
-        T::one()
+    let one = T::one();
+    let two = T::from_f64(2.);
+    let time = (two - rho * rho * 3.) * nu * nu / 24.;
+    let correction = if matches!(chord, NormalChord::Constant)
+        || (beta.val() == 0. && !beta.has_nonzero_derivative_lanes())
+    {
+        time
     } else {
-        inverse_cev_chord(f, k, beta)
+        let a = alpha / sabr_mid(f, k, one - beta);
+        time + beta * a * (rho * nu * 0.25 - (two - beta) * a / 24.)
     };
-    let z = nu / alpha * (f - k) * inverse_chord;
-    let vol_of_vol_corr = (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0;
-    let corr = if pure_normal {
-        vol_of_vol_corr
+    let (level, q, weight) = match chord {
+        NormalChord::Constant => (alpha, nu * gap, one),
+        NormalChord::Cev => {
+            let (power, shape) = cev_chord(f, k, beta);
+            (
+                ql_math::scaled_math::mul_ratio(alpha, power, shape),
+                nu * gap,
+                one,
+            )
+        }
+        NormalChord::Log => {
+            let log = sabr_log(f, k, gap);
+            let factor = |x: T| {
+                let x2 = x * x;
+                one + x2 / 24. + x2 * x2 / 1920.
+            };
+            let mid = f.sqrt() * k.sqrt();
+            let weight = factor(log) / factor((one - beta) * log);
+            (alpha * sabr_mid(f, k, beta), nu * log * mid, weight)
+        }
+    };
+    let leading = if q.val() == 0. && !T::has_nested_derivatives() {
+        // Taylor coefficients of a R(q/a), evaluated before dividing by
+        // a. This retains the vanishing mixed a,q partial at the origin.
+        level - rho * q * 0.5
+            + ql_math::scaled_math::mul_ratio(q, q, level) * ((two - rho * rho * 3.) / 12.)
+    } else if q.val().abs() > 1e17 * level.val() {
+        q / wing_chi(level, q, rho).0
     } else {
-        let mid = (f * k).pow((T::one() - beta) * 0.5);
-        -(beta * (T::from_f64(2.0) - beta)) * alpha * alpha / (mid * mid * 24.0)
-            + rho * beta * nu * alpha / (mid * 4.0)
-            + vol_of_vol_corr
+        let z = q / level;
+        let offset = chi_offset(z, rho, || {
+            use ql_math::scaled_math::{scaled_exp, scaled_exp_m1, scaled_ln};
+            if matches!(chord, NormalChord::Log) {
+                return sabr_z_wide(
+                    f.val(),
+                    k.val(),
+                    gap.val(),
+                    alpha.val(),
+                    beta.val(),
+                    nu.val(),
+                );
+            }
+            let (x, y) = (Wide::from_f64(f.val()), Wide::from_f64(k.val()));
+            let b = Wide::from_f64(1.) - Wide::from_f64(beta.val());
+            let integral = if beta.val() == 0. {
+                x - y
+            } else if b.is_zero() {
+                scaled_ln(x / y)
+            } else {
+                scaled_exp(scaled_ln(y) * b) * scaled_exp_m1(scaled_ln(x / y) * b) / b
+            };
+            integral * nu.val() / alpha.val()
+        });
+        level * z_over_chi::<_, false>(z, rho, offset).0
     };
-    alpha / inverse_chord * normal_sabr_z_over_chi(z, rho) * (T::one() + expiry * corr)
+    leading * weight * (one + expiry * correction)
 }
 
 /// Hagan normal SABR using the exact CEV chord and smooth ATM/nu=0 limits.
@@ -138,7 +304,7 @@ pub fn normal_sabr_vol<T: Real>(f: T, k: T, expiry: T, alpha: T, beta: T, rho: T
         rho
     };
     let pure_normal = beta.val() == 0.0 && !beta.has_nonzero_derivative_lanes();
-    normal_sabr_vol_kernel(f, k, expiry, alpha, beta, rho, nu, pure_normal)
+    normal_sabr_vol_kernel([f, k, expiry, alpha, beta, rho, nu], pure_normal)
 }
 
 /// Checked Hagan normal SABR implied volatility, rolling back any active AD tape on error.
@@ -174,7 +340,7 @@ pub fn try_normal_sabr_vol<T: Real>(
         if !pure_normal && (f.val() <= 0.0 || k.val() <= 0.0) {
             return Err(crate::VolError::InvalidInput);
         }
-        let vol = normal_sabr_vol_kernel(f, k, expiry, alpha, beta, rho, nu, pure_normal);
+        let vol = normal_sabr_vol_kernel([f, k, expiry, alpha, beta, rho, nu], pure_normal);
         if !vol.all_lanes_finite() || vol.val() <= 0.0 {
             return Err(crate::VolError::InvalidInput);
         }
@@ -250,10 +416,10 @@ impl<T: Real> StrikeJet2<T> {
     }
 
     fn div(self, rhs: Self) -> Self {
-        let inv = T::one() / rhs.v;
-        let inv2 = inv * inv;
-        let inv3 = inv2 * inv;
-        self.mul(rhs.unary(inv, -inv2, T::from_f64(2.0) * inv3))
+        let v = self.v / rhs.v;
+        let d1 = (self.d1 - v * rhs.d1) / rhs.v;
+        let d2 = (self.d2 - v * rhs.d2 - d1 * rhs.d1 * 2.) / rhs.v;
+        Self { v, d1, d2 }
     }
 
     fn unary(self, value: T, first: T, second: T) -> Self {
@@ -287,20 +453,11 @@ impl<T: Real> StrikeJet2<T> {
 
     fn ln_1p(self) -> Self {
         let inv = T::one() / (T::one() + self.v);
-        let value = if self.v.val().abs() <= 1.0 / 32.0 {
-            let mut p = T::from_f64(1.0 / 25.0);
-            for n in (0..24).rev() {
-                p = T::from_f64(1.0 / (n + 1) as f64) - self.v * p;
-            }
-            self.v * p
-        } else {
-            (T::one() + self.v).ln()
-        };
-        self.unary(value, inv, -(inv * inv))
+        self.unary(self.v.ln_1p(), inv, -(inv * inv))
     }
     fn exp_m1(self) -> Self {
         let derivative = self.v.exp();
-        self.unary(derivative - T::one(), derivative, derivative)
+        self.unary(self.v.exp_m1(), derivative, derivative)
     }
 
     fn max_const(self, rhs: T) -> Self {
@@ -360,29 +517,25 @@ fn regularized_cev_chord<T: Real>(f: StrikeJet2<T>, k: StrikeJet2<T>, omb: T) ->
 fn z_over_chi_jet<T: Real>(z: StrikeJet2<T>, rho: T) -> StrikeJet2<T> {
     let c = StrikeJet2::const_t;
     if z.v.val().abs() <= 0.05 {
-        let mut coefficients = [T::one(); 17];
-        let (mut prev, mut current) = (T::one(), rho);
-        coefficients[1] = rho * 0.5;
-        for (n, coefficient) in coefficients.iter_mut().enumerate().skip(2) {
-            let next =
-                (rho * current * (2 * n - 1) as f64 - prev * (n - 1) as f64) * (1.0 / n as f64);
-            *coefficient = next * (1.0 / (n + 1) as f64);
-            (prev, current) = (current, next);
-        }
+        let coefficients = chi_series(rho);
         let mut p = c(coefficients[16]);
         for &coefficient in coefficients[..16].iter().rev() {
             p = p.mul(z).add(c(coefficient));
         }
         c(T::one()).div(p)
     } else {
-        let numerator = z.mul(z.sub(c(rho * 2.0)));
-        let d = c(T::one()).add(numerator).sqrt();
-        let dm1 = numerator.div(d.add(c(T::one())));
-        let chi = if z.v.val() >= rho.val() {
-            dm1.add(z).div(c(T::one() - rho)).ln_1p()
+        let one = T::one();
+        let u = z.sub(c(rho));
+        let sign = T::from_f64(if u.v.val() >= 0. { 1. } else { -1. });
+        let den = c(one - rho * sign);
+        let d = u.mul(u).add(c((one - rho) * (one + rho))).sqrt();
+        let chi = if z.v.val().abs() <= 0.5 {
+            let dm1 = z.mul(z.sub(c(rho * 2.))).div(d.add(c(one)));
+            dm1.add(z.mul(c(sign))).div(den).ln_1p()
         } else {
-            dm1.sub(z).div(c(T::one() + rho)).ln_1p().mul(c(-T::one()))
-        };
+            d.add(u.mul(c(sign))).div(den).ln()
+        }
+        .mul(c(sign));
         z.div(chi)
     }
 }
@@ -391,7 +544,7 @@ fn fb_sabr_std_jet<T: Real>(
     p: &FreeBoundarySabrParams<T>,
     strike: StrikeJet2<T>,
     f_abs: T,
-) -> StrikeJet2<T> {
+) -> (T, StrikeJet2<T>) {
     let c = |x: T| StrikeJet2::const_t(x);
     let t = c(p.expiry.max_val(T::from_f64(1e-8)));
     let omb = c((T::one() - p.beta).max_val(T::from_f64(0.1)));
@@ -439,45 +592,7 @@ fn fb_sabr_std_jet<T: Real>(
         .mul(z_over_chi)
         .mul(time_corr)
         .max_const(T::from_f64(1e-8));
-    sigma_n.mul(t.sqrt())
-}
-
-fn fb_sabr_normal_vol_and_call_undisc<T: Real>(
-    p: &FreeBoundarySabrParams<T>,
-    strike: T,
-    f_abs: T,
-) -> (T, T, T) {
-    let t = p.expiry.max_val(T::from_f64(1e-8));
-    let omb = (T::one() - p.beta).max_val(T::from_f64(0.1));
-    let eps = T::from_f64(1e-8);
-    let k_abs = (strike * strike + eps * eps).sqrt();
-    let mid_abs = ((f_abs + k_abs) * 0.5).max_val(T::from_f64(1e-6));
-    let c_mid = (mid_abs.ln() * p.beta).exp();
-
-    let diff = p.forward - strike;
-    let chord = regularized_cev_chord(
-        StrikeJet2::const_t(p.forward),
-        StrikeJet2::const_t(strike),
-        omb,
-    )
-    .v;
-    let df_cev = diff * chord / omb;
-    let chord_w = (diff * diff) / (diff * diff + T::from_f64(1e-8));
-    let c_chord = c_mid * (T::one() - chord_w) + (omb / chord).max_val(T::from_f64(1e-8)) * chord_w;
-
-    let y_cev = df_cev / p.alpha.max_val(T::from_f64(1e-8));
-    let z = p.nu * y_cev;
-    let z_over_chi = normal_sabr_z_over_chi(z, p.rho);
-    let time_corr = T::one()
-        + t * (-(p.beta * (T::from_f64(2.0) - p.beta)) * p.alpha * p.alpha
-            / (mid_abs * mid_abs / (c_mid * c_mid) * 24.0)
-            + p.rho * p.beta * p.nu * p.alpha / (mid_abs / c_mid * 4.0)
-            + (T::from_f64(2.0) - p.rho * p.rho * 3.0) * p.nu * p.nu / 24.0);
-    let sigma_n = (p.alpha * c_chord * z_over_chi * time_corr).max_val(T::from_f64(1e-8));
-    let std = sigma_n * t.sqrt();
-    let d = diff / std;
-    let call_undisc = diff * d.norm_cdf() + std * d.norm_pdf();
-    (sigma_n, call_undisc, std)
+    (sigma_n.v, sigma_n.mul(t.sqrt()))
 }
 
 pub fn evaluate_free_boundary_sabr<T: Real>(
@@ -487,13 +602,27 @@ pub fn evaluate_free_boundary_sabr<T: Real>(
 ) -> FreeBoundarySabrQuote<T> {
     let eps = T::from_f64(1e-8);
     let f_abs = (p.forward * p.forward + eps * eps).sqrt();
-    let (sigma_n, call_undisc, std) = fb_sabr_normal_vol_and_call_undisc(p, strike, f_abs);
-    let put_undisc = call_undisc - (p.forward - strike);
-    let z0 = -f_abs / std;
+    let (sigma_n, std_jet) = fb_sabr_std_jet(p, StrikeJet2::var_t(strike), f_abs);
+    // Evaluate the smaller premium directly, then add intrinsic by parity.
+    let call_otm = p.forward.val() < strike.val();
+    let otm = crate::bachelier_price(
+        p.forward,
+        strike,
+        std_jet.v,
+        T::one(),
+        discount_factor,
+        call_otm,
+    );
+    let forward_pv = discount_factor * (p.forward - strike);
+    let (call_price, put_price) = if call_otm {
+        (otm, otm - forward_pv)
+    } else {
+        (otm + forward_pv, otm)
+    };
+    let z0 = -f_abs / std_jet.v;
     let abs_prob = (z0.norm_cdf() * 2.0).max_val(T::zero()).min_val(T::one());
 
-    // Breeden-Litzenberger / Hagan (2014) smile-consistent density d^2 C_undisc / dK^2
-    let std_jet = fb_sabr_std_jet(p, StrikeJet2::var_t(strike), f_abs);
+    // Breeden-Litzenberger density from the same standard deviation as the prices.
     let s0 = std_jet.v;
     let s1 = std_jet.d1;
     let s2 = std_jet.d2;
@@ -504,8 +633,8 @@ pub fn evaluate_free_boundary_sabr<T: Real>(
 
     FreeBoundarySabrQuote {
         normal_vol: sigma_n,
-        call_price: discount_factor * call_undisc,
-        put_price: discount_factor * put_undisc,
+        call_price,
+        put_price,
         zero_strike_absorption_prob: abs_prob,
         risk_neutral_density: density,
     }

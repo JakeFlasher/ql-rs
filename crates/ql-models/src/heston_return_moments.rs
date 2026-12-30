@@ -1,8 +1,10 @@
 //! Conditional moments of log returns on a piecewise Heston variance process.
 use crate::{PiecewiseTimeDependentHestonModel, PtdHestonPiece};
-use ql_ad::{Real, ScaledJetCoeff as W, sum_products};
+use ql_ad::{Real, ScaledJetCoeff as W, TapeScope, sum_products};
 use ql_math::ou_moments::{decay_moment2, decay_ratio};
 mod gram;
+use crate::cos::passive_zero;
+pub(super) use gram::integrated_variance_terms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum HestonMomentError {
@@ -23,9 +25,6 @@ fn nonnegative<T: Real>(x: T) -> Result<T> {
     } else {
         finite(x)
     }
-}
-fn passive_zero<T: Real>(x: T) -> bool {
-    x.val() == 0. && !x.has_nonzero_derivative_lanes()
 }
 fn w(x: f64) -> W {
     W::from_f64(x)
@@ -49,6 +48,11 @@ fn mean_at<T: Real>(p: PtdHestonPiece<T>, m: T, h: f64, x: T, unit: W, e: T, f: 
             (-unit * level, [p.theta, e]),
         ])
     }
+}
+pub(super) fn cir_level<T: Real>(m: T, p: PtdHestonPiece<T>, h: f64) -> T {
+    let x = p.kappa * h;
+    let (unit, e) = damping(x);
+    mean_at(p, m, h, x, unit, e, decay_ratio(x), w(1.))
 }
 /// The model time of the cursor and the distribution of instantaneous
 /// variance there. Future fixing dates generally have random variance.
@@ -104,7 +108,9 @@ impl<'a, T: Real> HestonReturnProjector<'a, T> {
         Ok(Self {
             model,
             at,
-            mean: finite(sum_products(&[(scale, [observed_variance])]))?,
+            mean: TapeScope::rollback_on_err(|| {
+                finite(sum_products(&[(scale, [observed_variance])]))
+            })?,
             level: scale,
             variance: T::zero(),
         })
@@ -178,25 +184,69 @@ impl<'a, T: Real> HestonReturnProjector<'a, T> {
     }
     /// Advance the variance distribution without adding any pre-start payoff.
     pub fn advance_to(&mut self, to: f64) -> Result<()> {
-        self.forward(to, true, None)
+        TapeScope::rollback_on_err(|| self.forward(to, true, None))
     }
     /// Expected continuous quadratic variation on a forward window. The
     /// second moment, leverage and volatility of variance are not needed.
     pub fn expected_integrated_variance(&self, from: f64, to: f64) -> Result<T> {
-        let mut cur = self.clone();
-        cur.forward(from, false, None)?;
-        let mut pieces = Vec::new();
-        cur.forward(to, false, Some(&mut pieces))?;
-        nonnegative(sum_products(
-            &pieces.iter().map(|s| (w(1.), [s.qv])).collect::<Vec<_>>(),
-        ))
+        TapeScope::rollback_on_err(|| {
+            let mut cur = self.clone();
+            cur.forward(from, false, None)?;
+            let mut pieces = Vec::new();
+            cur.forward(to, false, Some(&mut pieces))?;
+            nonnegative(sum_products(
+                &pieces.iter().map(|s| (w(1.), [s.qv])).collect::<Vec<_>>(),
+            ))
+        })
     }
     /// Price a new (uninterrupted) return and move the cursor to its end.
     /// Deterministic log-forward carry belongs to the mean, not to this variance.
     pub fn next_return(&mut self, to: f64) -> Result<HestonReturnMoments<T>> {
-        let mut next = self.clone();
+        TapeScope::rollback_on_err(|| {
+            let mut next = self.clone();
+            let mut pieces = Vec::new();
+            next.forward(to, true, Some(&mut pieces))?;
+            let moments = self.return_moments(&pieces, None)?;
+            *self = next;
+            Ok(moments)
+        })
+    }
+
+    pub(crate) fn spot_return(
+        model: &'a PiecewiseTimeDependentHestonModel<T>,
+        expiry: T,
+    ) -> Result<HestonReturnMoments<T>> {
+        let mut cur = Self::new(model, 0., model.v0)?;
         let mut pieces = Vec::new();
-        next.forward(to, true, Some(&mut pieces))?;
+        if !expiry.has_nonzero_derivative_lanes() {
+            cur.forward(expiry.val(), false, Some(&mut pieces))?;
+            return cur.return_moments(&pieces, None);
+        }
+
+        // At a knot use the piece ending there, as in the characteristic function.
+        let i = model
+            .time_grid
+            .partition_point(|&t| t < expiry.val())
+            .saturating_sub(1);
+        let start = model.time_grid[i];
+        cur.forward(start, false, Some(&mut pieces))?;
+        let p = model.piece_at(start);
+        let dt = expiry - start;
+        let qv = dt * crate::heston::mean_reverting_average(cur.mean, p.theta, p.kappa * dt);
+        pieces.push(Segment {
+            h: 1.,
+            p,
+            m: cur.mean,
+            qv,
+        });
+        cur.return_moments(&pieces, Some(dt))
+    }
+
+    fn return_moments(
+        &self,
+        pieces: &[Segment<T>],
+        mut final_dt: Option<T>,
+    ) -> Result<HestonReturnMoments<T>> {
         let qv = nonnegative(sum_products(
             &pieces.iter().map(|s| (w(1.), [s.qv])).collect::<Vec<_>>(),
         ))?;
@@ -205,7 +255,19 @@ impl<'a, T: Real> HestonReturnProjector<'a, T> {
         let mut last_sigma = T::zero();
         let one = T::one();
         let mut variance = Vec::new();
-        for &s in pieces.iter().rev() {
+        for mut s in pieces.iter().rev().copied() {
+            let sigma = s.p.sigma_v;
+            let time_scale = if let Some(dt) = final_dt.take() {
+                // In the terminal piece use unit time with variance dt * V.
+                // This keeps expiry risk in T without changing fixed-date scales.
+                s.m *= dt;
+                s.p.theta *= dt;
+                s.p.kappa *= dt;
+                s.p.sigma_v *= dt;
+                dt
+            } else {
+                one
+            };
             let Segment { h, p, qv, .. } = s;
             let right_y = (last_sigma - p.sigma_v).mul_add(b * 0.5, y);
             if passive_zero(p.sigma_v) {
@@ -217,12 +279,11 @@ impl<'a, T: Real> HestonReturnProjector<'a, T> {
             let (unit, e) = damping(x);
             let f = decay_ratio(x);
             y = sum_products(&[(w(h), [p.kappa - p.sigma_v * 0.5, f]), (unit, [e, right_y])]);
-            b = sum_products(&[(unit, [e, b]), (w(h), [f, T::one()])]);
-            last_sigma = p.sigma_v;
+            b = sum_products(&[(unit, [e, b]), (w(h), [f, time_scale])]);
+            last_sigma = sigma;
         }
         variance.push((w(0.25), [b, b, self.variance, one, one, one]));
         let var = nonnegative(sum_products(&variance))?;
-        *self = next;
         Ok(HestonReturnMoments {
             expected_quadratic_variation: qv,
             log_return_variance: var,

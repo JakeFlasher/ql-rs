@@ -190,7 +190,16 @@ pub mod __internal_test_hooks {
         dt: f64,
         dx: f64,
     ) {
-        crate::afv::add_heston_mixed_derivative(values, variance_grid, spots, config, dt, dx);
+        let mut scratch = vec![0.; spots.len() * 2];
+        crate::afv::add_heston_mixed_derivative(
+            values,
+            variance_grid,
+            spots,
+            config,
+            dt,
+            dx,
+            scratch.split_at_mut(spots.len()),
+        );
     }
 
     pub fn afv_dupire_variance_at(

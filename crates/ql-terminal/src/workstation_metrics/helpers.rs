@@ -49,10 +49,28 @@ pub(super) fn credit_scaled_vol(m: &MarketSnapshot, credit_bump: f64, floor: f64
     vol * (1.0 + credit_bump * 2.0)
 }
 
+#[inline]
+pub(super) fn inflation_adjusted_quotes(
+    m: &MarketSnapshot,
+    credit_bump: f64,
+) -> (f64, f64, f64, f64) {
+    let (inflation, rate) = inflation_adjusted_ois_rate(m, credit_bump);
+    (inflation, rate, clamped_spot(m, 50.0), m.eq_vol.max(0.15))
+}
+
+#[inline]
+pub(super) fn credit_adjusted_rate_vol(m: &MarketSnapshot, credit_bump: f64) -> (f64, f64) {
+    (
+        bumped_ois_or(m, credit_bump, 0.03),
+        credit_scaled_vol(m, credit_bump, 0.12),
+    )
+}
+
 pub(super) fn max_abs_bucket(buckets: &[(String, f64)]) -> f64 {
     buckets
         .iter()
         .map(|x| x.1.abs())
+        .filter(|value| value.is_finite())
         .fold(0.0, f64::max)
         .max(1.0)
 }
@@ -64,14 +82,20 @@ pub(super) fn format_ladder_row(
     max_abs: f64,
     ansi_color: bool,
 ) -> String {
+    if !value.is_finite() {
+        return format!("{prefix} {label:>3}: unavailable");
+    }
     format!(
         "{prefix} {label:>3}: {value:>9.2} {}",
         render_diverging_bar(value, max_abs, 10, ansi_color)
     )
 }
 
-pub(super) fn format_optional_metric(value: Option<f64>, precision: usize) -> String {
-    value.map_or_else(|| "unavailable".to_string(), |v| format!("{v:.precision$}"))
+pub(super) fn format_metric(value: impl Into<Option<f64>>, precision: usize) -> String {
+    value
+        .into()
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "unavailable".to_string(), |v| format!("{v:.precision$}"))
 }
 
 pub(super) fn write_boxed_row(
@@ -92,8 +116,20 @@ pub(super) fn write_boxed_row(
 impl DeskWorkstation {
     #[inline]
     pub(super) fn eval_live_metric(&self, f: fn(&MarketSnapshot, f64) -> f64) -> f64 {
-        f(&self.scenario_market(), self.scenario_credit_bump())
+        f(
+            &telemetry_market(self.scenario_market()),
+            self.scenario_credit_bump(),
+        )
     }
+}
+
+// Some representative tab engines require a narrower domain than the book.
+pub(super) fn telemetry_market(mut market: MarketSnapshot) -> MarketSnapshot {
+    for q in market.ois_quotes.iter_mut().chain(&mut market.fwd_quotes) {
+        *q = q.clamp(1e-4, 0.20);
+    }
+    market.eq_vol = market.eq_vol.clamp(1e-4, 2.5);
+    market
 }
 
 macro_rules! delegate_live_metrics {

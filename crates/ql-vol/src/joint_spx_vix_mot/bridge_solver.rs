@@ -1,11 +1,12 @@
+use super::lp_and_discretization::classify_bridge_failure;
 use super::{
     CellKind, JointSpxVixBridgeReport, JointSpxVixDualHedge, JointSpxVixMarginals,
     JointSpxVixMotError, JointSpxVixPrior, JointSpxVixTopology, LOG_UNDERFLOW_CUTOFF,
-    bregman_log_contract, safe_exp_t,
+    bregman_log_contract, dispersion_gap, safe_exp_t,
 };
-use microlp::{ComparisonOp::Eq, OptimizationDirection, Problem, SolutionStatus, SolveOptions};
 use nalgebra::{DMatrix, DVector};
 use ql_ad::Real;
+use ql_math::scaled_math::log_ratio;
 
 // ============================================================================
 // Log-Prior Construction in <T: Real>
@@ -49,7 +50,7 @@ pub(super) fn build_log_prior_t<T: Real>(
                 let half_var = var_eff * 0.5;
                 for (pos, &k) in ks.iter().enumerate() {
                     let s2 = marginals.spx_t2.support[k];
-                    let lr = (s2 / fi).ln();
+                    let lr = log_ratio(s2, fi);
                     let z = lr + half_var;
                     let e = -(z * z) / two_var - s2.ln() + marginals.spx_t2.probabilities[k].ln();
                     if !e.all_lanes_finite() {
@@ -102,19 +103,21 @@ pub(super) fn build_log_prior_t<T: Real>(
                 ));
             }
             // Normalize over all active product-grid triples so KL(pi || pi_0) >= 0.
-            let mut sum_w = T::zero();
-            for &i in &topo.active_i {
-                for &j in &topo.active_j {
+            let active = topo.active_i.iter().flat_map(|&i| {
+                topo.active_j.iter().flat_map(move |&j| {
                     let base = (i * topo.nv + j) * topo.n2;
-                    for &k in &topo.active_k {
-                        sum_w += weights[base + k];
-                    }
-                }
-            }
-            if sum_w.val() <= 0.0 || !sum_w.all_lanes_finite() {
+                    topo.active_k.iter().map(move |&k| weights[base + k])
+                })
+            });
+            let scale = active.clone().map(|w| w.val()).fold(0., f64::max);
+            if scale == 0. {
                 return Err(JointSpxVixMotError::InvalidInput(
                     "custom prior must have positive total mass on active support",
                 ));
+            }
+            let sum_w = active.fold(T::zero(), |a, w| a + w / scale);
+            if !sum_w.all_lanes_finite() {
+                return Err(JointSpxVixMotError::NonFinite);
             }
             let ln_sum = sum_w.ln();
             for &(i, j) in &topo.feasible_pairs {
@@ -134,7 +137,7 @@ pub(super) fn build_log_prior_t<T: Real>(
                                 "custom prior must be strictly positive on all feasible triples",
                             ));
                         }
-                        log_pi0[base + k] = w.ln() - ln_sum;
+                        log_pi0[base + k] = log_ratio(w, T::from_f64(scale)) - ln_sum;
                     }
                 }
             }
@@ -154,6 +157,59 @@ pub(super) struct CellSolutionF64 {
     pub(super) weights: Vec<f64>,
     /// Inverse $2\times 2$ covariance $C_{ij}^{-1}$ in scaled Bregman coordinates.
     inv_cov: [[f64; 2]; 2],
+}
+
+// With one conditioning node only the terminal marginal is free to
+// vary, and it fixes every path mass. The Gibbs potential is static.
+pub(super) fn fixed_terminal_report<T: Real>(
+    topo: &JointSpxVixTopology,
+    m: &JointSpxVixMarginals<T>,
+    log_prior: &[T],
+    payoff: &[T],
+    epsilon: T,
+) -> Result<JointSpxVixBridgeReport<T>, JointSpxVixMotError> {
+    let base = (topo.active_i[0] * topo.nv + topo.active_j[0]) * topo.n2;
+    let mut coupling = vec![T::zero(); payoff.len()];
+    let mut terminal = vec![T::zero(); topo.n2];
+    let mut kl = T::zero();
+    for &k in &topo.active_k {
+        let w = m.spx_t2.probabilities[k];
+        let log_ratio = w.ln() - log_prior[base + k];
+        coupling[base + k] = w;
+        kl += w * log_ratio;
+        terminal[k] = payoff[base + k] + epsilon * log_ratio;
+    }
+    let price = super::plan_value(&coupling, payoff);
+    let objective_value = price + epsilon * kl;
+    if [price, kl, objective_value]
+        .iter()
+        .chain(&terminal)
+        .any(|x| !x.all_lanes_finite())
+    {
+        return Err(JointSpxVixMotError::NonFinite);
+    }
+    let err_s = topo.summary.martingale_mean_mismatch;
+    let err_v = topo.summary.log_contract_mismatch;
+    Ok(JointSpxVixBridgeReport {
+        coupling,
+        n_spx_t1: topo.n1,
+        n_vix_t1: topo.nv,
+        n_spx_t2: topo.n2,
+        dual_hedge: JointSpxVixDualHedge::terminal(topo, terminal),
+        objective_value,
+        payoff_expectation: price,
+        kl_divergence: kl,
+        max_spx_t1_marginal_error: topo.input_prob_mismatch,
+        max_vix_t1_marginal_error: topo.input_prob_mismatch,
+        max_spx_t2_marginal_error: 0.,
+        max_spx_martingale_error: err_s,
+        max_conditional_spx_martingale_error: err_s,
+        max_vix_dispersion_error: err_v,
+        max_conditional_vix_dispersion_error: err_v,
+        reduced_hessian_min_singular_value: 1.,
+        reduced_hessian_max_singular_value: 1.,
+        outer_iterations: 0,
+    })
 }
 
 /// Solves $\min_{\delta \in \mathbb{R}^2} \operatorname{logsumexp}_m (\eta_m + \delta_0 a_{m,0} + \delta_1 a_{m,1})$
@@ -1023,7 +1079,7 @@ fn check_primal_feasibility_f64(
         let fi = m.forward_spx_t1(i);
         let v2 = m.vix_t1.support[j] * m.vix_t1.support[j];
         let mut cond_s = 0.0;
-        let mut cond_v = 0.0;
+        let mut cond_v = ql_ad::ScaledJetCoeff::ZERO;
         let mut sum_w = 0.0;
         match topo.cells[cid] {
             CellKind::Infeasible => {}
@@ -1031,7 +1087,7 @@ fn check_primal_feasibility_f64(
                 sum2[k0] += pi_ij;
                 let s2 = m.spx_t2.support[k0];
                 cond_s = s2 - fi;
-                cond_v = -(2.0 / m.tau) * (s2 / fi).ln() - v2;
+                cond_v = dispersion_gap(s2, fi, m.tau, v2);
                 sum_w = 1.0;
             }
             CellKind::Face2 { k_lo, k_hi } => {
@@ -1042,8 +1098,8 @@ fn check_primal_feasibility_f64(
                 sum2[k_lo] += pi_ij * w_lo;
                 sum2[k_hi] += pi_ij * w_hi;
                 cond_s = w_lo * (s_lo - fi) + w_hi * (s_hi - fi);
-                cond_v = w_lo * (-(2.0 / m.tau) * (s_lo / fi).ln() - v2)
-                    + w_hi * (-(2.0 / m.tau) * (s_hi / fi).ln() - v2);
+                cond_v = dispersion_gap(s_lo, fi, m.tau, v2) * w_lo
+                    + dispersion_gap(s_hi, fi, m.tau, v2) * w_hi;
                 sum_w = 1.0;
             }
             CellKind::Interior { interior_idx, .. } => {
@@ -1052,14 +1108,14 @@ fn check_primal_feasibility_f64(
                     sum2[k] += pi_ij * w;
                     let s2 = m.spx_t2.support[k];
                     cond_s += w * (s2 - fi);
-                    cond_v += w * (-(2.0 / m.tau) * (s2 / fi).ln() - v2);
+                    cond_v = cond_v + dispersion_gap(s2, fi, m.tau, v2) * w;
                     sum_w += w;
                 }
             }
         }
         if pi_ij > 0.0 && sum_w > 0.0 {
             let cs = (cond_s / sum_w).abs();
-            let cv = (cond_v / sum_w).abs();
+            let cv = (cond_v / sum_w).to_f64().abs();
             max_spx_mart = max_spx_mart.max(pi_ij * cs);
             max_vix_disp = max_vix_disp.max(pi_ij * cv);
             if pi_ij > 1e-15 {
@@ -1092,91 +1148,6 @@ fn check_primal_feasibility_f64(
         max_cond_spx_mart,
         max_vix_disp,
         max_cond_vix_disp,
-    )
-}
-
-/// Phase-I LP check used only when the dual solver fails to converge, to cleanly distinguish
-/// genuinely infeasible joint marginals from numerical non-convergence.
-fn is_joint_problem_lp_feasible(topo: &JointSpxVixTopology, m: &JointSpxVixMarginals<f64>) -> bool {
-    let lp_feas = (1e-9_f64)
-        .max(4.0 * (topo.input_prob_mismatch + topo.input_mean_mismatch + topo.input_vix_mismatch));
-    let mut lp = Problem::new(OptimizationDirection::Minimize);
-    let mut triple_vars = Vec::new();
-    let mut s1_buckets: Vec<Vec<(microlp::Variable, f64)>> = vec![Vec::new(); topo.n1];
-    let mut v1_buckets: Vec<Vec<(microlp::Variable, f64)>> = vec![Vec::new(); topo.nv];
-    let mut s2_buckets: Vec<Vec<(microlp::Variable, f64)>> = vec![Vec::new(); topo.n2];
-
-    for &(i, j) in &topo.feasible_pairs {
-        let fi = m.forward_spx_t1(i);
-        let v2 = m.vix_t1.support[j] * m.vix_t1.support[j];
-        let ks = &topo.allowed_k[i];
-        let scale_s = ks
-            .iter()
-            .map(|&k| (m.spx_t2.support[k] - fi).abs())
-            .fold(0.0_f64, f64::max);
-        let scale_v = ks
-            .iter()
-            .map(|&k| (bregman_log_contract(m.spx_t2.support[k], fi, m.tau) - v2).abs())
-            .fold(0.0_f64, f64::max);
-        let mut mart_row = Vec::with_capacity(ks.len());
-        let mut vix_row = Vec::with_capacity(ks.len());
-        for &k in ks {
-            let var = lp.add_var(0.0, (0.0, f64::INFINITY));
-            triple_vars.push(var);
-            s1_buckets[i].push((var, 1.0));
-            v1_buckets[j].push((var, 1.0));
-            s2_buckets[k].push((var, 1.0));
-            let s2 = m.spx_t2.support[k];
-            if scale_s > 0.0 {
-                let ds = (s2 - fi) / scale_s;
-                if ds != 0.0 {
-                    mart_row.push((var, ds));
-                }
-            }
-            if scale_v > 0.0 {
-                let dv = (bregman_log_contract(s2, fi, m.tau) - v2) / scale_v;
-                if dv != 0.0 {
-                    vix_row.push((var, dv));
-                }
-            }
-        }
-        if !mart_row.is_empty() {
-            lp.add_constraint(mart_row, Eq, 0.0);
-        }
-        if !vix_row.is_empty() {
-            lp.add_constraint(vix_row, Eq, 0.0);
-        }
-    }
-    for &i in &topo.active_i {
-        lp.add_constraint(
-            std::mem::take(&mut s1_buckets[i]),
-            Eq,
-            m.spx_t1.probabilities[i],
-        );
-    }
-    for &j in &topo.active_j {
-        lp.add_constraint(
-            std::mem::take(&mut v1_buckets[j]),
-            Eq,
-            m.vix_t1.probabilities[j],
-        );
-    }
-    for &k in &topo.active_k {
-        lp.add_constraint(
-            std::mem::take(&mut s2_buckets[k]),
-            Eq,
-            m.spx_t2.probabilities[k],
-        );
-    }
-    let mut options = SolveOptions::default();
-    options.tolerances.feasibility = lp_feas;
-    options.tolerances.prune_epsilon = 1e-14;
-    matches!(
-        lp.solve_with(options)
-            .ok()
-            .and_then(|s| s.into_solution().ok())
-            .map(|s| s.status()),
-        Some(SolutionStatus::Optimal)
     )
 }
 
@@ -1407,10 +1378,7 @@ pub(super) fn solve_reduced_bridge_core(
         }
 
         if is_final && g_norm > tol.max(1e-11) {
-            if !is_joint_problem_lp_feasible(topo, m) {
-                return Err(JointSpxVixMotError::InfeasibleJointMarginals);
-            }
-            return Err(JointSpxVixMotError::NotConverged);
+            return Err(classify_bridge_failure(topo, m));
         }
     }
 
@@ -1442,10 +1410,7 @@ pub(super) fn solve_reduced_bridge_core(
         || max_spx_mart_err / topo.x_scale > feas_tol
         || max_vix_disp_err / topo.v_var_scale > feas_tol
     {
-        if !is_joint_problem_lp_feasible(topo, m) {
-            return Err(JointSpxVixMotError::InfeasibleJointMarginals);
-        }
-        return Err(JointSpxVixMotError::NotConverged);
+        return Err(classify_bridge_failure(topo, m));
     }
 
     let (min_sv, max_sv) = if nf > 0 {
@@ -1478,7 +1443,7 @@ pub(super) fn solve_reduced_bridge_core(
 }
 
 // ============================================================================
-// Decoupled SVD-Guarded 1-/2-Pass Newton-IFT AD Lifting Across <T: Real>
+// Decoupled SVD-guarded Newton–IFT
 // ============================================================================
 
 struct CellLiftT<T: Real> {
@@ -1487,8 +1452,7 @@ struct CellLiftT<T: Real> {
     weights: Vec<T>,
 }
 
-/// Evaluates an interior cell in `<T: Real>` and lifts its $2\times 2$ conditional root $\tilde{\delta}_{ij}$
-/// via 1-pass (first-order AD) or 2-pass (second-order `Dual2`) Newton–IFT.
+/// Lift the two conditional moment constraints using the inverse primal covariance.
 #[allow(clippy::too_many_arguments)]
 fn eval_interior_cell_t<T: Real>(
     eta_t: &[T],
@@ -1546,13 +1510,7 @@ fn eval_interior_cell_t<T: Real>(
                 .max(primal_inv_cov[1][1].abs())
                 .max(primal_inv_cov[0][1].abs())
                 > 1e3;
-        let passes = if T::needs_second_order() {
-            if cell_ill { 3 } else { 2 }
-        } else if cell_ill {
-            2
-        } else {
-            1
-        };
+        let passes = T::derivative_order() + usize::from(cell_ill);
         for _ in 0..passes {
             let (_, _, g) = eval_w(delta)?;
             let r0 = g[0] - g[0].val();
@@ -1696,8 +1654,7 @@ fn eval_reduced_kkt_residual_t<T: Real>(
     Ok(grad)
 }
 
-/// Lifts a converged primal `f64` Schrödinger bridge solution across `<T: Real>` via
-/// SVD-guarded 1- or 2-pass decoupled Newton–IFT and assembles the full [`JointSpxVixBridgeReport`].
+/// Lift the converged Schrödinger bridge and assemble the full [`JointSpxVixBridgeReport`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lift_and_assemble_bridge_report<T: Real>(
     topo: &JointSpxVixTopology,
@@ -1735,13 +1692,7 @@ pub(super) fn lift_and_assemble_bridge_report<T: Real>(
         };
         let sv_cutoff = 1e-15 * sigma_max;
         outer_ill = sigma_min < 1e-7 * sigma_max;
-        let passes = if T::needs_second_order() {
-            if outer_ill { 4 } else { 2 }
-        } else if outer_ill {
-            3
-        } else {
-            1
-        };
+        let passes = T::derivative_order() + 2 * usize::from(outer_ill);
         for _ in 0..passes {
             let r = eval_reduced_kkt_residual_t(
                 topo,
@@ -1786,7 +1737,6 @@ pub(super) fn lift_and_assemble_bridge_report<T: Real>(
     let mut dyn_delta_s = vec![T::zero(); topo.n1 * topo.nv];
     let mut dyn_delta_v = vec![T::zero(); topo.n1 * topo.nv];
     let mut kl_div = T::zero();
-    let mut payoff_exp = T::zero();
     let mut sum_pi_t = T::zero();
     let two_over_tau = T::from_f64(2.0) / m.tau;
 
@@ -1808,7 +1758,6 @@ pub(super) fn lift_and_assemble_bridge_report<T: Real>(
                 if pi_ij.val() > 0.0 || pi_ij.has_nonzero_derivative_lanes() {
                     let ln_ratio = ln_pi_ij - log_pi0_t[base + k0];
                     kl_div += pi_ij * ln_ratio;
-                    payoff_exp += pi_ij * payoff_tilt_t[base + k0];
                 }
             }
             CellKind::Face2 { k_lo, k_hi } => {
@@ -1840,7 +1789,6 @@ pub(super) fn lift_and_assemble_bridge_report<T: Real>(
                         if p_ijk.val() > 0.0 || p_ijk.has_nonzero_derivative_lanes() {
                             let ln_ratio = ln_pi_ij + wk.ln() - log_pi0_t[base + k];
                             kl_div += p_ijk * ln_ratio;
-                            payoff_exp += p_ijk * payoff_tilt_t[base + k];
                         }
                     }
                 }
@@ -1896,7 +1844,6 @@ pub(super) fn lift_and_assemble_bridge_report<T: Real>(
                             + cell.delta[1] * a1_t[m_idx]
                             - tilt_div_eps_t[base + k];
                         kl_div += p_ijk * ln_ratio;
-                        payoff_exp += p_ijk * payoff_tilt_t[base + k];
                     }
                 }
             }
@@ -1919,6 +1866,7 @@ pub(super) fn lift_and_assemble_bridge_report<T: Real>(
     // Exact dual optimum including stationary -eps*(sum(pi) - 1) term so envelope theorem holds identically.
     let objective_value = dual_hedge.static_cost(m) - eps_t * (sum_pi_t - T::one());
 
+    let payoff_exp = super::plan_value(&coupling, payoff_tilt_t);
     if !objective_value.all_lanes_finite()
         || !payoff_exp.all_lanes_finite()
         || !kl_div.all_lanes_finite()

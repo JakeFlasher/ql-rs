@@ -4,7 +4,8 @@
 //! `CocoCat` bonds, and multi-venue Chinese convertible nonlinear HJB-PIDE valuation.
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, run_comparison_ordered,
+    BenchConfig, ComparisonRow, def_ordered_forwarders, run_components_ordered,
+    run_diagonal_ordered, run_gradient_ordered,
 };
 use ccb::{
     CcbJumpModel, ChinaVenueRegime, CreditSuitabilitySpec, CreditSuitabilityTier,
@@ -12,7 +13,7 @@ use ccb::{
     SecuritiesLendingFrictionSpec, ShortMarginTier, TargetedCbLockupRatchetSpec,
     solve_regime_delisting_lending_pide,
 };
-use ql_ad::{Dual, Dual2, Real};
+use ql_ad::Real;
 use ql_credit::{
     BaseCorrelationCopulaKind, BaseTrancheMarketQuote, BespokeCdoTrancheSpec, CopulaCdoTrancheSpec,
     FactorCopulaFamily, InhomogeneousIssuerSpec, LossAggregationMethod, ProtectionSide,
@@ -95,57 +96,23 @@ pub fn benchmark_ctmc_parisian_schur_ordered(scale: usize, reversed: bool) -> Co
     };
     let x0 = [0.0_f64; 4];
     let h = 1.0e-4;
-    let (warmup_iters, samples) = configured_counts(2, 7);
-
-    run_comparison_ordered(
-        "173_ctmc_parisian_schur",
-        "Dense Padé + complex LU CTMC Parisian central-FD Greeks vs O(mn) 2x2 tridiagonal Schur Dual4",
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+    run_gradient_ordered(
+        (
+            "173_ctmc_parisian_schur",
+            "Dense Padé + complex LU CTMC Parisian central-FD Greeks vs O(mn) 2x2 tridiagonal Schur Dual4",
+        ),
         1.0e-4,
         reversed,
-        || {
-            let base = black_box(x0);
-            let mut acc = eval_ctmc_parisian_cev(
-                base,
-                grid_states,
-                CtmcSolverMode::DenseJumpDiffusion,
-                euler,
-            );
-            for i in 0..4 {
-                let mut up = base;
-                let mut dn = base;
-                up[i] += h;
-                dn[i] -= h;
-                let vp = eval_ctmc_parisian_cev(
-                    up,
-                    grid_states,
-                    CtmcSolverMode::DenseJumpDiffusion,
-                    euler,
-                );
-                let vm = eval_ctmc_parisian_cev(
-                    dn,
-                    grid_states,
-                    CtmcSolverMode::DenseJumpDiffusion,
-                    euler,
-                );
-                acc += (vp - vm) / (2.0 * h);
-            }
-            acc
-        },
-        || {
-            let base = black_box(x0);
-            let shifts: [Dual<4>; 4] = std::array::from_fn(|i| Dual::variable(base[i], i));
-            let price = eval_ctmc_parisian_cev(
-                shifts,
+        x0,
+        h,
+        |x, _| eval_ctmc_parisian_cev(x, grid_states, CtmcSolverMode::DenseJumpDiffusion, euler),
+        |x, _| {
+            eval_ctmc_parisian_cev(
+                x,
                 grid_states,
                 CtmcSolverMode::TridiagonalSchur { resolvent_steps },
                 euler,
-            );
-            price.val + price.d.iter().sum::<f64>()
+            )
         },
     )
 }
@@ -190,52 +157,28 @@ pub fn benchmark_levy_bproj_aproj_exotics_ordered(scale: usize, reversed: bool) 
         if scale >= 5 { (9, 5, 3) } else { (7, 2, 2) };
     let x0 = [0.0_f64; 4];
     let h = 1.0e-4;
-    let (warmup_iters, samples) = configured_counts(2, 7);
-
-    run_comparison_ordered(
-        "174_levy_bproj_aproj_exotics",
-        "Direct O(M Gamma K^2) Toeplitz BPROJ central-FD Greeks vs O(M Gamma K log K) circulant FFT Dual4",
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+    run_gradient_ordered(
+        (
+            "174_levy_bproj_aproj_exotics",
+            "Direct O(M Gamma K^2) Toeplitz BPROJ central-FD Greeks vs O(M Gamma K log K) circulant FFT Dual4",
+        ),
         1.0e-4,
         reversed,
-        || {
-            let base = black_box(x0);
-            let (m0, s0) = build_kou_parasian(base, grid_power, monitoring_dates, max_breach_steps);
-            let mut acc = price_proj_occupation_direct_toeplitz(&m0, &s0)
-                .expect("direct Toeplitz BPROJ")
-                .price;
-            for i in 0..4 {
-                let mut up = base;
-                let mut dn = base;
-                up[i] += h;
-                dn[i] -= h;
-                let (mp, sp) =
-                    build_kou_parasian(up, grid_power, monitoring_dates, max_breach_steps);
-                let (mm, sm) =
-                    build_kou_parasian(dn, grid_power, monitoring_dates, max_breach_steps);
-                let vp = price_proj_occupation_direct_toeplitz(&mp, &sp)
-                    .expect("direct Toeplitz BPROJ up")
-                    .price;
-                let vm = price_proj_occupation_direct_toeplitz(&mm, &sm)
-                    .expect("direct Toeplitz BPROJ down")
-                    .price;
-                acc += (vp - vm) / (2.0 * h);
-            }
-            acc
-        },
-        || {
-            let base = black_box(x0);
-            let shifts: [Dual<4>; 4] = std::array::from_fn(|i| Dual::variable(base[i], i));
+        x0,
+        h,
+        |x, _| {
             let (model, spec) =
-                build_kou_parasian(shifts, grid_power, monitoring_dates, max_breach_steps);
-            let out = price_proj_occupation(&model, &spec)
+                build_kou_parasian(x, grid_power, monitoring_dates, max_breach_steps);
+            price_proj_occupation_direct_toeplitz(&model, &spec)
+                .expect("direct Toeplitz BPROJ")
+                .price
+        },
+        |x, _| {
+            let (model, spec) =
+                build_kou_parasian(x, grid_power, monitoring_dates, max_breach_steps);
+            price_proj_occupation(&model, &spec)
                 .expect("circulant FFT BPROJ")
-                .price;
-            out.val + out.d.iter().sum::<f64>()
+                .price
         },
     )
 }
@@ -480,38 +423,17 @@ pub fn benchmark_bespoke_copula_concave_etl_ordered(scale: usize, reversed: bool
     let fixture = BespokeEtlFixture::new(scale >= 5);
     let x0 = [0.0_f64; 6];
     let h = 1.0e-4;
-    let (warmup_iters, samples) = configured_counts(2, 7);
-
-    run_comparison_ordered(
-        "175_bespoke_copula_concave_etl",
-        "Bumped-recalibration Double-t bespoke CDO tranche sensitivities vs IFT concave Hermite ETL Dual6",
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+    run_gradient_ordered(
+        (
+            "175_bespoke_copula_concave_etl",
+            "Bumped-recalibration Double-t bespoke CDO tranche sensitivities vs IFT concave Hermite ETL Dual6",
+        ),
         5.0e-3,
         reversed,
-        || {
-            let base = black_box(x0);
-            let mut acc = fixture.eval_bespoke(base);
-            for i in 0..6 {
-                let mut up = base;
-                let mut dn = base;
-                up[i] += h;
-                dn[i] -= h;
-                let vp = fixture.eval_bespoke(up);
-                let vm = fixture.eval_bespoke(dn);
-                acc += (vp - vm) / (2.0 * h);
-            }
-            acc
-        },
-        || {
-            let base = black_box(x0);
-            let shifts: [Dual<6>; 6] = std::array::from_fn(|i| Dual::variable(base[i], i));
-            let npv = fixture.eval_bespoke(shifts);
-            npv.val + npv.d.iter().sum::<f64>()
-        },
+        x0,
+        h,
+        |x, _| fixture.eval_bespoke(x),
+        |x, _| fixture.eval_bespoke(x),
     )
 }
 
@@ -569,43 +491,17 @@ pub fn benchmark_il_cococat_dsr_fft_ordered(scale: usize, reversed: bool) -> Com
     let fft_method = SeverityConvolutionMethod::DampedFft { grid_power };
     let x0 = [0.0_f64; 6];
     let h = 5.0e-4;
-    let (warmup_iters, samples) = configured_counts(2, 7);
-
-    run_comparison_ordered(
-        "176_il_cococat_dsr_fft",
-        "13 bumped Damped-FFT Longstaff DSR CocoCat evaluations vs single-pass Palmowski–Rolski Dual2<6>",
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+    run_diagonal_ordered(
+        (
+            "176_il_cococat_dsr_fft",
+            "13 bumped Damped-FFT Longstaff DSR CocoCat evaluations vs single-pass Palmowski–Rolski Dual2<6>",
+        ),
         1.0e-4,
         reversed,
-        || {
-            let base = black_box(x0);
-            let v0 = eval_cococat_dsr(base, fft_method, time_quadrature_nodes);
-            let mut acc = v0;
-            for i in 0..6 {
-                let mut up = base;
-                let mut dn = base;
-                up[i] += h;
-                dn[i] -= h;
-                let vp = eval_cococat_dsr(up, fft_method, time_quadrature_nodes);
-                let vm = eval_cococat_dsr(dn, fft_method, time_quadrature_nodes);
-                acc += (vp - vm) / (2.0 * h) + (vp - 2.0 * v0 + vm) / (h * h);
-            }
-            acc
-        },
-        || {
-            let base = black_box(x0);
-            let shifts: [Dual2<6>; 6] = std::array::from_fn(|i| Dual2::variable(base[i], i));
-            let p = eval_cococat_dsr(
-                shifts,
-                SeverityConvolutionMethod::Auto,
-                time_quadrature_nodes,
-            );
-            p.val + p.d1.iter().sum::<f64>() + (0..6).map(|i| p.d2[i][i]).sum::<f64>()
-        },
+        x0,
+        (h, 1.),
+        |x, _| eval_cococat_dsr(x, fft_method, time_quadrature_nodes),
+        |x, _| eval_cococat_dsr(x, SeverityConvolutionMethod::Auto, time_quadrature_nodes),
     )
 }
 
@@ -703,19 +599,13 @@ pub fn benchmark_ccb_regime_delisting_lending_pide_ordered(
     let base_picard = build_ccb_regime_spec(wide, NonlinearHjbSolverMode::PicardFixedPoint, false);
     let howard_spec =
         build_ccb_regime_spec(wide, NonlinearHjbSolverMode::HowardPolicyIteration, true);
-    let (warmup_iters, samples) = configured_counts(2, 7);
-
-    run_comparison_ordered(
+    run_components_ordered(
         "177_ccb_regime_delisting_lending_pide",
         "Picard fixed-point + bumped-FD CCB regime/delisting/lending PIDE vs Howard policy iteration + active-policy tangent Greeks",
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        BenchConfig::one_per_sample(2, 7),
         5.0e-3,
         reversed,
-        || {
+        |out| {
             let mut spec = black_box(base_picard.clone());
             let v0 = solve_regime_delisting_lending_pide(&spec)
                 .expect("Picard base solve")
@@ -774,12 +664,21 @@ pub fn benchmark_ccb_regime_delisting_lending_pide_ordered(
                 .value;
             let fd_cs01 = (v_h_up - v_h_dn) / (2.0 * eps_h) * 1.0e-4;
 
+            out.extend([v0, fd_delta, fd_gamma, fd_borrow_dv01, fd_recall, fd_cs01]);
             v0 + fd_delta + fd_gamma + fd_borrow_dv01 + fd_recall + fd_cs01
         },
-        || {
+        |out| {
             let spec = black_box(&howard_spec);
             let rep = solve_regime_delisting_lending_pide(spec).expect("Howard + tangent solve");
             let g = rep.greeks;
+            out.extend([
+                rep.value,
+                g.delta,
+                g.gamma,
+                g.borrow_fee_dv01,
+                g.recall_hazard_sensitivity,
+                g.credit_spread_cs01,
+            ]);
             rep.value
                 + g.delta
                 + g.gamma

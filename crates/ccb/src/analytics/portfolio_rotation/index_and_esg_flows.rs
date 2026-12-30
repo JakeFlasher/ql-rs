@@ -1,7 +1,10 @@
 //! Convertible index construction and attribution, weight caps, constituent rebalance flows, conversion equity-index free-float jumps, and green/ESG labeled issuance inclusion analytics.
 
-use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use super::portfolio_bridge;
+use crate::analytics::CbAnalyticsContext;
+use crate::analytics::common::{all_finite, cash_products};
+use crate::errors::CcbError;
+use ql_ad::ScaledJetCoeff as Wide;
 use serde::{Deserialize, Serialize};
 
 /// Weighting conventions used by Chinese convertible-bond index families.
@@ -30,6 +33,8 @@ pub struct CbIndexConstituentSpec {
     pub previous_bond_floor: f64,
     pub current_bond_floor: f64,
     pub previous_delta: f64,
+    /// Supply the complete opening portfolio, or omit all weights to construct
+    /// it from prior observations with the same scheme and notice filter.
     pub previous_weight: Option<f64>,
     pub redemption_notice_active: bool,
 }
@@ -58,103 +63,161 @@ pub struct CbIndexSnapshotReport {
     pub index_bond_floor_pull_return: f64,
     pub index_equity_delta_return: f64,
     pub index_valuation_premium_return: f64,
+    /// Half the absolute weight changes from drifted holdings to closing targets.
     pub one_way_turnover: f64,
     pub effective_constituent_count: f64,
     pub weighted_average_double_low: f64,
     pub constituents: Vec<CbIndexConstituentWeight>,
 }
 
-fn cap_cb_index_weights(raw_scores: &[f64], eligible: &[bool], cap: f64) -> Vec<f64> {
-    let mut weights = vec![0.0; raw_scores.len()];
-    let mut active = eligible.to_vec();
-    let mut active_count = active.iter().filter(|value| **value).count();
-    let mut remaining: f64 = 1.0;
-    let mut remaining_score = raw_scores
-        .iter()
-        .zip(eligible.iter())
-        .filter_map(|(score, is_eligible)| is_eligible.then_some(*score))
-        .sum::<f64>();
-
-    while active_count > 0 {
-        if !remaining.is_finite() || remaining <= 0.0 {
-            break;
-        }
-        if !remaining_score.is_finite() || remaining_score <= 0.0 {
-            let equal = remaining / active_count as f64;
-            for (index, is_active) in active.iter_mut().enumerate() {
-                if *is_active {
-                    weights[index] = equal.min(cap);
-                    *is_active = false;
-                }
-            }
-            break;
-        }
-        let mut violators = Vec::new();
-        for (index, is_active) in active.iter().enumerate() {
-            if *is_active {
-                let proposed = remaining * raw_scores[index] / remaining_score;
-                if proposed > cap {
-                    violators.push(index);
-                }
-            }
-        }
-        if violators.is_empty() {
-            for (index, is_active) in active.iter().enumerate() {
-                if *is_active {
-                    weights[index] = remaining * raw_scores[index] / remaining_score;
-                }
-            }
-            break;
-        }
-        for index in violators {
-            if active[index] {
-                weights[index] = cap;
-                active[index] = false;
-                active_count -= 1;
-                remaining -= cap;
-                remaining_score -= raw_scores[index];
-            }
-        }
+// Compute the same portfolio in ordinary or extended-range units.
+trait IndexAmount:
+    Copy
+    + Default
+    + PartialEq
+    + std::ops::Add<Output = Self>
+    + std::ops::Sub<Output = Self>
+    + std::ops::Mul<Output = Self>
+    + std::ops::Mul<f64, Output = Self>
+    + std::ops::Div<Output = Self>
+    + std::ops::Div<f64, Output = Self>
+{
+    fn from_f64(x: f64) -> Self;
+    fn to_f64(self) -> f64;
+}
+impl IndexAmount for f64 {
+    fn from_f64(x: f64) -> Self {
+        x
     }
+    fn to_f64(self) -> f64 {
+        self
+    }
+}
+impl IndexAmount for Wide {
+    fn from_f64(x: f64) -> Self {
+        Wide::from_f64(x)
+    }
+    fn to_f64(self) -> f64 {
+        Wide::to_f64(self)
+    }
+}
 
-    // Correct only the final floating-point residue.  The cap feasibility
-    // check performed by the public routine guarantees that there is room for
-    // this adjustment without changing the water-filling solution.
-    let mut residual = 1.0 - weights.iter().sum::<f64>();
-    if residual.abs() > 1e-15 {
-        if residual > 0.0 {
-            for (index, is_eligible) in eligible.iter().enumerate() {
-                if !*is_eligible {
-                    continue;
-                }
-                let room = (cap + 1e-14 - weights[index]).max(0.0);
-                let add = residual.min(room);
-                weights[index] += add;
-                residual -= add;
-                if residual.abs() <= 1e-15 {
-                    break;
-                }
-            }
+fn total<T: IndexAmount>(xs: &[T]) -> T {
+    xs.iter().copied().fold(T::default(), |s, x| s + x)
+}
+
+struct IndexWeights<T> {
+    uncapped: Vec<T>,
+    capped: Vec<T>,
+    double_low: Vec<f64>,
+}
+
+// Redistribute excess weight in proportion to the remaining scores. Re-sum
+// the uncapped names each round, since their total can be far below an ulp
+// of the previous largest name.
+fn index_weights<T: IndexAmount>(
+    rows: &[CbIndexConstituentSpec],
+    scheme: CbIndexWeightingScheme,
+    cap: f64,
+    exclude_calls: bool,
+    opening: bool,
+) -> Result<IndexWeights<T>, CcbError> {
+    let w = T::from_f64;
+    let mut scores = Vec::with_capacity(rows.len());
+    let mut double_low = Vec::with_capacity(rows.len());
+    for r in rows {
+        let (par, clean, accrued, parity) = if opening {
+            (
+                r.previous_outstanding_par,
+                r.previous_clean_price,
+                r.previous_accrued_interest,
+                r.previous_parity,
+            )
         } else {
-            for (index, is_eligible) in eligible.iter().enumerate() {
-                if !*is_eligible {
-                    continue;
-                }
-                let remove = (-residual).min(weights[index]);
-                weights[index] -= remove;
-                residual += remove;
-                if residual.abs() <= 1e-15 {
-                    break;
+            (
+                r.current_outstanding_par,
+                r.current_clean_price,
+                r.current_accrued_interest,
+                r.current_parity,
+            )
+        };
+        let premium = (clean - parity) / parity;
+        let low = clean + 100. * premium;
+        double_low.push(low);
+        if !low.is_finite()
+            && (!opening || matches!(scheme, CbIndexWeightingScheme::InverseDoubleLow))
+        {
+            return Err(CcbError::NonFiniteResult);
+        }
+        let score = if exclude_calls && r.redemption_notice_active {
+            T::default()
+        } else {
+            match scheme {
+                CbIndexWeightingScheme::OutstandingMarketValue => (w(clean) + w(accrued)) * par,
+                CbIndexWeightingScheme::EqualWeight => w(1.),
+                CbIndexWeightingScheme::InverseDoubleLow => w(1.) / low.max(50.),
+                CbIndexWeightingScheme::BalancedParityWindow {
+                    min_parity,
+                    max_parity,
+                } => {
+                    if (min_parity..=max_parity).contains(&parity) {
+                        w(1.) / premium.abs().max(0.05)
+                    } else {
+                        T::default()
+                    }
                 }
             }
-        }
+        };
+        scores.push(score);
     }
-    weights
+    let count = scores.iter().filter(|x| **x != T::default()).count();
+    if count == 0 {
+        return Err(CcbError::InvalidRequest(
+            "CB index has no eligible constituents".into(),
+        ));
+    }
+    if cap * (count as f64) < 1. - 1e-12 {
+        return Err(CcbError::InvalidRequest(
+            "constituent cap cannot accommodate the eligible universe".into(),
+        ));
+    }
+    let mut sum = total(&scores);
+    let uncapped = scores.iter().map(|&x| x / sum).collect();
+    let mut capped = vec![T::default(); rows.len()];
+    let mut remaining = w(1.);
+    while sum != T::default() {
+        let scale = remaining / sum;
+        let mut clipped = false;
+        for (x, y) in scores.iter_mut().zip(&mut capped) {
+            if *x == T::default() {
+                continue;
+            }
+            *y = scale * *x;
+            if y.to_f64() > cap {
+                *y = w(cap);
+                *x = T::default();
+                clipped = true;
+                remaining = remaining - w(cap);
+            }
+        }
+        if !clipped {
+            break;
+        }
+        sum = total(&scores);
+    }
+    Ok(IndexWeights {
+        uncapped,
+        capped,
+        double_low,
+    })
 }
 
 /// Construct a deterministic Chinese convertible-bond index and decompose
 /// each constituent's dirty return into carry, bond-floor, equity-delta, and
-/// valuation-premium components.
+/// valuation-premium components. The opening holdings earn the period return.
+/// A paid coupon stays with its bond for the pre-rebalance drift. Par changes
+/// affect the next target weights. For membership changes provide the opening
+/// weights explicitly, including a positive position in any departing name.
 pub fn build_and_attribute_cb_index(
     constituents: &[CbIndexConstituentSpec],
     scheme: CbIndexWeightingScheme,
@@ -194,8 +257,14 @@ pub fn build_and_attribute_cb_index(
         ));
     }
 
+    if !super::distinct_bonds(constituents.iter().map(|x| x.bond_id.as_str())) {
+        return Err(CcbError::InvalidRequest(
+            "bond identifiers must be non-empty and unique".into(),
+        ));
+    }
+    let mut wide = false;
     for constituent in constituents {
-        let finite = [
+        let values = [
             constituent.previous_outstanding_par,
             constituent.current_outstanding_par,
             constituent.previous_clean_price,
@@ -208,14 +277,18 @@ pub fn build_and_attribute_cb_index(
             constituent.previous_bond_floor,
             constituent.current_bond_floor,
             constituent.previous_delta,
-        ]
-        .iter()
-        .all(|value| value.is_finite());
+            constituent.previous_weight.unwrap_or(0.),
+        ];
+        // Reserve headroom for par times dirty price, relative weights,
+        // growth and the normalized closing portfolio.
+        wide |= values
+            .iter()
+            .any(|&v| v != 0. && !(1e-28..=1e28).contains(&v));
+
         let previous_weight_valid = constituent
             .previous_weight
             .is_none_or(|weight| weight.is_finite() && weight >= 0.0);
-        if constituent.bond_id.is_empty()
-            || !finite
+        if !all_finite(&values)
             || !previous_weight_valid
             || constituent.previous_outstanding_par <= 0.0
             || constituent.current_outstanding_par <= 0.0
@@ -236,156 +309,133 @@ pub fn build_and_attribute_cb_index(
         }
     }
 
-    let eligible = constituents
-        .iter()
-        .map(|constituent| {
-            let redemption_ok = !exclude_redemption_notice || !constituent.redemption_notice_active;
-            let parity_ok = match scheme {
-                CbIndexWeightingScheme::BalancedParityWindow {
-                    min_parity,
-                    max_parity,
-                } => {
-                    constituent.current_parity >= min_parity
-                        && constituent.current_parity <= max_parity
-                }
-                _ => true,
-            };
-            redemption_ok && parity_ok
-        })
-        .collect::<Vec<_>>();
-    let eligible_count = eligible.iter().filter(|value| **value).count();
-    if eligible_count == 0 {
-        return Err(crate::errors::CbPricingError::InvalidRequest(
-            "CB index has no eligible constituents".into(),
-        ));
-    }
-    if max_constituent_weight * (eligible_count as f64) < 1.0 - 1e-12 {
-        return Err(crate::errors::CbPricingError::InvalidRequest(
-            "constituent cap cannot accommodate the eligible universe".into(),
-        ));
-    }
+    let run = if wide {
+        index_snapshot::<Wide>
+    } else {
+        index_snapshot::<f64>
+    };
+    run(
+        constituents,
+        scheme,
+        max_constituent_weight,
+        exclude_redemption_notice,
+        base_index_level,
+    )
+}
 
-    let mut double_low_scores = Vec::with_capacity(constituents.len());
-    let mut raw_scores = Vec::with_capacity(constituents.len());
-    for (constituent, is_eligible) in constituents.iter().zip(eligible.iter().copied()) {
-        let double_low_score = constituent.current_clean_price
-            + 100.0 * (constituent.current_clean_price / constituent.current_parity - 1.0);
-        if !double_low_score.is_finite() {
-            return Err(crate::errors::CbPricingError::NonFiniteResult);
-        }
-        double_low_scores.push(double_low_score);
-        let raw = if !is_eligible {
-            0.0
-        } else {
-            match scheme {
-                CbIndexWeightingScheme::OutstandingMarketValue => {
-                    constituent.current_outstanding_par
-                        * (constituent.current_clean_price + constituent.current_accrued_interest)
-                        / 100.0
-                }
-                CbIndexWeightingScheme::EqualWeight => 1.0,
-                CbIndexWeightingScheme::InverseDoubleLow => 1.0 / double_low_score.max(50.0),
-                CbIndexWeightingScheme::BalancedParityWindow { .. } => {
-                    1.0 / (constituent.current_clean_price / constituent.current_parity - 1.0)
-                        .abs()
-                        .max(0.05)
-                }
-            }
-        };
-        if !raw.is_finite() || (is_eligible && raw <= 0.0) {
-            return Err(crate::errors::CbPricingError::NonFiniteResult);
-        }
-        raw_scores.push(raw);
+// A clean-price change can offset an accrued coupon to the last cent.
+// Keep ordinary grouping except where cancellation could hide income.
+fn net_cash<T: IndexAmount, const N: usize>(raw: T, scale: f64, legs: [f64; N]) -> T {
+    if scale > 0. && raw.to_f64().abs() <= 1e-8 * scale {
+        T::from_f64(cash_products(legs.map(|v| [v])))
+    } else {
+        raw
     }
-    let raw_sum = raw_scores.iter().sum::<f64>();
-    if !raw_sum.is_finite() || raw_sum <= 0.0 {
-        return Err(crate::errors::CbPricingError::NonFiniteResult);
-    }
-    let uncapped_weights = raw_scores
-        .iter()
-        .map(|score| *score / raw_sum)
-        .collect::<Vec<_>>();
-    let capped_weights = cap_cb_index_weights(&raw_scores, &eligible, max_constituent_weight);
+}
 
-    let supplied_previous_sum = constituents
-        .iter()
-        .filter_map(|constituent| constituent.previous_weight)
-        .sum::<f64>();
-    let normalize_supplied_previous = constituents
-        .iter()
-        .all(|constituent| constituent.previous_weight.is_some())
-        && supplied_previous_sum.is_finite()
-        && supplied_previous_sum > 0.0;
-    let previous_weights = constituents
-        .iter()
-        .enumerate()
-        .map(|(index, constituent)| {
-            constituent
-                .previous_weight
-                .map_or(capped_weights[index], |weight| {
-                    if normalize_supplied_previous {
-                        weight / supplied_previous_sum
-                    } else {
-                        capped_weights[index]
-                    }
-                })
-        })
-        .collect::<Vec<_>>();
+fn index_snapshot<T: IndexAmount>(
+    constituents: &[CbIndexConstituentSpec],
+    scheme: CbIndexWeightingScheme,
+    max_constituent_weight: f64,
+    exclude_redemption_notice: bool,
+    base_index_level: f64,
+) -> Result<CbIndexSnapshotReport, CcbError> {
+    let target = index_weights::<T>(
+        constituents,
+        scheme,
+        max_constituent_weight,
+        exclude_redemption_notice,
+        false,
+    )?;
+    let w = T::from_f64;
+    let previous_weights = if constituents.iter().all(|c| c.previous_weight.is_none()) {
+        index_weights(
+            constituents,
+            scheme,
+            max_constituent_weight,
+            exclude_redemption_notice,
+            true,
+        )?
+        .capped
+    } else {
+        let mut prior = constituents
+            .iter()
+            .filter_map(|c| c.previous_weight.map(w))
+            .collect::<Vec<_>>();
+        let sum = total(&prior);
+        if prior.len() != constituents.len() || sum == T::default() {
+            return Err(CcbError::InvalidRequest(
+                "supply all opening index weights with positive total, or none".into(),
+            ));
+        }
+        for x in &mut prior {
+            *x = *x / sum;
+        }
+        prior
+    };
 
     let mut reports = Vec::with_capacity(constituents.len());
-    let mut index_total_return = 0.0;
-    let mut index_coupon_and_accrual_return = 0.0;
-    let mut index_bond_floor_pull_return = 0.0;
-    let mut index_equity_delta_return = 0.0;
-    let mut index_valuation_premium_return = 0.0;
-    let mut one_way_turnover = 0.0;
-    let mut weighted_average_double_low = 0.0;
+    let mut index_returns = [T::default(); 5];
+    let mut closing = Vec::with_capacity(constituents.len());
+    let mut weighted_average_double_low = T::default();
     let mut capped_square_sum = 0.0;
-    for index in 0..constituents.len() {
-        let constituent = &constituents[index];
-        let previous_dirty =
-            constituent.previous_clean_price + constituent.previous_accrued_interest;
-        let current_dirty = constituent.current_clean_price + constituent.current_accrued_interest;
-        if !previous_dirty.is_finite() || previous_dirty <= 0.0 || !current_dirty.is_finite() {
-            return Err(crate::errors::CbPricingError::NonFiniteResult);
+    for (i, c) in constituents.iter().enumerate() {
+        let opening_dirty = w(c.previous_clean_price) + w(c.previous_accrued_interest);
+        let closing_dirty = w(c.current_clean_price) + w(c.current_accrued_interest);
+        let coupon = w(c.coupon_paid_per_100);
+        let clean_change = w(c.current_clean_price) - w(c.previous_clean_price);
+        let change = c.current_accrued_interest - c.previous_accrued_interest;
+        let cash = [
+            c.current_accrued_interest,
+            -c.previous_accrued_interest,
+            c.coupon_paid_per_100,
+        ];
+        let accrual = net_cash(w(change) + coupon, change.abs(), cash);
+        let dirty_change = net_cash(
+            clean_change + accrual,
+            (c.current_clean_price - c.previous_clean_price).abs(),
+            [
+                c.current_clean_price,
+                -c.previous_clean_price,
+                cash[0],
+                cash[1],
+                cash[2],
+            ],
+        );
+        let floor = w(c.current_bond_floor) - w(c.previous_bond_floor);
+        let delta = (w(c.current_parity) - w(c.previous_parity)) * c.previous_delta;
+        let returns = [
+            dirty_change,
+            accrual,
+            floor,
+            delta,
+            clean_change - floor - delta,
+        ]
+        .map(|x| x / opening_dirty);
+        let values = returns.map(T::to_f64);
+        if !all_finite(&values) {
+            return Err(CcbError::NonFiniteResult);
         }
-        let total_return =
-            (current_dirty + constituent.coupon_paid_per_100 - previous_dirty) / previous_dirty;
-        let coupon_and_accrual_return = (constituent.current_accrued_interest
-            - constituent.previous_accrued_interest
-            + constituent.coupon_paid_per_100)
-            / previous_dirty;
-        let bond_floor_pull_return =
-            (constituent.current_bond_floor - constituent.previous_bond_floor) / previous_dirty;
-        let equity_delta_return = constituent.previous_delta
-            * (constituent.current_parity - constituent.previous_parity)
-            / previous_dirty;
-        let valuation_premium_return = total_return
-            - (coupon_and_accrual_return + bond_floor_pull_return + equity_delta_return);
-        let values = [
+        for (sum, r) in index_returns.iter_mut().zip(returns) {
+            *sum = *sum + previous_weights[i] * r;
+        }
+        closing.push(previous_weights[i] * ((closing_dirty + coupon) / opening_dirty));
+        let capped_weight = target.capped[i].to_f64();
+        weighted_average_double_low =
+            weighted_average_double_low + target.capped[i] * target.double_low[i];
+        capped_square_sum += capped_weight * capped_weight;
+        let [
             total_return,
             coupon_and_accrual_return,
             bond_floor_pull_return,
             equity_delta_return,
             valuation_premium_return,
-        ];
-        if !all_finite(&values) {
-            return Err(crate::errors::CbPricingError::NonFiniteResult);
-        }
-        let previous_weight = previous_weights[index];
-        index_total_return += previous_weight * total_return;
-        index_coupon_and_accrual_return += previous_weight * coupon_and_accrual_return;
-        index_bond_floor_pull_return += previous_weight * bond_floor_pull_return;
-        index_equity_delta_return += previous_weight * equity_delta_return;
-        index_valuation_premium_return += previous_weight * valuation_premium_return;
-        one_way_turnover += (capped_weights[index] - previous_weight).abs();
-        weighted_average_double_low += capped_weights[index] * double_low_scores[index];
-        capped_square_sum += capped_weights[index] * capped_weights[index];
+        ] = values;
         reports.push(CbIndexConstituentWeight {
-            bond_id: constituent.bond_id.clone(),
-            uncapped_weight: uncapped_weights[index],
-            capped_weight: capped_weights[index],
-            double_low_score: double_low_scores[index],
+            bond_id: c.bond_id.clone(),
+            uncapped_weight: target.uncapped[i].to_f64(),
+            capped_weight,
+            double_low_score: target.double_low[i],
             total_return,
             coupon_and_accrual_return,
             bond_floor_pull_return,
@@ -393,8 +443,23 @@ pub fn build_and_attribute_cb_index(
             valuation_premium_return,
         });
     }
-    let current_index_level = base_index_level * (1.0 + index_total_return);
-    one_way_turnover *= 0.5;
+    let [
+        index_total_return,
+        index_coupon_and_accrual_return,
+        index_bond_floor_pull_return,
+        index_equity_delta_return,
+        index_valuation_premium_return,
+    ] = index_returns.map(T::to_f64);
+    let weighted_average_double_low = weighted_average_double_low.to_f64();
+    let gross = total(&closing);
+    let current_index_level = (gross * base_index_level).to_f64();
+    let target_total = total(&target.capped);
+    let one_way_turnover = 0.5
+        * closing
+            .iter()
+            .zip(&target.capped)
+            .map(|(&held, &w)| ((held / gross).to_f64() - (w / target_total).to_f64()).abs())
+            .sum::<f64>();
     let effective_constituent_count = 1.0 / capped_square_sum;
     let all_outputs = [
         index_total_return,
@@ -499,27 +564,20 @@ pub fn evaluate_cb_equal_vs_cap_weight_rebalance_and_volatility_harvest(
     }
 
     let n = spec.constituents.len() as f64;
-    let eq_w = 1.0 / n;
-    let total_par = spec
-        .constituents
-        .iter()
-        .map(|row| row.outstanding_par_amount_million_cny)
-        .sum::<f64>();
-    if !total_par.is_finite() || total_par <= 0.0 {
-        return Err(crate::errors::CcbError::InvalidMarketData(
-            "portfolio outstanding par total must be finite and positive".into(),
+    if spec.average_pairwise_correlation < -1. / (n - 1.) {
+        return Err(CcbError::InvalidMarketData(
+            "average correlation is below the positive semidefinite bound".into(),
         ));
     }
+    let eq_w = 1.0 / n;
+    let total_par = spec.constituents.iter().fold(Wide::ZERO, |s, r| {
+        s + Wide::from_f64(r.outstanding_par_amount_million_cny)
+    });
     let cap_weights = spec
         .constituents
         .iter()
-        .map(|row| row.outstanding_par_amount_million_cny / total_par)
+        .map(|r| (Wide::from_f64(r.outstanding_par_amount_million_cny) / total_par).to_f64())
         .collect::<Vec<_>>();
-    if !all_finite(&cap_weights) {
-        return Err(crate::errors::CcbError::InvalidMarketData(
-            "portfolio cap weights must be finite".into(),
-        ));
-    }
     let cap_weight_herfindahl_concentration_index = cap_weights
         .iter()
         .map(|weight| weight * weight)
@@ -567,24 +625,22 @@ pub fn evaluate_cb_equal_vs_cap_weight_rebalance_and_volatility_harvest(
             .zip(cap_weights.iter())
             .map(|(drifted, cap)| (drifted - cap).abs())
             .sum::<f64>();
-    let average_constituent_variance = spec
+    // Half the difference between average variance and portfolio variance.
+    // The pairwise terms use distinct names, including for unequal volatilities.
+    let mean_vol = spec
         .constituents
         .iter()
-        .map(|row| eq_w * row.annualized_volatility * row.annualized_volatility)
+        .map(|r| eq_w * r.annualized_volatility)
         .sum::<f64>();
-    let average_constituent_volatility = spec
+    let dispersion = spec
         .constituents
         .iter()
-        .map(|row| eq_w * row.annualized_volatility)
+        .map(|r| eq_w * (r.annualized_volatility - mean_vol).powi(2))
         .sum::<f64>();
-    let equal_weight_portfolio_variance = eq_w * average_constituent_variance
-        + (1.0 - eq_w)
-            * spec.average_pairwise_correlation
-            * average_constituent_volatility
-            * average_constituent_volatility;
+    let rho = spec.average_pairwise_correlation;
     let theoretical_volatility_harvest_bonus = 0.5
-        * (average_constituent_variance - equal_weight_portfolio_variance).max(0.0)
-        * spec.rebalance_horizon_years;
+        * spec.rebalance_horizon_years
+        * ((1. - eq_w) * (1. - rho) * mean_vol.powi(2) + (1. - eq_w * (1. - rho)) * dispersion);
     let equal_weight_rebalance_transaction_cost =
         2.0 * one_way_turnover_to_equal_weight * (spec.one_way_transaction_cost_bps * 1e-4);
     let net_rebalance_harvest_edge =
@@ -600,7 +656,7 @@ pub fn evaluate_cb_equal_vs_cap_weight_rebalance_and_volatility_harvest(
         equal_weight_rebalance_transaction_cost,
         net_rebalance_harvest_edge,
     };
-    if [
+    if !all_finite(&[
         report.cap_weight_herfindahl_concentration_index,
         report.equal_weight_herfindahl_concentration_index,
         report.equal_weight_period_return,
@@ -610,10 +666,7 @@ pub fn evaluate_cb_equal_vs_cap_weight_rebalance_and_volatility_harvest(
         report.theoretical_volatility_harvest_bonus,
         report.equal_weight_rebalance_transaction_cost,
         report.net_rebalance_harvest_edge,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "portfolio rebalance result is non-finite".into(),
         ));
@@ -753,8 +806,7 @@ impl CbIndexConstituentRebalanceFlowSpec {
         bond_average_daily_turnover_million_yuan: f64,
         temporary_impact_bps_per_adv: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let candidate = Self {
             is_addition_event,
             bond_outstanding_par_million_yuan,
@@ -787,7 +839,7 @@ pub struct CbIndexConstituentRebalanceFlowReport {
 
 fn validate_cb_index_constituent_rebalance_flow_spec(
     spec: &CbIndexConstituentRebalanceFlowSpec,
-) -> Result<(), crate::errors::CcbError> {
+) -> Result<Wide, CcbError> {
     let finite_fields = [
         spec.bond_outstanding_par_million_yuan,
         spec.total_index_universe_par_million_yuan,
@@ -805,21 +857,22 @@ fn validate_cb_index_constituent_rebalance_flow_spec(
         && spec.bond_dirty_price_per_100 <= 500.0
         && spec.index_weighted_average_dirty_price_per_100 > 0.0
         && spec.index_weighted_average_dirty_price_per_100 <= 500.0
-        && spec.total_index_universe_par_million_yuan
-            * spec.index_weighted_average_dirty_price_per_100
-            >= spec.bond_outstanding_par_million_yuan * spec.bond_dirty_price_per_100
         && spec.total_passive_etf_aum_million_yuan >= 0.0
         && spec.active_benchmark_hugger_aum_million_yuan >= 0.0
         && (1..=30).contains(&spec.rebalance_execution_window_days)
         && spec.bond_average_daily_turnover_million_yuan > 0.0
         && spec.temporary_impact_bps_per_adv >= 0.0
         && spec.temporary_impact_bps_per_adv <= 1_000.0;
-    if !valid {
+    let holding =
+        Wide::from_f64(spec.bond_outstanding_par_million_yuan) * spec.bond_dirty_price_per_100;
+    let universe = Wide::from_f64(spec.total_index_universe_par_million_yuan)
+        * spec.index_weighted_average_dirty_price_per_100;
+    if !valid || (holding - universe).hi > 0. {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "invalid CB index constituent rebalance-flow input".into(),
         ));
     }
-    Ok(())
+    Ok(holding / universe)
 }
 
 /// Quantify the mechanically induced flow and square-root temporary impact of
@@ -827,25 +880,21 @@ fn validate_cb_index_constituent_rebalance_flow_spec(
 pub fn evaluate_cb_index_constituent_rebalance_flow(
     spec: &CbIndexConstituentRebalanceFlowSpec,
 ) -> Result<CbIndexConstituentRebalanceFlowReport, crate::errors::CcbError> {
-    validate_cb_index_constituent_rebalance_flow_spec(spec)?;
+    let weight = validate_cb_index_constituent_rebalance_flow_spec(spec)?;
     let constituent_par_weight =
         spec.bond_outstanding_par_million_yuan / spec.total_index_universe_par_million_yuan;
-    let constituent_market_value_weight = spec.bond_outstanding_par_million_yuan
-        * spec.bond_dirty_price_per_100
-        / (spec.total_index_universe_par_million_yuan
-            * spec.index_weighted_average_dirty_price_per_100);
-    let direction = if spec.is_addition_event { 1.0 } else { -1.0 };
-    let mandatory_passive_flow_million_yuan =
-        direction * constituent_market_value_weight * spec.total_passive_etf_aum_million_yuan;
-    let total_benchmark_rebalance_flow_million_yuan = direction
-        * constituent_market_value_weight
-        * (spec.total_passive_etf_aum_million_yuan
-            + 0.50 * spec.active_benchmark_hugger_aum_million_yuan);
-    let daily_rebalance_adv_multiple = (total_benchmark_rebalance_flow_million_yuan.abs()
-        / spec.rebalance_execution_window_days as f64)
+    let constituent_market_value_weight = weight.to_f64();
+    let direction = if spec.is_addition_event { 1. } else { -1. };
+    let passive = weight * spec.total_passive_etf_aum_million_yuan;
+    let flow = passive + weight * spec.active_benchmark_hugger_aum_million_yuan * 0.50;
+    let mandatory_passive_flow_million_yuan = direction * passive.to_f64();
+    let total_benchmark_rebalance_flow_million_yuan = direction * flow.to_f64();
+    let daily = flow
+        / (spec.rebalance_execution_window_days as f64)
         / spec.bond_average_daily_turnover_million_yuan;
-    let expected_rebalance_price_pressure_bps =
-        direction * spec.temporary_impact_bps_per_adv * daily_rebalance_adv_multiple.sqrt();
+    let daily_rebalance_adv_multiple = daily.to_f64();
+    let expected_rebalance_price_pressure_bps = direction
+        * (ql_math::scaled_math::scaled_sqrt(daily) * spec.temporary_impact_bps_per_adv).to_f64();
     let expected_post_rebalance_dirty_price_per_100 = (spec.bond_dirty_price_per_100
         * (1.0 + expected_rebalance_price_pressure_bps * 1e-4))
         .max(1.0);
@@ -903,8 +952,7 @@ impl CbConversionEquityIndexFreeFloatJumpSpec {
         index_total_free_float_mcap_million_yuan: f64,
         stock_average_daily_turnover_million_yuan: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        portfolio_bridge(ctx)?;
         let conversion_price_yuan = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date);
@@ -919,7 +967,7 @@ impl CbConversionEquityIndexFreeFloatJumpSpec {
             index_total_free_float_mcap_million_yuan,
             stock_average_daily_turnover_million_yuan,
         };
-        let _ = evaluate_cb_conversion_equity_index_free_float_jump(&candidate)?;
+        evaluate_cb_conversion_equity_index_free_float_jump(&candidate)?;
         Ok(candidate)
     }
 }
@@ -955,7 +1003,7 @@ fn csi_inclusion_factor(ff_ratio: f64) -> f64 {
 pub fn evaluate_cb_conversion_equity_index_free_float_jump(
     spec: &CbConversionEquityIndexFreeFloatJumpSpec,
 ) -> Result<CbConversionEquityIndexFreeFloatJumpReport, crate::errors::CcbError> {
-    let valid = [
+    let valid = all_finite(&[
         spec.pre_conversion_total_shares_million,
         spec.pre_conversion_free_float_shares_million,
         spec.converted_cb_par_million_yuan,
@@ -965,10 +1013,7 @@ pub fn evaluate_cb_conversion_equity_index_free_float_jump(
         spec.tracking_equity_etf_total_aum_million_yuan,
         spec.index_total_free_float_mcap_million_yuan,
         spec.stock_average_daily_turnover_million_yuan,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (50.0..=500_000.0).contains(&spec.pre_conversion_total_shares_million)
+    ]) && (50.0..=500_000.0).contains(&spec.pre_conversion_total_shares_million)
         && (5.0..=500_000.0).contains(&spec.pre_conversion_free_float_shares_million)
         && spec.pre_conversion_free_float_shares_million
             <= spec.pre_conversion_total_shares_million
@@ -988,9 +1033,26 @@ pub fn evaluate_cb_conversion_equity_index_free_float_jump(
         spec.converted_cb_par_million_yuan / spec.conversion_price_yuan;
     let newly_converted_free_float_shares_million =
         newly_converted_total_shares_million * (1.0 - spec.insider_converted_share_fraction);
-    let total_share_expansion_ratio =
+    let mut total_share_expansion_ratio =
         newly_converted_total_shares_million / spec.pre_conversion_total_shares_million;
-    let triggers_csi_5pct_adhoc_adjustment = total_share_expansion_ratio >= 0.05;
+    // At the trigger compare 20 times converted par against the quoted
+    // conversion price times outstanding shares before rounding either ratio.
+    let triggers_csi_5pct_adhoc_adjustment =
+        if (total_share_expansion_ratio - 0.05).abs() <= f64::EPSILON {
+            let margin = cash_products([
+                [20., spec.converted_cb_par_million_yuan],
+                [
+                    -spec.conversion_price_yuan,
+                    spec.pre_conversion_total_shares_million,
+                ],
+            ]);
+            if margin == 0. {
+                total_share_expansion_ratio = 0.05;
+            }
+            margin >= 0.
+        } else {
+            total_share_expansion_ratio >= 0.05
+        };
     let pre_conversion_free_float_ratio =
         spec.pre_conversion_free_float_shares_million / spec.pre_conversion_total_shares_million;
     let post_total_shares =
@@ -1028,7 +1090,7 @@ pub fn evaluate_cb_conversion_equity_index_free_float_jump(
         passive_equity_etf_buying_inflow_million_yuan,
         passive_inflow_to_adv_ratio,
     };
-    if [
+    if !all_finite(&[
         report.newly_converted_total_shares_million,
         report.newly_converted_free_float_shares_million,
         report.total_share_expansion_ratio,
@@ -1038,10 +1100,7 @@ pub fn evaluate_cb_conversion_equity_index_free_float_jump(
         report.post_conversion_csi_inclusion_factor,
         report.passive_equity_etf_buying_inflow_million_yuan,
         report.passive_inflow_to_adv_ratio,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidSpec(
             "invalid cb conversion equity index free float jump spec".into(),
         ));
@@ -1084,20 +1143,16 @@ impl CbGreenAndSciTechInnovationLabeledIssuanceGreeniumSpec {
         proceeds_misallocation_fraction: f64,
         greenwashing_spread_repricing_penalty_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         // Validate even inactive scenario inputs before selecting the proxy.
-        if [
+        if !all_finite(&[
             labeled_project_investment_ratio_of_proceeds,
             esg_mandate_greenium_yield_compression_bps,
             sci_tech_policy_funding_discount_bps,
             annual_third_party_green_verification_cost_million_yuan,
             proceeds_misallocation_fraction,
             greenwashing_spread_repricing_penalty_bps,
-        ]
-        .iter()
-        .any(|value| !value.is_finite())
-            || !(0.0..=1.0).contains(&labeled_project_investment_ratio_of_proceeds)
+        ]) || !(0.0..=1.0).contains(&labeled_project_investment_ratio_of_proceeds)
             || !(0.0..=150.0).contains(&esg_mandate_greenium_yield_compression_bps)
             || !(0.0..=100.0).contains(&sci_tech_policy_funding_discount_bps)
             || !(0.0..=20.0).contains(&annual_third_party_green_verification_cost_million_yuan)
@@ -1160,7 +1215,7 @@ pub struct CbGreenAndSciTechInnovationLabeledIssuanceGreeniumReport {
 fn cb_green_and_sci_tech_labeled_greenium_inputs_valid(
     spec: &CbGreenAndSciTechInnovationLabeledIssuanceGreeniumSpec,
 ) -> bool {
-    [
+    all_finite(&[
         spec.issue_par_million_yuan,
         spec.unlabeled_pure_bond_floor_per_100,
         spec.modified_duration_years,
@@ -1171,10 +1226,7 @@ fn cb_green_and_sci_tech_labeled_greenium_inputs_valid(
         spec.green_project_allocation_ratio,
         spec.statutory_green_allocation_floor_ratio,
         spec.realized_carbon_reduction_kpi_completion_ratio,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (50.0..=50_000.0).contains(&spec.issue_par_million_yuan)
+    ]) && (50.0..=50_000.0).contains(&spec.issue_par_million_yuan)
         && (60.0..=125.0).contains(&spec.unlabeled_pure_bond_floor_per_100)
         && (0.20..=6.0).contains(&spec.modified_duration_years)
         && (0.0..=150.0).contains(&spec.esg_institutional_greenium_spread_compression_bps)
@@ -1246,7 +1298,7 @@ pub fn evaluate_cb_green_and_sci_tech_innovation_labeled_issuance_greenium(
         greenwashing_reclassification_valuation_shock_per_100,
         triggers_greenwashing_reclassification_and_subsidy_clawback,
     };
-    if [
+    if !all_finite(&[
         report.gross_annual_municipal_subsidy_million_yuan,
         report.net_annual_issuer_subsidy_benefit_million_yuan,
         report.issuer_effective_financing_cost_reduction_bps,
@@ -1254,10 +1306,7 @@ pub fn evaluate_cb_green_and_sci_tech_innovation_labeled_issuance_greenium(
         report.greenium_bond_floor_uplift_per_100,
         report.total_issue_greenium_valuation_premium_million_yuan,
         report.greenwashing_reclassification_valuation_shock_per_100,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "CB green and sci-tech labeled issuance greenium result is non-finite".into(),
         ));
@@ -1299,8 +1348,7 @@ impl CbCsiConvertibleIndexConstituentWeightCapAndRebalanceFlowSpec {
         constituent_average_daily_turnover_million_yuan: f64,
         rebalance_flow_price_impact_bps_per_adv: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let candidate = Self {
             constituent_remaining_par_million_yuan,
             constituent_cb_dirty_price_per_100: bridge.effective_dirty_price_per_100,
@@ -1314,9 +1362,7 @@ impl CbCsiConvertibleIndexConstituentWeightCapAndRebalanceFlowSpec {
             constituent_average_daily_turnover_million_yuan,
             rebalance_flow_price_impact_bps_per_adv,
         };
-        let _ = evaluate_cb_csi_convertible_index_constituent_weight_cap_and_rebalance_flow(
-            &candidate,
-        )?;
+        evaluate_cb_csi_convertible_index_constituent_weight_cap_and_rebalance_flow(&candidate)?;
         Ok(candidate)
     }
 }
@@ -1347,7 +1393,7 @@ pub fn evaluate_cb_csi_convertible_index_constituent_weight_cap_and_rebalance_fl
                 .into(),
         )
     };
-    let valid = [
+    let valid = all_finite(&[
         spec.constituent_remaining_par_million_yuan,
         spec.constituent_cb_dirty_price_per_100,
         spec.index_min_par_inclusion_threshold_million_yuan,
@@ -1358,10 +1404,7 @@ pub fn evaluate_cb_csi_convertible_index_constituent_weight_cap_and_rebalance_fl
         spec.tracking_cb_etf_total_aum_million_yuan,
         spec.constituent_average_daily_turnover_million_yuan,
         spec.rebalance_flow_price_impact_bps_per_adv,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (5.0..=50_000.0).contains(&spec.constituent_remaining_par_million_yuan)
+    ]) && (5.0..=50_000.0).contains(&spec.constituent_remaining_par_million_yuan)
         && (50.0..=400.0).contains(&spec.constituent_cb_dirty_price_per_100)
         && (20.0..=100.0).contains(&spec.index_min_par_inclusion_threshold_million_yuan)
         && (50_000.0..=2_000_000.0)
@@ -1413,7 +1456,7 @@ pub fn evaluate_cb_csi_convertible_index_constituent_weight_cap_and_rebalance_fl
         passive_rebalance_flow_to_adv_ratio,
         expected_rebalance_price_pressure_bps,
     };
-    if [
+    if !all_finite(&[
         report.constituent_market_value_million_yuan,
         report.uncapped_post_rebalance_index_weight,
         report.effective_post_rebalance_index_weight,
@@ -1421,10 +1464,7 @@ pub fn evaluate_cb_csi_convertible_index_constituent_weight_cap_and_rebalance_fl
         report.passive_cb_etf_rebalance_flow_million_yuan,
         report.passive_rebalance_flow_to_adv_ratio,
         report.expected_rebalance_price_pressure_bps,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
@@ -1466,8 +1506,7 @@ pub struct CbGreenAndLowCarbonTransitionSubsidizedCouponAndEsgIndexInclusionRepo
 impl CbGreenAndLowCarbonTransitionSubsidizedCouponAndEsgIndexInclusionSpec {
     /// Use bridge prices and maturity with assumed green-finance scenario inputs.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let current_cb_price_yuan = bridge.effective_dirty_price_per_100.clamp(75.0, 240.0);
         let conventional_pure_bond_floor_yuan = bridge
             .engine_bond_floor_per_100
@@ -1597,7 +1636,7 @@ pub fn evaluate_cb_green_and_low_carbon_transition_subsidized_coupon_and_esg_ind
         greenwashing_reclassification_clawback_risk_bps,
         green_certification_and_carbon_convexity_active,
     };
-    if [
+    if !all_finite(&[
         report.effective_green_yield_compression_bps,
         report.green_adjusted_pure_bond_floor_yuan,
         report.esg_passive_allocation_valuation_premium_yuan,
@@ -1605,10 +1644,7 @@ pub fn evaluate_cb_green_and_low_carbon_transition_subsidized_coupon_and_esg_ind
         report.carbon_price_driven_parity_uplift_yuan,
         report.green_and_carbon_adjusted_cb_fair_value_yuan,
         report.greenwashing_reclassification_clawback_risk_bps,
-    ]
-    .iter()
-    .any(|v| !v.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "non-finite output in evaluate_cb_green_and_low_carbon_transition_subsidized_coupon_and_esg_index_inclusion".into(),
         ));

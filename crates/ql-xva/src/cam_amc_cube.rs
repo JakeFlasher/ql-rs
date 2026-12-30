@@ -10,8 +10,8 @@
 
 use crate::cube::{CubeError, NettingSetSwap, NpvCube, path_buffer, valid_exposure_times};
 use crate::metrics::{
-    BilateralFundingSpec, BilateralXvaReport, CsaTerms, ExposureSum, XvaCloseOutConvention,
-    exposure_mean,
+    BilateralFundingSpec, BilateralXvaReport, CsaTerms, ExposureSum, StepXvaWeights,
+    XvaCloseOutConvention, exposure_mean, split_csa, valid_survival_curve,
 };
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
@@ -66,6 +66,11 @@ const TIME_LOOKUP_REL_TOL: f64 = 1e-10;
 #[inline]
 pub(crate) fn time_tol(t: f64) -> f64 {
     TIME_DEDUP_REL_TOL * (1.0 + t.abs())
+}
+
+#[inline]
+pub(crate) fn same_sim_time(a: f64, b: f64) -> bool {
+    (a - b).abs() <= time_tol(a.abs().max(b.abs()))
 }
 
 #[inline]
@@ -173,6 +178,11 @@ impl<T: Real> CrossAssetCurveProvider<T> for CamMarketData<'_, T> {
     fn ir_discount_factor(&self, ccy_idx: usize, t: f64) -> T {
         self.ir_curves[ccy_idx].discount_factor(t)
     }
+
+    fn ir_log_discount_ratio(&self, ccy_idx: usize, start: f64, ds: T, end: f64, dt: T) -> T {
+        self.ir_curves
+            .ir_log_discount_ratio(ccy_idx, start, ds, end, dt)
+    }
 }
 
 /// Configuration for [`CrossAssetAmcCubeEngine`].
@@ -212,6 +222,8 @@ impl CamAmcCubeConfig {
         self
     }
 
+    /// Stochastic regressions require distinct effective streams. Sobol uses
+    /// the XOR of the two 32-bit halves, with zero remapped to one.
     pub fn with_seeds(mut self, valuation_seed: u64, training_seed: u64) -> Self {
         self.valuation_seed = valuation_seed;
         self.training_seed = training_seed;
@@ -321,27 +333,120 @@ impl<T: Real> CamVanillaSwap<T> {
         }
     }
 
-    /// Builds a [`CamVanillaSwap`] from a `ql-instruments` [`ResolvedVanillaSwap`].
+    /// Converts the outstanding coupons of a single-curve projection swap.
+    ///
+    /// Both legs must share a payment clock. Floating coupons must reset at
+    /// the start of consecutive periods, with a constant geared notional.
+    /// The caller supplies already resolved times on the CAM clock. A coupon
+    /// requiring a historical fixing cannot be reconstructed from a CAM path.
+    ///
+    /// Floating spreads reduce the fixed payments. When the net fixed rate
+    /// varies, the returned positive accruals are equivalent coupon weights
+    /// at the first net rate. Use the original accruals to quote an annuity.
     pub fn from_resolved_vanilla_swap(
         swap: &ResolvedVanillaSwap,
         ccy_idx: usize,
     ) -> Result<Self, CamAmcCubeError> {
-        let fixed = &swap.fixed_leg;
-        if fixed.payment_times.is_empty() {
-            return Err(CamAmcCubeError::InvalidTrade(
-                "ResolvedVanillaSwap fixed leg has no coupons".into(),
+        let (fixed, float) = (&swap.fixed_leg, &swap.floating_leg);
+        let invalid =
+            |msg: &str| CamAmcCubeError::InvalidTrade(format!("ResolvedVanillaSwap: {msg}"));
+        let n = float.payment_times.len();
+        if n == 0
+            || fixed.payment_times != float.payment_times
+            || fixed.payment_dates != float.payment_dates
+            || float.accrual_end_times != float.payment_times
+            || float.accrual_end_dates != float.payment_dates
+            || float.accrual_start_times.len() != n
+            || float.accrual_start_dates.len() != n
+            || float.payment_dates.len() != n
+            || float.accrual_start_dates[0] >= float.payment_dates[0]
+            || float.accrual_start_times[1..] != float.payment_times[..n - 1]
+            || float.accrual_start_dates[1..] != float.payment_dates[..n - 1]
+            || (!float.fixing_dates.is_empty() && float.fixing_dates != float.accrual_start_dates)
+            || float.payment_dates.windows(2).any(|p| p[0] >= p[1])
+            || float.payment_times.windows(2).any(|p| p[0] >= p[1])
+            || float.payment_times.iter().any(|t| !t.is_finite())
+        {
+            return Err(invalid(
+                "expected aligned payments and contiguous floating resets",
             ));
         }
-        let notional = fixed.notionals.first().copied().unwrap_or(0.0);
-        let fixed_rate = fixed.rates_or_spreads.first().copied().unwrap_or(0.0);
-        let start_time = fixed.accrual_start_times.first().copied().unwrap_or(0.0);
+        for leg in [fixed, float] {
+            if leg.notionals.len() != n
+                || leg.year_fractions.len() != n
+                || leg.rates_or_spreads.len() != n
+                || (!leg.gearings.is_empty() && leg.gearings.len() != n)
+                || leg
+                    .notionals
+                    .iter()
+                    .chain(&leg.rates_or_spreads)
+                    .chain(&leg.gearings)
+                    .any(|x| !x.is_finite())
+                || leg
+                    .year_fractions
+                    .iter()
+                    .any(|&x| !x.is_finite() || x <= 0.)
+            {
+                return Err(invalid("invalid coupon data"));
+            }
+        }
+        let first = float.payment_times.partition_point(|t| *t <= 0.);
+        let Some(&start_time) = float.accrual_start_times.get(first) else {
+            return Err(invalid("no remaining coupons"));
+        };
+        let payment_times = &float.payment_times[first..];
+        validate_schedule(
+            start_time,
+            payment_times,
+            &fixed.year_fractions[first..],
+            "ResolvedVanillaSwap",
+        )?;
+        let geared = |i: usize| float.notionals[i] * float.gearings.get(i).copied().unwrap_or(1.);
+        let notional = geared(first);
+        let mut accruals = fixed.year_fractions[first..].to_vec();
+        let mut fixed_rate = 0.;
+        for (i, tau) in (first..n).zip(&mut accruals) {
+            if !notional.is_finite() || geared(i) != notional || float.year_fractions[i] < 1e-16 {
+                return Err(invalid(
+                    "expected a constant floating notional after gearing",
+                ));
+            }
+            // Signed cash per unit of the effective floating notional.
+            let k = fixed.rates_or_spreads[i];
+            let spread = float.rates_or_spreads[i];
+            let rate = if spread == 0. && fixed.notionals[i] == notional {
+                k
+            } else {
+                let wide = ql_ad::ScaledJetCoeff::from_f64;
+                let cash = wide(fixed.notionals[i]) * k * *tau
+                    - wide(float.notionals[i]) * spread * float.year_fractions[i];
+                if cash.is_zero() {
+                    0.
+                } else {
+                    let rate = (cash / notional / *tau).to_f64();
+                    if rate == 0. {
+                        return Err(invalid("effective fixed coupon underflow"));
+                    }
+                    rate
+                }
+            };
+            if i == first {
+                fixed_rate = rate;
+            }
+            if rate != fixed_rate {
+                *tau *= rate / fixed_rate;
+            }
+            if !fixed_rate.is_finite() || !tau.is_finite() || *tau <= 0. {
+                return Err(invalid("cannot represent net fixed payments with one rate"));
+            }
+        }
         Ok(Self {
             ccy_idx,
             notional: T::from_f64(notional),
             fixed_rate: T::from_f64(fixed_rate),
             start_time,
-            payment_times: fixed.payment_times.clone(),
-            accruals: fixed.year_fractions.clone(),
+            payment_times: payment_times.to_vec(),
+            accruals,
             is_payer: matches!(swap.swap_type, SwapType::Payer),
         })
     }
@@ -399,6 +504,7 @@ pub struct CamConstNotionalXccyFixedFloat<T: Real = f64> {
 /// Mark-to-market FX-resetting cross-currency swap where the domestic leg notional for period
 /// $[s_j, T_j]$ resets to $N_{\mathrm{for}} S_{\mathrm{FX}}(s_j)$ with principal reset exchanges
 /// $N_{\mathrm{for}}(S_{\mathrm{FX}}(s_j) - S_{\mathrm{FX}}(T_j))$ at intermediate payment dates.
+/// The final exchange flag applies only to the last payment.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CamFxResetSwap<T: Real = f64> {
     pub foreign_ccy_idx: usize,
@@ -411,6 +517,13 @@ pub struct CamFxResetSwap<T: Real = f64> {
     pub receive_foreign_leg: bool,
     pub exchange_initial_notional: bool,
     pub exchange_final_notional: bool,
+}
+
+impl<T: Real> CamFxResetSwap<T> {
+    // At a reset the old principal is returned and the new principal advanced.
+    pub(crate) fn returns_principal(&self, period: usize) -> bool {
+        period + 1 < self.payment_times.len() || self.exchange_final_notional
+    }
 }
 
 /// Zero-coupon inflation-indexed swap (`ZCIIS`) exchanging $I(T)/I(0) - 1$ against
@@ -440,7 +553,8 @@ pub struct CamAmcBermudanSwaption<T: Real = f64> {
     pub is_payer: bool,
     pub settlement: BermudanSettlement,
     /// Optional $C^2$ fuzzy gate half-width (in deflated domestic value units) for smooth AD
-    /// across the exercise boundary; `0.0` uses exact optimal stopping.
+    /// across the exercise boundary. The gate excludes nonpositive intrinsic
+    /// values and `0.0` selects the hard exercise rule.
     pub exercise_half_width: f64,
 }
 
@@ -509,6 +623,53 @@ impl<T: Real> CamNettingTrade<T> {
             Self::AmcBermudanSwaption(_) | Self::AmcFxTarf(_) | Self::AmcDslScript(_)
         )
     }
+}
+
+// A matched trade with an independently seeded term can still carry risk.
+fn offset_terms<T: Real>(
+    trade: &CamNettingTrade<T>,
+) -> Option<(CamNettingTrade<T>, f64, f64, bool)> {
+    use CamNettingTrade::*;
+    let inactive = |x: T| !x.has_nonzero_derivative_lanes();
+    let inactive_leg = |leg| match leg {
+        XccyLegKind::Fixed { rate } => inactive(rate),
+        XccyLegKind::Floating { spread } => inactive(spread),
+    };
+    if trade.is_amc() {
+        return None;
+    }
+    let mut terms = trade.clone();
+    let (size, tag, side) = match &mut terms {
+        VanillaSwap(s) => {
+            if !inactive(s.notional) {
+                return None;
+            }
+            if s.notional.val() < 0. {
+                s.notional = -s.notional;
+                s.is_payer = !s.is_payer;
+            }
+            (s.notional, s.fixed_rate, &mut s.is_payer)
+        }
+        FxForward(f) => (
+            f.foreign_notional,
+            f.domestic_notional,
+            &mut f.receive_foreign,
+        ),
+        ConstNotionalXccy(x) if inactive_leg(x.domestic_leg) && inactive_leg(x.foreign_leg) => (
+            x.foreign_notional,
+            x.domestic_notional,
+            &mut x.receive_foreign_leg,
+        ),
+        FxResetSwap(x) if inactive_leg(x.domestic_leg) && inactive_leg(x.foreign_leg) => (
+            x.foreign_notional,
+            T::from_f64(x.start_time),
+            &mut x.receive_foreign_leg,
+        ),
+        ZeroCouponInflationSwap(z) => (z.notional, z.fixed_rate, &mut z.receive_inflation),
+        _ => return None,
+    };
+    let sign = std::mem::take(side);
+    (inactive(size) && inactive(tag)).then_some((terms, size.val(), tag.val(), sign))
 }
 
 /// Full output of [`CrossAssetAmcCubeEngine::simulate_cube`], including the [`NpvCube`],
@@ -781,9 +942,11 @@ impl CrossAssetAmcCubeEngine {
                 let mut ns_t0_ses = Vec::with_capacity(trades.len());
                 let mut ns_total = T::zero();
 
-                for trade in trades {
+                let pairs = crate::cube::OffsetPairs::find(trades, offset_terms);
+                for (i, trade) in trades.iter().enumerate() {
                     let (t0_val, t0_se) = evaluate_trade_into_cube(
                         trade,
+                        pairs.keep(i),
                         ns_idx,
                         cam,
                         market,
@@ -795,7 +958,7 @@ impl CrossAssetAmcCubeEngine {
                         train_paths.as_ref(),
                         &mut cube,
                     )?;
-                    ns_total += t0_val;
+                    ns_total += pairs.net(i, t0_val);
                     ns_t0_vals.push(t0_val);
                     ns_t0_ses.push(t0_se);
                 }
@@ -857,6 +1020,7 @@ impl CrossAssetAmcCubeEngine {
 
 /// Computes exact numeraire-weighted bilateral XVA directly under $\mathbb{Q}^{N_0}$ by deflating
 /// pathwise residual exposures $E(t_k, p) / N_0(t_k, z_0(t_k, p))$ before expectation.
+/// Both survival curves start at one at time zero and must be nonincreasing.
 ///
 /// Produces identical output whether `output.value_mode` is `UndiscountedDomesticMtm` or
 /// `NumeraireDeflatedDomestic`, and agrees to machine precision with [`crate::compute_bilateral_xva`]
@@ -875,26 +1039,13 @@ pub fn compute_cam_numeraire_xva<T: Real>(
         let n_ns = output.cube.n_netting_sets;
 
         output.validate_exposures()?;
-        if cpty_survival.len() != nt || own_survival.len() != nt {
-            return Err(CamAmcCubeError::InvalidConfiguration(
-                "survival curves must match cube.times.len()".into(),
-            ));
-        }
         for (slice, label) in [
             (cpty_survival, "cpty_survival"),
             (own_survival, "own_survival"),
         ] {
-            if slice
-                .iter()
-                .any(|s| !s.all_lanes_finite() || s.val() < 0.0 || s.val() > 1.0)
-            {
+            if !valid_survival_curve(&output.cube.times, slice) {
                 return Err(CamAmcCubeError::InvalidConfiguration(format!(
-                    "{label} probabilities must be finite and in [0, 1]"
-                )));
-            }
-            if slice.windows(2).any(|w| w[1].val() > w[0].val() + 1e-12) {
-                return Err(CamAmcCubeError::InvalidConfiguration(format!(
-                    "{label} must be non-increasing over time"
+                    "{label} must match the grid and be finite, nonnegative and nonincreasing from one at time zero"
                 )));
             }
         }
@@ -930,113 +1081,71 @@ pub fn compute_cam_numeraire_xva<T: Real>(
         let mut undiscounted_epe_profile = vec![T::zero(); nt];
         let mut undiscounted_ene_profile = vec![T::zero(); nt];
 
-        let mut step_params = Vec::with_capacity(nt);
-        for k in (0..nt).rev() {
-            let t = output.cube.times[k];
-            let prev = if k == 0 {
-                0.0
-            } else {
-                output.cube.times[k - 1]
-            };
-            let dt = t - prev;
-            let mults = if dt <= 0.0 {
-                None
-            } else {
-                let sc0 = if k == 0 {
-                    T::one()
-                } else {
-                    cpty_survival[k - 1]
-                };
-                let sc = cpty_survival[k];
-                let sb0 = if k == 0 {
-                    T::one()
-                } else {
-                    own_survival[k - 1]
-                };
-                let sb = own_survival[k];
-                let dt_t = T::from_f64(dt);
+        let weights: Vec<_> = (0..nt)
+            .rev()
+            .map(|k| {
+                (
+                    k,
+                    StepXvaWeights::new(
+                        &output.cube.times,
+                        k,
+                        T::one(),
+                        cpty_survival,
+                        own_survival,
+                        spec,
+                    ),
+                )
+            })
+            .collect();
 
-                let cva_mult = spec.lgd_counterparty * sb0 * (sc0 - sc);
-                let dva_mult = spec.lgd_own * sc0 * (sb0 - sb);
-                let sc_sb_dt = sc * sb * dt_t;
-                let fca_mult = spec.funding_borrow_spread * sc_sb_dt;
-                let fba_mult = spec.funding_lend_spread * sc_sb_dt;
-                Some((sc_sb_dt, cva_mult, dva_mult, fca_mult, fba_mult))
-            };
-            step_params.push((k, mults));
-        }
+        let mean = |sum: ExposureSum<T>| sum.per_path(inv_np, T::one());
+        let mut total = BilateralXvaReport::zero();
+        let mut discounted_paths = vec![T::zero(); np];
 
-        let mut cva = T::zero();
-        let mut dva = T::zero();
-        let mut fca = T::zero();
-        let mut fba = T::zero();
-        let mut colva = T::zero();
-        let mut iterations = 0usize;
-
-        let mut collateral_x = vec![T::zero(); np];
-        let mut undiscounted_v = vec![T::zero(); np];
-
-        // Solve each legally separate netting set independently so one netting
-        // set's replacement close-out value never contaminates another.
         for ns in 0..n_ns {
-            let mut cva_ns = T::zero();
-            let mut dva_ns = T::zero();
-            let mut fca_ns = T::zero();
-            let mut fba_ns = T::zero();
-            let mut colva_ns = T::zero();
-            let mut u_cont_ns = T::zero();
-
-            for &(k, mults) in &step_params {
+            let mut report = BilateralXvaReport::zero();
+            let mut continuation = T::zero();
+            for &(k, ref w) in &weights {
                 let num_slice = &output.numeraire[k * np..(k + 1) * np];
                 let cube_slice = output.cube.time_slice(ns, k);
-
                 let mut raw_undisc_pos = ExposureSum::new();
                 let mut raw_undisc_neg = ExposureSum::new();
                 let mut raw_disc_pos = ExposureSum::new();
                 let mut raw_disc_neg = ExposureSum::new();
                 let mut disc_col_pos = ExposureSum::new();
                 let mut disc_col_neg = ExposureSum::new();
-
                 for (p, &n0) in num_slice.iter().enumerate() {
                     let stored = cube_slice[p];
                     if !stored.all_lanes_finite() {
                         return Err(CamAmcCubeError::NonFiniteValue("exposure cube data".into()));
                     }
-                    let v = match output.value_mode {
-                        CamCubeValueMode::UndiscountedDomesticMtm => stored,
-                        CamCubeValueMode::NumeraireDeflatedDomestic => stored * n0,
-                    };
-                    let x = if let Some(c) = csa {
-                        c.collateral + (v - c.collateral - c.threshold).max_val(T::zero())
-                            - (-v + c.collateral - c.threshold).max_val(T::zero())
+                    let deflated = output.value_mode == CamCubeValueMode::NumeraireDeflatedDomestic;
+                    let v = if deflated { stored * n0 } else { stored };
+                    let (e, x) = split_csa(v, csa);
+                    let discounted = if deflated && csa.is_none() {
+                        stored
                     } else {
-                        T::zero()
+                        e / n0
                     };
-                    undiscounted_v[p] = v;
-                    collateral_x[p] = x;
-
-                    let e0 = v - x;
-                    if !e0.all_lanes_finite() {
+                    if ![v, e, x, discounted].iter().all(Real::all_lanes_finite) {
                         return Err(CamAmcCubeError::NonFiniteValue("net exposure".into()));
                     }
-                    let ep = e0.max_val(T::zero());
-                    let en = (-e0).max_val(T::zero());
-                    raw_undisc_pos.push(ep);
-                    raw_undisc_neg.push(en);
-                    raw_disc_pos.push(ep / n0);
-                    raw_disc_neg.push(en / n0);
+                    discounted_paths[p] = discounted;
+                    raw_undisc_pos.push(e.max_val(T::zero()));
+                    raw_undisc_neg.push((-e).max_val(T::zero()));
+                    raw_disc_pos.push(discounted.max_val(T::zero()));
+                    raw_disc_neg.push((-discounted).max_val(T::zero()));
                     disc_col_pos.push(x.max_val(T::zero()) / n0);
                     disc_col_neg.push((-x).max_val(T::zero()) / n0);
                 }
 
-                let undisc_epe_ns = raw_undisc_pos.per_path(inv_np, T::one());
-                let undisc_ene_ns = raw_undisc_neg.per_path(inv_np, T::one());
-                let disc_epe_ns = raw_disc_pos.per_path(inv_np, T::one());
-                let disc_ene_ns = raw_disc_neg.per_path(inv_np, T::one());
-                undiscounted_epe_profile[k] += undisc_epe_ns;
-                undiscounted_ene_profile[k] += undisc_ene_ns;
-                discounted_epe_profile[k] += disc_epe_ns;
-                discounted_ene_profile[k] += disc_ene_ns;
+                // CAM exposes raw profiles. Only replacement charges use the shifted paths.
+                let epe = mean(raw_disc_pos);
+                let ene = mean(raw_disc_neg);
+                undiscounted_epe_profile[k] += mean(raw_undisc_pos);
+                undiscounted_ene_profile[k] += mean(raw_undisc_neg);
+                discounted_epe_profile[k] += epe;
+                discounted_ene_profile[k] += ene;
                 if [
                     undiscounted_epe_profile[k],
                     undiscounted_ene_profile[k],
@@ -1048,113 +1157,55 @@ pub fn compute_cam_numeraire_xva<T: Real>(
                 {
                     return Err(CamAmcCubeError::NonFiniteValue("exposure profile".into()));
                 }
-
-                let Some((sc_sb_dt, cva_mult, dva_mult, fca_mult, fba_mult)) = mults else {
+                if w.dt <= 0.0 {
                     continue;
-                };
+                }
 
-                let disc_col_pos_ns = disc_col_pos.per_path(inv_np, T::one());
-                let disc_col_neg_ns = disc_col_neg.per_path(inv_np, T::one());
-                let co = (spec.collateral_pay_spread * disc_col_pos_ns
-                    + spec.collateral_rec_spread * disc_col_neg_ns)
-                    * sc_sb_dt;
-
-                let (cv, dv, fc, fb) = match spec.close_out {
-                    XvaCloseOutConvention::RiskFree => (
-                        cva_mult * disc_epe_ns,
-                        dva_mult * disc_ene_ns,
-                        fca_mult * disc_epe_ns,
-                        fba_mult * disc_ene_ns,
-                    ),
+                let co = (spec.collateral_pay_spread * mean(disc_col_pos)
+                    + spec.collateral_rec_spread * mean(disc_col_neg))
+                    * w.col_scale;
+                let step = match spec.close_out {
+                    XvaCloseOutConvention::RiskFree => w.charges(epe, ene, co),
                     XvaCloseOutConvention::Replacement => {
-                        let mut u_k_disc = u_cont_ns;
-                        let mut cv = T::zero();
-                        let mut dv = T::zero();
-                        let mut fc = T::zero();
-                        let mut fb = T::zero();
-                        let mut primal_converged = false;
-                        for _ in 0..32 {
-                            let mut pos = ExposureSum::new();
-                            let mut neg = ExposureSum::new();
-                            let mut n_pos = 0usize;
-                            let mut n_neg = 0usize;
-                            for (p, &n0) in num_slice.iter().enumerate() {
-                                let e_disc = (undiscounted_v[p] - collateral_x[p]) / n0 - u_k_disc;
-                                let e_val = e_disc.val();
-                                if e_val > 0.0 {
-                                    n_pos += 1;
-                                } else if e_val < 0.0 {
-                                    n_neg += 1;
-                                }
-                                pos.push(e_disc.max_val(T::zero()));
-                                neg.push((-e_disc).max_val(T::zero()));
-                            }
-                            let pos = pos.per_path(inv_np, T::one());
-                            let neg = neg.per_path(inv_np, T::one());
-                            cv = cva_mult * pos;
-                            dv = dva_mult * neg;
-                            fc = fca_mult * pos;
-                            fb = fba_mult * neg;
-                            let step_xva = cv - dv + fc - fb + co;
-                            let next_u = u_cont_ns + step_xva;
-                            let g_prime = -((cva_mult + fca_mult) * T::from_f64(n_pos as f64)
-                                + (dva_mult + fba_mult) * T::from_f64(n_neg as f64))
-                                * inv_np;
-                            iterations += 1;
-                            let (u_new, done) = crate::metrics::replacement_newton_step(
-                                u_k_disc,
-                                next_u,
-                                g_prime,
-                                &mut primal_converged,
-                            );
-                            u_k_disc = u_new;
-                            if done {
-                                break;
-                            }
+                        let step = w.solve(
+                            &discounted_paths,
+                            continuation,
+                            co,
+                            spec.close_out,
+                            mean,
+                            true,
+                        );
+                        if !step.report.finite() {
+                            return Err(CamAmcCubeError::NonFiniteValue(
+                                "numeraire close-out".into(),
+                            ));
                         }
-                        (cv, dv, fc, fb)
+                        if !step.converged {
+                            return Err(CamAmcCubeError::InvalidConfiguration(
+                                "replacement close-out failed to converge".into(),
+                            ));
+                        }
+                        step.report
                     }
                 };
-
-                u_cont_ns += cv - dv + fc - fb + co;
-                cva_ns += cv;
-                dva_ns += dv;
-                fca_ns += fc;
-                fba_ns += fb;
-                colva_ns += co;
+                continuation += step.total_xva;
+                report.accumulate(&step);
             }
-
-            cva += cva_ns;
-            dva += dva_ns;
-            fca += fca_ns;
-            fba += fba_ns;
-            colva += colva_ns;
+            total.accumulate(&report);
         }
 
-        let total_xva = cva - dva + fca - fba + colva;
-        if [cva, dva, fca, fba, colva, total_xva]
-            .iter()
-            .any(|v| !v.all_lanes_finite())
-        {
+        let bilateral = total.finish();
+        if !bilateral.finite() {
             return Err(CamAmcCubeError::NonFiniteValue(
-                "non-finite numeraire XVA output".into(),
+                "numeraire XVA output".into(),
             ));
         }
-
         Ok(CamNumeraireXvaReport {
             discounted_epe_profile,
             discounted_ene_profile,
             undiscounted_epe_profile,
             undiscounted_ene_profile,
-            bilateral: BilateralXvaReport {
-                cva,
-                dva,
-                fca,
-                fba,
-                colva,
-                total_xva,
-                fixed_point_iterations: iterations,
-            },
+            bilateral,
         })
     })
 }
@@ -1584,8 +1635,19 @@ fn validate_trade<T: Real>(
                     "CamAmcDslScript notional_scale must be finite".into(),
                 ));
             }
+            if d.compiled.program.requires_batch_regression() {
+                return Err(CamAmcCubeError::InvalidTrade(
+                    "CamAmcDslScript does not support inline Exercise or CondExp. Use ql_scripting::eval_multi_ccy_amc_cg_aad".into(),
+                ));
+            }
             for ev in &d.compiled.program.events {
-                validate_dsl_event_discount_times(ev.time, &ev.statements)?;
+                ev.validate_payment_times().map_err(|e| {
+                    if ev.time.is_finite() && ev.time >= 0. {
+                        CamAmcCubeError::InvalidTrade(format!("CamAmcDslScript {e}"))
+                    } else {
+                        CamAmcCubeError::ScriptDomain(e)
+                    }
+                })?;
             }
             let (req_assets, req_ccy) = d
                 .compiled
@@ -1731,129 +1793,8 @@ fn build_simulation_union_grid<T: Real>(
     }
 
     times.sort_by(f64::total_cmp);
-    times.dedup_by(|a, b| (*a - *b).abs() <= time_tol(a.abs().max(b.abs())));
+    times.dedup_by(|a, b| same_sim_time(*a, *b));
     times
-}
-
-fn dsl_expr_has_cond_exp(expr: &DslExpr) -> bool {
-    match expr {
-        DslExpr::CondExp { .. } => true,
-        DslExpr::Const(_)
-        | DslExpr::Var(_)
-        | DslExpr::Spot(_)
-        | DslExpr::Fixing { .. }
-        | DslExpr::Hist { .. } => false,
-        DslExpr::Neg(x)
-        | DslExpr::Ln(x)
-        | DslExpr::Exp(x)
-        | DslExpr::Sqrt(x)
-        | DslExpr::Abs(x)
-        | DslExpr::Barrier { x, .. } => dsl_expr_has_cond_exp(x),
-        DslExpr::Add(a, b)
-        | DslExpr::Sub(a, b)
-        | DslExpr::Mul(a, b)
-        | DslExpr::Div(a, b)
-        | DslExpr::Min(a, b)
-        | DslExpr::Max(a, b)
-        | DslExpr::SmoothStep {
-            x: a, threshold: b, ..
-        } => dsl_expr_has_cond_exp(a) || dsl_expr_has_cond_exp(b),
-    }
-}
-
-fn dsl_cond_has_cond_exp(cond: &ql_scripting::DslCond) -> bool {
-    match cond {
-        ql_scripting::DslCond::Compare { lhs, rhs, .. } => {
-            dsl_expr_has_cond_exp(lhs) || dsl_expr_has_cond_exp(rhs)
-        }
-        ql_scripting::DslCond::Not(c) => dsl_cond_has_cond_exp(c),
-        ql_scripting::DslCond::And(a, b) | ql_scripting::DslCond::Or(a, b) => {
-            dsl_cond_has_cond_exp(a) || dsl_cond_has_cond_exp(b)
-        }
-    }
-}
-
-fn validate_dsl_event_discount_times(
-    ev_time: f64,
-    stmts: &[DslStmt],
-) -> Result<(), CamAmcCubeError> {
-    let min_pay_time = if ev_time.is_finite() {
-        Some(ev_time - time_tol(ev_time))
-    } else {
-        None
-    };
-    for st in stmts {
-        match st {
-            DslStmt::Pay {
-                amount,
-                discount_time,
-                ..
-            } => {
-                if dsl_expr_has_cond_exp(amount) {
-                    return Err(CamAmcCubeError::InvalidTrade(
-                        "CamAmcDslScript does not support inline CondExp expressions; use ql_scripting::eval_multi_ccy_amc_cg_aad"
-                            .to_string(),
-                    ));
-                }
-                if !discount_time.is_finite()
-                    || min_pay_time.is_some_and(|min_t| *discount_time < min_t)
-                {
-                    return Err(CamAmcCubeError::InvalidTrade(format!(
-                        "CamAmcDslScript discount_time {discount_time} must be finite and >= event time {ev_time}"
-                    )));
-                }
-            }
-            DslStmt::Autocall {
-                spot_expr,
-                redemption,
-                discount_time,
-                ..
-            } => {
-                if dsl_expr_has_cond_exp(spot_expr) || dsl_expr_has_cond_exp(redemption) {
-                    return Err(CamAmcCubeError::InvalidTrade(
-                        "CamAmcDslScript does not support inline CondExp expressions; use ql_scripting::eval_multi_ccy_amc_cg_aad"
-                            .to_string(),
-                    ));
-                }
-                if !discount_time.is_finite()
-                    || min_pay_time.is_some_and(|min_t| *discount_time < min_t)
-                {
-                    return Err(CamAmcCubeError::InvalidTrade(format!(
-                        "CamAmcDslScript discount_time {discount_time} must be finite and >= event time {ev_time}"
-                    )));
-                }
-            }
-            DslStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                if dsl_cond_has_cond_exp(cond) {
-                    return Err(CamAmcCubeError::InvalidTrade(
-                        "CamAmcDslScript does not support inline CondExp expressions; use ql_scripting::eval_multi_ccy_amc_cg_aad"
-                            .to_string(),
-                    ));
-                }
-                validate_dsl_event_discount_times(ev_time, then_body)?;
-                validate_dsl_event_discount_times(ev_time, else_body)?;
-            }
-            DslStmt::Exercise { .. } => {
-                return Err(CamAmcCubeError::InvalidTrade(
-                    "CamAmcDslScript does not support inline Exercise statements; use ql_scripting::eval_multi_ccy_amc_cg_aad"
-                        .to_string(),
-                ));
-            }
-            DslStmt::Assign { expr, .. } => {
-                if dsl_expr_has_cond_exp(expr) {
-                    return Err(CamAmcCubeError::InvalidTrade(
-                        "CamAmcDslScript does not support inline CondExp expressions; use ql_scripting::eval_multi_ccy_amc_cg_aad"
-                            .to_string(),
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn nearest_time_index(grid: &[f64], t: f64) -> Option<usize> {
@@ -1878,6 +1819,7 @@ fn find_time_index(grid: &[f64], t: f64) -> Result<usize, CamAmcCubeError> {
 // ---------------------------------------------------------------------------
 
 struct SimPaths<T: Real> {
+    has_random_draws: bool,
     times: Vec<f64>,
     n_paths: usize,
     state_dim: usize,
@@ -1942,6 +1884,7 @@ fn simulate_cam_paths<T: Real>(
 
     let Some(prop) = propagator else {
         return Ok(SimPaths {
+            has_random_draws: false,
             times: sim_grid.to_vec(),
             n_paths,
             state_dim: d,
@@ -2060,6 +2003,7 @@ fn simulate_cam_paths<T: Real>(
     }
 
     Ok(SimPaths {
+        has_random_draws: max_rank > 0,
         times: sim_grid.to_vec(),
         n_paths,
         state_dim: d,
@@ -2084,18 +2028,126 @@ pub(crate) fn fx_spot_for_ccy<T: Real>(cam: &CrossAssetModel<T>, state: &[T], cc
 /// Evaluates the exact floating-leg PV (without notional exchanges, per unit notional) in
 /// currency `ccy_idx` at time `t_m`, respecting fixing-in-advance for any active mid-period
 /// coupon $s_{j^*} < t_m < T_{j^*}$.
+// P(t,front)/P(reset,front) - P(t,last) after a fixing, or
+// P(t,start) - P(t,last) beforehand. For a small difference, use the
+// unrounded forward growth over each interval, including the historic one.
+pub(crate) struct FloatingLeg<S> {
+    pub value: S,
+    pub head: S,
+    pub tail: S,
+    pub front: f64,
+    pub reset: Option<f64>,
+}
+
+pub(crate) trait FloatingCurve<S>
+where
+    S: Copy
+        + std::ops::Add<Output = S>
+        + std::ops::Sub<Output = S>
+        + std::ops::Mul<Output = S>
+        + std::ops::Div<Output = S>,
+{
+    fn bond(&self, t: f64, end: f64, z: S) -> S;
+    fn growth(&self, t: f64, z: S, start: f64, end: f64) -> S;
+    fn difference(gap: S, base: S, precise: impl FnOnce() -> S) -> S;
+    fn leg(
+        &self,
+        t: f64,
+        z: S,
+        start: f64,
+        pay: f64,
+        last: f64,
+        mut z_at: impl FnMut(f64) -> Option<S>,
+    ) -> FloatingLeg<S> {
+        let tail = self.bond(t, last, z);
+        let reset = (start < t - time_tol(t)).then(|| z_at(start).unwrap_or(z));
+        let front = if reset.is_some() { pay } else { start.max(t) };
+        let base = self.bond(t, front, z);
+        let head = reset.map_or(base, |zr| base / self.bond(start, pay, zr));
+        let gap = head - tail;
+        let value = Self::difference(gap, tail, || {
+            let live = self.growth(t, z, front, last);
+            let growth = reset.map_or(live, |zr| {
+                let fixed = self.growth(start, zr, start, pay);
+                (live + fixed) + live * fixed
+            });
+            tail * growth
+        });
+        FloatingLeg {
+            value,
+            head,
+            tail,
+            front,
+            reset: reset.map(|_| start),
+        }
+    }
+    fn coupon(&self, s: f64, t: f64, z: S, one: S) -> (S, S) {
+        let inv = one / self.bond(s, t, z);
+        let gap = inv - one;
+        let amount = Self::difference(gap, one, || self.growth(s, z, s, t));
+        (amount, inv)
+    }
+}
+
+// A curve built from explicit zero quotes can supply its forward carry
+// directly. Other yield structures retain their own discount semantics.
+pub(crate) trait ForwardCarry<T: Real>: YieldTermStructure<T> {
+    fn carry(&self, start: f64, end: f64) -> Option<T>;
+}
+impl<T: Real> ForwardCarry<T> for ql_curves::ZeroCurve<T> {
+    fn carry(&self, start: f64, end: f64) -> Option<T> {
+        let b = self.zero_rate(end);
+        if start == 0. {
+            return Some(b * end);
+        }
+        let a = self.zero_rate(start);
+        Some((b - a) * end + a * (end - start))
+    }
+}
+impl<T: Real> ForwardCarry<T> for DynCurveRef<'_, T> {
+    fn carry(&self, start: f64, end: f64) -> Option<T> {
+        self.0.flat_zero_rate().map(|r| r * (end - start))
+    }
+}
+impl<T: Real, C: ForwardCarry<T>> FloatingCurve<T> for (&ql_models::IrLgm1fParametrization<T>, &C) {
+    fn bond(&self, t: f64, end: f64, z: T) -> T {
+        self.0.discount_bond(self.1, t, end, z)
+    }
+    fn growth(&self, t: f64, z: T, start: f64, end: f64) -> T {
+        if start == end {
+            return T::zero();
+        }
+        if let Some(carry) = self.1.carry(start, end) {
+            let ir = self.0;
+            let dh = ir.h_increment(start, end);
+            return (carry + dh * z + dh * (ir.h(start) + ir.h(end)) * ir.zeta(t) * 0.5).exp_m1();
+        }
+        ql_models::CamImpliedYieldCurve::try_new(self.0, self.1, t, z)
+            .and_then(|c| c.forward_ibor_rate(start, end, Some(1.)))
+            .unwrap_or_else(|_| T::from_f64(f64::NAN))
+    }
+    fn difference(gap: T, base: T, precise: impl FnOnce() -> T) -> T {
+        if gap.val().abs() <= crate::cube::SMALL_INTEREST * base.val().abs()
+            && gap.all_lanes_finite()
+        {
+            precise()
+        } else {
+            gap
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn eval_floating_leg_unit_pv<T: Real>(
-    cam: &CrossAssetModel<T>,
-    market: &CamMarketData<'_, T>,
-    ccy_idx: usize,
+pub(crate) fn eval_floating_leg_unit_pv<T: Real>(
+    ir: &ql_models::IrLgm1fParametrization<T>,
+    curve: &impl ForwardCarry<T>,
     start_time: f64,
     payment_times: &[f64],
     accruals: &[f64],
     spread: T,
     t_m: f64,
     z_now: T,
-    mut z_at_reset: impl FnMut(f64) -> Option<T>,
+    z_at_reset: impl FnMut(f64) -> Option<T>,
 ) -> T {
     let Some(first_idx) = payment_times.iter().position(|&tp| tp > t_m + time_tol(tp)) else {
         return T::zero();
@@ -2109,23 +2161,13 @@ fn eval_floating_leg_unit_pv<T: Real>(
     let Some(&t_last) = payment_times.last() else {
         return T::zero();
     };
-    let ir = &cam.ir[ccy_idx];
-    let curve = market.ir_curve(ccy_idx);
-
-    let p_last = ir.discount_bond(&curve, t_m, t_last, z_now);
-    let head = if s_first >= t_m - time_tol(t_m) {
-        ir.discount_bond(&curve, t_m, s_first.max(t_m), z_now)
-    } else {
-        let z_reset = z_at_reset(s_first).unwrap_or(z_now);
-        let p_reset = ir.discount_bond(&curve, s_first, t_first, z_reset);
-        ir.discount_bond(&curve, t_m, t_first, z_now) / p_reset
-    };
-
-    let mut pv = head - p_last;
+    let mut pv = (ir, curve)
+        .leg(t_m, z_now, s_first, t_first, t_last, z_at_reset)
+        .value;
     if spread.val() != 0.0 || spread.has_nonzero_derivative_lanes() {
         let mut spread_pv = T::zero();
         for j in first_idx..payment_times.len() {
-            let p_j = ir.discount_bond(&curve, t_m, payment_times[j], z_now);
+            let p_j = ir.discount_bond(curve, t_m, payment_times[j], z_now);
             spread_pv += T::from_f64(accruals[j]) * p_j;
         }
         pv += spread * spread_pv;
@@ -2134,22 +2176,19 @@ fn eval_floating_leg_unit_pv<T: Real>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_fixed_leg_unit_pv<T: Real>(
-    cam: &CrossAssetModel<T>,
-    market: &CamMarketData<'_, T>,
-    ccy_idx: usize,
+pub(crate) fn eval_fixed_leg_unit_pv<T: Real>(
+    ir: &ql_models::IrLgm1fParametrization<T>,
+    curve: &impl YieldTermStructure<T>,
     payment_times: &[f64],
     accruals: &[f64],
     fixed_rate: T,
     t_m: f64,
     z_now: T,
 ) -> T {
-    let ir = &cam.ir[ccy_idx];
-    let curve = market.ir_curve(ccy_idx);
     let mut fixed_pv = T::zero();
     for (&tp, &tau) in payment_times.iter().zip(accruals) {
         if tp > t_m + time_tol(tp) {
-            fixed_pv += T::from_f64(tau) * ir.discount_bond(&curve, t_m, tp, z_now);
+            fixed_pv += T::from_f64(tau) * ir.discount_bond(curve, t_m, tp, z_now);
         }
     }
     fixed_rate * fixed_pv
@@ -2171,9 +2210,8 @@ fn eval_vanilla_swap_at<T: Real>(
     }
     let z_c = state[cam.ir_state_idx(swap.ccy_idx)];
     let float_pv = eval_floating_leg_unit_pv(
-        cam,
-        market,
-        swap.ccy_idx,
+        &cam.ir[swap.ccy_idx],
+        &market.ir_curve(swap.ccy_idx),
         swap.start_time,
         &swap.payment_times,
         &swap.accruals,
@@ -2183,9 +2221,8 @@ fn eval_vanilla_swap_at<T: Real>(
         z_at_reset,
     );
     let fixed_pv = eval_fixed_leg_unit_pv(
-        cam,
-        market,
-        swap.ccy_idx,
+        &cam.ir[swap.ccy_idx],
+        &market.ir_curve(swap.ccy_idx),
         &swap.payment_times,
         &swap.accruals,
         swap.fixed_rate,
@@ -2251,9 +2288,8 @@ fn eval_xccy_constant_leg_pv<T: Real>(
     let curve = market.ir_curve(ccy_idx);
     let mut unit_pv = match leg {
         XccyLegKind::Fixed { rate } => eval_fixed_leg_unit_pv(
-            cam,
-            market,
-            ccy_idx,
+            &cam.ir[ccy_idx],
+            &market.ir_curve(ccy_idx),
             payment_times,
             accruals,
             rate,
@@ -2261,9 +2297,8 @@ fn eval_xccy_constant_leg_pv<T: Real>(
             z_now,
         ),
         XccyLegKind::Floating { spread } => eval_floating_leg_unit_pv(
-            cam,
-            market,
-            ccy_idx,
+            &cam.ir[ccy_idx],
+            &market.ir_curve(ccy_idx),
             start_time,
             payment_times,
             accruals,
@@ -2350,7 +2385,7 @@ fn precompute_fx_reset_convexity_at<T: Real>(
     knots.extend_from_slice(cam.ir[f_ccy].knot_times());
     knots.extend_from_slice(cam.fx[fx_idx].knot_times());
     knots.sort_by(f64::total_cmp);
-    knots.dedup_by(|a, b| (*a - *b).abs() <= time_tol(a.abs().max(b.abs())));
+    knots.dedup_by(|a, b| same_sim_time(*a, *b));
 
     let rule = gauss_legendre(16);
     let nodes = rule.nodes();
@@ -2483,6 +2518,7 @@ fn eval_fx_reset_swap_at<T: Real>(
         };
         let t_j = xccy.payment_times[j];
         let tau_j = T::from_f64(xccy.accruals[j]);
+        let returns_principal = xccy.returns_principal(j);
 
         if s_j <= t_m + time_tol(t_m) {
             // Reset has already occurred at s_j <= t_m: use realized simulated FX and rate.
@@ -2490,7 +2526,7 @@ fn eval_fx_reset_swap_at<T: Real>(
             let p0_now_tj = ir0.discount_bond(&c0, t_m, t_j, z0);
             let coupon_plus_ret = match xccy.domestic_leg {
                 XccyLegKind::Fixed { rate } => {
-                    let principal_ret = if xccy.exchange_final_notional {
+                    let principal_ret = if returns_principal {
                         T::one()
                     } else {
                         T::zero()
@@ -2499,7 +2535,7 @@ fn eval_fx_reset_swap_at<T: Real>(
                 }
                 XccyLegKind::Floating { spread } => {
                     let p0_s_tj = ir0.discount_bond(&c0, s_j, t_j, z0_s);
-                    let extra = if xccy.exchange_final_notional {
+                    let extra = if returns_principal {
                         T::zero()
                     } else {
                         -T::one()
@@ -2517,7 +2553,7 @@ fn eval_fx_reset_swap_at<T: Real>(
 
             match xccy.domestic_leg {
                 XccyLegKind::Fixed { rate } => {
-                    let mult = if xccy.exchange_final_notional {
+                    let mult = if returns_principal {
                         T::one() + rate * tau_j
                     } else {
                         rate * tau_j
@@ -2526,7 +2562,7 @@ fn eval_fx_reset_swap_at<T: Real>(
                 }
                 XccyLegKind::Floating { spread } => {
                     dom_pv += nf * s_fx * pf_sj;
-                    let a_mult = if xccy.exchange_final_notional {
+                    let a_mult = if returns_principal {
                         spread * tau_j
                     } else {
                         spread * tau_j - T::one()
@@ -2539,7 +2575,7 @@ fn eval_fx_reset_swap_at<T: Real>(
         }
 
         // Intermediate MtM principal reset outflow -N_f * S_FX(T_j) at T_j for j < M - 1.
-        if xccy.exchange_final_notional && j + 1 < n_periods {
+        if j + 1 < n_periods {
             dom_pv -= nf * s_fx * irf.discount_bond(&cf, t_m, t_j, zf);
         }
     }
@@ -2611,57 +2647,62 @@ fn eval_zciis_at<T: Real>(
 
 #[inline]
 fn smooth_step_c2<T: Real>(x: T, threshold: T, half_width: f64) -> T {
-    if half_width <= 0.0 {
-        return if x.val() >= threshold.val() {
-            T::one()
-        } else {
-            T::zero()
-        };
+    x.smooth_heaviside_c2(threshold, half_width)
+        .max_val(T::zero())
+        .min_val(T::one())
+}
+
+pub(crate) fn deflated_intrinsic<T: Real>(pv: T, numeraire: T) -> Result<T, CamAmcCubeError> {
+    let value = pv / numeraire;
+    if !numeraire.all_lanes_finite() || numeraire.val() <= 0. || !value.all_lanes_finite() {
+        return Err(CamAmcCubeError::NonFiniteValue(
+            "Bermudan exercise value".into(),
+        ));
     }
-    let u = (x - threshold) / T::from_f64(half_width);
-    if u.val() <= -1.0 {
-        T::zero()
-    } else if u.val() >= 1.0 {
-        T::one()
+    Ok(value)
+}
+
+fn exercise_weight<T: Real>(intrinsic: T, continuation: T, width: f64) -> T {
+    if intrinsic.val() <= 0. {
+        return T::zero();
+    }
+    let gate = smooth_step_c2(intrinsic, continuation, width);
+    // If the fuzzy boundary extends below zero, taper its overlapping
+    // portion to zero with matching first and second derivatives.
+    let overlap = T::from_f64(width) - continuation;
+    if intrinsic.val() < overlap.val() {
+        gate * smooth_step_c2(intrinsic / overlap, T::from_f64(0.5), 0.5)
     } else {
-        let u2 = u * u;
-        let u3 = u2 * u;
-        let u5 = u3 * u2;
-        (T::from_f64(0.5) + T::from_f64(15.0 / 16.0) * u - T::from_f64(5.0 / 8.0) * u3
-            + T::from_f64(3.0 / 16.0) * u5)
-            .max_val(T::zero())
-            .min_val(T::one())
+        gate
     }
 }
 
-pub(crate) fn generate_multi_indices(
-    dim: usize,
+/// Check the dense Gram, design and polynomial buffers before enumerating terms.
+pub(crate) fn generate_multi_indices<T: Real>(
     max_degree: usize,
     active: &[bool],
-) -> Vec<Vec<usize>> {
-    let mut out = Vec::new();
-    let mut current = vec![0usize; dim];
-    fn recurse(
-        coord: usize,
-        dim: usize,
-        rem: usize,
-        active: &[bool],
-        current: &mut Vec<usize>,
-        out: &mut Vec<Vec<usize>>,
-    ) {
-        if coord == dim {
-            out.push(current.clone());
-            return;
-        }
-        let limit = if active[coord] { rem } else { 0 };
-        for d in 0..=limit {
-            current[coord] = d;
-            recurse(coord + 1, dim, rem - d, active, current, out);
-        }
-        current[coord] = 0;
+    design_rows: usize,
+    polynomial_rows: usize,
+) -> Result<Vec<Vec<usize>>, CubeError> {
+    let count = active.iter().filter(|&&a| a).count();
+    let nb =
+        ql_math::total_degree_basis_size(count, max_degree).ok_or(CubeError::DimensionOverflow)?;
+    let stride = max_degree
+        .checked_add(1)
+        .ok_or(CubeError::DimensionOverflow)?;
+    for (rows, cols) in [(nb, nb), (design_rows, nb), (polynomial_rows, stride)] {
+        let n = rows.checked_mul(cols).ok_or(CubeError::DimensionOverflow)?;
+        std::alloc::Layout::array::<T>(n).map_err(|_| CubeError::DimensionOverflow)?;
     }
-    recurse(0, dim, max_degree, active, &mut current, &mut out);
-    out
+    ql_math::total_degree_multi_indices(active, max_degree).ok_or(CubeError::DimensionOverflow)
+}
+
+pub(crate) fn standardized_value<T: Real>(x: T, mean: T, std: T) -> T {
+    if (x.val() - mean.val()).is_finite() {
+        (x - mean) / std
+    } else {
+        x / std - mean / std
+    }
 }
 
 pub(crate) fn eval_poly_1d<T: Real>(z: T, max_deg: usize, kind: CamAmcBasisKind, out: &mut [T]) {
@@ -2722,52 +2763,37 @@ impl<T: Real> FittedRegression<T> {
     /// Fits a weighted ridge regression model minimizing
     /// $\frac{1}{P} \sum_p \bigl(w_p \cdot \psi(x_p)^\top \beta - y_p\bigr)^2 + \lambda \|\beta_{1..}\|_2^2$
     /// in full `<T: Real>` arithmetic to preserve pathwise AD derivatives.
-    #[allow(clippy::too_many_arguments)]
     fn fit_weighted(
+        config: &CamAmcCubeConfig,
+        train: &SimPaths<T>,
         features: &[T],
         targets: &[T],
         weights: Option<&[T]>,
-        n_paths: usize,
         feat_dim: usize,
         max_degree: usize,
-        kind: CamAmcBasisKind,
-        ridge_lambda: f64,
     ) -> Result<Self, CamAmcCubeError> {
+        let overlaps = match config.path_generator {
+            CamPathGenerator::PhiloxAntithetic => config.training_seed == config.valuation_seed,
+            CamPathGenerator::SobolQmc => {
+                scramble_seed_u32(config.training_seed) == scramble_seed_u32(config.valuation_seed)
+            }
+        };
+        if train.has_random_draws && overlaps {
+            return Err(CamAmcCubeError::InvalidConfiguration(
+                "AMC regression requires independent training and valuation streams".into(),
+            ));
+        }
+        let n_paths = train.n_paths;
+        let kind = config.basis_kind;
+        let ridge_lambda = config.ridge_lambda;
         let inv_p = T::from_f64(1.0 / n_paths as f64);
-        let mut means = vec![T::zero(); feat_dim];
-        let mut vars = vec![T::zero(); feat_dim];
-        let mut stds = vec![T::one(); feat_dim];
-        let mut active = vec![false; feat_dim];
-
-        for p in 0..n_paths {
-            let row = &features[p * feat_dim..(p + 1) * feat_dim];
-            for j in 0..feat_dim {
-                means[j] += row[j];
-            }
-        }
-        for m in &mut means {
-            *m *= inv_p;
-        }
-        for p in 0..n_paths {
-            let row = &features[p * feat_dim..(p + 1) * feat_dim];
-            for j in 0..feat_dim {
-                let diff = row[j] - means[j];
-                vars[j] += diff * diff;
-            }
-        }
-        for j in 0..feat_dim {
-            let v = vars[j] * inv_p;
-            if v.val() > 1e-24 {
-                stds[j] = v.sqrt();
-                active[j] = true;
-            }
-        }
-
-        let multi_indices = generate_multi_indices(feat_dim, max_degree, &active);
+        let (means, stds, active) =
+            standardized_feature_moments(n_paths, feat_dim, |p, j| features[p * feat_dim + j]);
+        let multi_indices = generate_multi_indices::<T>(max_degree, &active, 0, feat_dim)?;
         let nb = multi_indices.len();
 
         let mut gram = vec![T::zero(); nb * nb];
-        let mut rhs = vec![T::zero(); nb];
+        let mut sums = vec![ExposureSum::new(); nb];
         let mut poly_1d = vec![T::zero(); (max_degree + 1) * feat_dim];
         let mut phi = vec![T::zero(); nb];
 
@@ -2780,7 +2806,7 @@ impl<T: Real> FittedRegression<T> {
             for j in 0..feat_dim {
                 let slice = &mut poly_1d[j * (max_degree + 1)..(j + 1) * (max_degree + 1)];
                 if active[j] {
-                    let z = (row[j] - means[j]) / stds[j];
+                    let z = standardized_value(row[j], means[j], stds[j]);
                     eval_poly_1d(z, max_degree, kind, slice);
                 } else {
                     slice[0] = T::one();
@@ -2798,7 +2824,7 @@ impl<T: Real> FittedRegression<T> {
             let y_p = targets[p];
             for i in 0..nb {
                 let pi = phi[i];
-                rhs[i] += pi * y_p;
+                sums[i].push(pi * y_p);
                 for j in 0..=i {
                     gram[i * nb + j] += pi * phi[j];
                 }
@@ -2806,7 +2832,6 @@ impl<T: Real> FittedRegression<T> {
         }
 
         for i in 0..nb {
-            rhs[i] *= inv_p;
             for j in 0..=i {
                 let v = gram[i * nb + j] * inv_p;
                 gram[i * nb + j] = v;
@@ -2826,34 +2851,15 @@ impl<T: Real> FittedRegression<T> {
             });
         }
 
-        // Factorize (G + lambda * D) via Cholesky with deterministic fallback ridge escalation
-        // only if collinear features yield a non-positive pivot.
-        let base_ridge = ridge_lambda.max(1e-12);
-        let mut reg_gram = vec![T::zero(); nb * nb];
-        let mut lower_opt = None;
-        for scale in [1.0, 1e2, 1e4, 1e6] {
-            let attempt = ql_ad::TapeScope::rollback_on_err(|| {
-                reg_gram.copy_from_slice(&gram);
-                let lam = T::from_f64(base_ridge * scale);
-                for i in 1..nb {
-                    reg_gram[i * nb + i] += lam;
-                }
-                dense_cholesky_factor(&reg_gram, nb, 1e-18).map_err(|(i, p)| {
-                    CamAmcCubeError::SingularRegression(format!(
-                        "non-positive Cholesky pivot {p:.3e} at index {i}"
-                    ))
-                })
-            });
-            if let Ok(lower) = attempt {
-                lower_opt = Some(lower);
-                break;
-            }
-        }
-        let lower = lower_opt.ok_or_else(|| {
+        let lower = cholesky_with_ridge_ladder(&gram, nb, ridge_lambda).ok_or_else(|| {
             CamAmcCubeError::SingularRegression(
                 "Gram matrix remained non-positive-definite after ridge regularization".into(),
             )
         })?;
+        let rhs: Vec<_> = sums
+            .into_iter()
+            .map(|s| s.per_path_with_zeros(inv_p))
+            .collect();
         let beta = dense_cholesky_solve(&lower, &rhs, nb);
 
         Ok(Self {
@@ -2873,7 +2879,7 @@ impl<T: Real> FittedRegression<T> {
         for j in 0..feat_dim {
             let slice = &mut poly_buf[j * stride..(j + 1) * stride];
             if self.active[j] {
-                let z = (row[j] - self.means[j]) / self.stds[j];
+                let z = standardized_value(row[j], self.means[j], self.stds[j]);
                 eval_poly_1d(z, self.max_degree, self.kind, slice);
             } else {
                 slice[0] = T::one();
@@ -2902,6 +2908,68 @@ impl<T: Real> FittedRegression<T> {
         }
         out
     }
+}
+
+pub(crate) fn standardized_feature_moments<T: Real>(
+    n_paths: usize,
+    n_feat: usize,
+    get: impl Fn(usize, usize) -> T,
+) -> (Vec<T>, Vec<T>, Vec<bool>) {
+    let inv_p = T::from_f64(1.0 / n_paths as f64);
+    let mut sums = vec![ExposureSum::new(); n_feat];
+    let mut peaks = vec![0.0_f64; n_feat];
+    let mut constant = vec![true; n_feat];
+    for p in 0..n_paths {
+        for (j, sum) in sums.iter_mut().enumerate() {
+            let x = get(p, j);
+            sum.push(x);
+            peaks[j] = peaks[j].max(x.val().abs());
+            if constant[j] && p > 0 && x.val() != get(0, j).val() {
+                constant[j] = false;
+            }
+        }
+    }
+    let mut means = Vec::with_capacity(n_feat);
+    let mut active = vec![false; n_feat];
+    let mut stds = vec![T::one(); n_feat];
+    for j in 0..n_feat {
+        let mean = sums[j].per_path(inv_p, T::one());
+        means.push(mean);
+        if constant[j] {
+            continue;
+        }
+        let sd = crate::metrics::path_std_dev(n_paths, mean, peaks[j], 1e-12, |p| get(p, j));
+        if sd.val() != 0.0 {
+            active[j] = true;
+            stds[j] = sd;
+        }
+    }
+    (means, stds, active)
+}
+
+// Leave the intercept unpenalized. Only the successful factorization
+// belongs on the differentiation tape.
+pub(crate) fn cholesky_with_ridge_ladder<T: Real>(
+    gram: &[T],
+    nb: usize,
+    ridge_lambda: f64,
+) -> Option<Vec<T>> {
+    let base_ridge = ridge_lambda.max(1e-12);
+    let mut regularized = vec![T::zero(); nb * nb];
+    for scale in [1.0, 1e2, 1e4, 1e6] {
+        let attempt = ql_ad::TapeScope::rollback_on_err(|| {
+            regularized.copy_from_slice(gram);
+            let lambda = T::from_f64(base_ridge * scale);
+            for i in 1..nb {
+                regularized[i * nb + i] += lambda;
+            }
+            dense_cholesky_factor(&regularized, nb, 1e-18)
+        });
+        if let Ok(lower) = attempt {
+            return Some(lower);
+        }
+    }
+    None
 }
 
 /// Dense row-major lower-triangular Cholesky factorization $A = L L^\top$.
@@ -2993,6 +3061,7 @@ fn sample_mean_and_se<T: Real>(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_trade_into_cube<T: Real>(
     trade: &CamNettingTrade<T>,
+    keep: bool,
     ns_idx: usize,
     cam: &CrossAssetModel<T>,
     market: &CamMarketData<'_, T>,
@@ -3004,6 +3073,11 @@ fn evaluate_trade_into_cube<T: Real>(
     train_paths: Option<&SimPaths<T>>,
     cube: &mut NpvCube<T>,
 ) -> Result<(T, f64), CamAmcCubeError> {
+    let append = |slot: &mut T, value: T| {
+        if keep || !value.all_lanes_finite() {
+            *slot += value;
+        }
+    };
     match trade {
         CamNettingTrade::VanillaSwap(swap) => {
             let t0 =
@@ -3020,9 +3094,10 @@ fn evaluate_trade_into_cube<T: Real>(
                 let slice = cube.time_slice_mut(ns_idx, m);
                 for (p, slot) in slice.iter_mut().enumerate().take(np) {
                     let st = val_paths.state(sim_k, p);
-                    *slot += eval_vanilla_swap_at(cam, market, swap, t_m, st, |_| {
+                    let mark = eval_vanilla_swap_at(cam, market, swap, t_m, st, |_| {
                         first_reset_sim.map(|rk| val_paths.state(rk, p)[z_idx])
                     });
+                    append(slot, mark);
                 }
             }
             Ok((t0, 0.0))
@@ -3033,7 +3108,8 @@ fn evaluate_trade_into_cube<T: Real>(
             for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(cube_to_sim).enumerate() {
                 let slice = cube.time_slice_mut(ns_idx, m);
                 for (p, slot) in slice.iter_mut().enumerate().take(np) {
-                    *slot += eval_fx_forward_at(cam, market, fwd, t_m, val_paths.state(sim_k, p));
+                    let mark = eval_fx_forward_at(cam, market, fwd, t_m, val_paths.state(sim_k, p));
+                    append(slot, mark);
                 }
             }
             Ok((t0, 0.0))
@@ -3056,9 +3132,10 @@ fn evaluate_trade_into_cube<T: Real>(
                 let slice = cube.time_slice_mut(ns_idx, m);
                 for (p, slot) in slice.iter_mut().enumerate().take(np) {
                     let st = val_paths.state(sim_k, p);
-                    *slot += eval_const_notional_xccy_at(cam, market, xccy, t_m, st, |ccy, _| {
+                    let mark = eval_const_notional_xccy_at(cam, market, xccy, t_m, st, |ccy, _| {
                         first_reset_sim.map(|rk| val_paths.state(rk, p)[cam.ir_state_idx(ccy)])
                     });
+                    append(slot, mark);
                 }
             }
             Ok((t0, 0.0))
@@ -3081,7 +3158,7 @@ fn evaluate_trade_into_cube<T: Real>(
                 let slice = cube.time_slice_mut(ns_idx, m);
                 for (p, slot) in slice.iter_mut().enumerate().take(np) {
                     let st = val_paths.state(sim_k, p);
-                    *slot += eval_fx_reset_swap_at(
+                    let mark = eval_fx_reset_swap_at(
                         cam,
                         market,
                         xccy,
@@ -3096,6 +3173,7 @@ fn evaluate_trade_into_cube<T: Real>(
                         },
                         |_| first_reset_sim.map(|rk| val_paths.state(rk, p)[zf_idx]),
                     );
+                    append(slot, mark);
                 }
             }
             Ok((t0, 0.0))
@@ -3112,7 +3190,7 @@ fn evaluate_trade_into_cube<T: Real>(
                 let base_factor = precompute_zciis_base_factor(cam, market, zciis, t_m)?;
                 let slice = cube.time_slice_mut(ns_idx, m);
                 for (p, slot) in slice.iter_mut().enumerate().take(np) {
-                    *slot += eval_zciis_at(
+                    let mark = eval_zciis_at(
                         cam,
                         market,
                         zciis,
@@ -3120,6 +3198,7 @@ fn evaluate_trade_into_cube<T: Real>(
                         val_paths.state(sim_k, p),
                         base_factor,
                     );
+                    append(slot, mark);
                 }
             }
             Ok((t0, 0.0))
@@ -3285,98 +3364,67 @@ fn evaluate_bermudan_amc<T: Real>(
         config.regression_degree
     };
 
-    // Build sorted union of exercise dates and cube exposure dates up to last exercise.
-    #[derive(Clone, Copy)]
-    struct BermDate {
-        t: f64,
-        sim_k: usize,
-        ex_idx: Option<usize>,
-        cube_idx: Option<usize>,
-    }
-
-    let mut date_map: Vec<BermDate> = Vec::new();
-    for (j, (&t, &sim_k)) in berm.exercise_times.iter().zip(&ex_sim_indices).enumerate() {
-        date_map.push(BermDate {
-            t,
-            sim_k,
-            ex_idx: Some(j),
-            cube_idx: None,
-        });
-    }
-    for (m, (&t, &sim_k)) in exposure_times.iter().zip(cube_to_sim).enumerate() {
-        if t <= time_tol(0.0) || sim_k > last_ex_sim_k {
-            continue;
-        }
-        if let Some(existing) = date_map.iter_mut().find(|d| d.sim_k == sim_k) {
-            existing.cube_idx = Some(m);
-        } else {
-            date_map.push(BermDate {
-                t,
-                sim_k,
-                ex_idx: None,
-                cube_idx: Some(m),
-            });
+    // Fit once per simulation date. Several explicit exposure rows may
+    // share it, while each contractual exercise keeps its own index.
+    let mut dates: Vec<_> = ex_sim_indices
+        .iter()
+        .enumerate()
+        .map(|(j, &k)| (k, Some(j)))
+        .collect();
+    for (&t, &k) in exposure_times.iter().zip(cube_to_sim) {
+        if t > time_tol(0.0) && k < last_ex_sim_k && ex_sim_indices.binary_search(&k).is_err() {
+            dates.push((k, None));
         }
     }
-    date_map.sort_by_key(|d| d.sim_k);
+    dates.sort_by_key(|&(k, _)| k);
+    dates.dedup();
 
     // Pass 1 (Training): backward dynamic programming on numeraire-deflated values.
     let n_train = train_paths.n_paths;
     let mut v_next = vec![T::zero(); n_train];
     let mut ex_regressions: Vec<Option<FittedRegression<T>>> = (0..n_ex).map(|_| None).collect();
-    let mut cube_regressions: Vec<Option<FittedRegression<T>>> =
-        (0..exposure_times.len()).map(|_| None).collect();
+    let mut cube_regressions = HashMap::new();
 
-    for d in date_map.iter().rev() {
-        let need_cont = match d.ex_idx {
-            Some(j) => j + 1 < n_ex,
-            None => d.cube_idx.is_some(),
-        };
+    for &(sim_k, ex_idx) in dates.iter().rev() {
+        let need_cont = ex_idx.is_none_or(|j| j + 1 < n_ex);
         let fitted = if need_cont {
-            let feats = extract_state_features(train_paths, d.sim_k, &feat_indices);
+            let feats = extract_state_features(train_paths, sim_k, &feat_indices);
             Some(FittedRegression::fit_weighted(
+                config,
+                train_paths,
                 &feats,
                 &v_next,
                 None,
-                n_train,
                 feat_dim,
                 reg_deg,
-                config.basis_kind,
-                config.ridge_lambda,
             )?)
         } else {
             None
         };
 
-        if let Some(j) = d.ex_idx {
+        if let Some(j) = ex_idx {
             let swap_j = &ex_swaps[j];
             let cont_preds = fitted.as_ref().map(|reg| {
-                let feats = extract_state_features(train_paths, d.sim_k, &feat_indices);
+                let feats = extract_state_features(train_paths, sim_k, &feat_indices);
                 reg.eval_batch(&feats, n_train)
             });
 
             for p in 0..n_train {
-                let st = train_paths.state(d.sim_k, p);
-                let intrinsic_dom = eval_vanilla_swap_at(cam, market, swap_j, d.t, st, |_| None);
-                let intrinsic_def = intrinsic_dom / train_paths.numeraire(d.sim_k, p);
+                let st = train_paths.state(sim_k, p);
+                let intrinsic_dom =
+                    eval_vanilla_swap_at(cam, market, swap_j, berm.exercise_times[j], st, |_| None);
+                let intrinsic_def =
+                    deflated_intrinsic(intrinsic_dom, train_paths.numeraire(sim_k, p))?;
                 let cont_est = cont_preds
                     .as_ref()
                     .map_or(T::zero(), |preds| preds[p].max_val(T::zero()));
-                let w_ex = if berm.exercise_half_width <= 0.0 {
-                    if intrinsic_def.val() > 0.0 && intrinsic_def.val() >= cont_est.val() {
-                        T::one()
-                    } else {
-                        T::zero()
-                    }
-                } else {
-                    smooth_step_c2(intrinsic_def, cont_est, berm.exercise_half_width)
-                };
+                let w_ex = exercise_weight(intrinsic_def, cont_est, berm.exercise_half_width);
                 // Longstaff-Schwartz rule: retain realized continuation value on continuation paths.
                 v_next[p] = w_ex * intrinsic_def + (T::one() - w_ex) * v_next[p];
             }
             ex_regressions[j] = fitted;
-        } else if let Some(m) = d.cube_idx {
-            cube_regressions[m] = fitted;
+        } else if let Some(reg) = fitted {
+            cube_regressions.insert(sim_k, reg);
         }
     }
 
@@ -3398,19 +3446,11 @@ fn evaluate_bermudan_amc<T: Real>(
         for p in 0..n_val {
             let st = val_paths.state(sim_k, p);
             let intrinsic_dom = eval_vanilla_swap_at(cam, market, swap_j, t_ex, st, |_| None);
-            let intrinsic_def = intrinsic_dom / val_paths.numeraire(sim_k, p);
+            let intrinsic_def = deflated_intrinsic(intrinsic_dom, val_paths.numeraire(sim_k, p))?;
             let cont_est = cont_preds
                 .as_ref()
                 .map_or(T::zero(), |preds| preds[p].max_val(T::zero()));
-            let w_ex = if berm.exercise_half_width <= 0.0 {
-                if intrinsic_def.val() > 0.0 && intrinsic_def.val() >= cont_est.val() {
-                    T::one()
-                } else {
-                    T::zero()
-                }
-            } else {
-                smooth_step_c2(intrinsic_def, cont_est, berm.exercise_half_width)
-            };
+            let w_ex = exercise_weight(intrinsic_def, cont_est, berm.exercise_half_width);
             let ex_w = alive[p] * w_ex;
             exercised_weights[j][p] = ex_w;
             alive[p] *= T::one() - w_ex;
@@ -3432,11 +3472,11 @@ fn evaluate_bermudan_amc<T: Real>(
             continue;
         }
 
-        // Determine matching regression via canonical simulation grid indices.
-        let ex_match = ex_sim_indices.iter().position(|&ek| ek == sim_k);
+        // The mark follows every exercise mapped to this simulation date.
+        let ex_match = ex_sim_indices.iter().rposition(|&ek| ek == sim_k);
         let cont_reg = match ex_match {
             Some(j) => ex_regressions[j].as_ref(),
-            None => cube_regressions[m].as_ref(),
+            None => cube_regressions.get(&sim_k),
         };
         let cont_preds = cont_reg.map(|reg| {
             let feats = extract_state_features(val_paths, sim_k, &feat_indices);
@@ -3666,14 +3706,13 @@ fn evaluate_fx_tarf_amc<T: Real>(
             last_past,
         );
         let reg = FittedRegression::fit_weighted(
+            config,
+            train_paths,
             &train_feats,
             &targets_train,
             Some(&train_alive),
-            n_train,
             4,
             config.regression_degree,
-            config.basis_kind,
-            config.ridge_lambda,
         )?;
 
         let (val_feats, val_alive) = build_tarf_features(
@@ -4258,14 +4297,13 @@ fn evaluate_dsl_script_amc<T: Real>(
                 last_past,
             );
             let reg = FittedRegression::fit_weighted(
+                config,
+                train_paths,
                 &train_feats,
                 &targets_train,
                 Some(&train_alive),
-                n_train,
                 feat_dim,
                 config.regression_degree,
-                config.basis_kind,
-                config.ridge_lambda,
             )?;
 
             let (val_feats, val_alive) = build_dsl_features(

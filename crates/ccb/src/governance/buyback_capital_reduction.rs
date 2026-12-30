@@ -6,10 +6,16 @@
 //! valuation floors are externally resolved assumptions, not endogenous proof of
 //! statutory approval. Use [`W15K3aContextV16`] for acquisition dates,
 //! cancellation costs, actual notice, and dated reset floors.
+//!
+//! W15 settles each funded conversion independently, including its cash tail.
+//! Its single adjustment uses the supplied aggregate basis in the vote window,
+//! effective once at the configured date. W16 tracks individual cancellations
+//! and their cost basis, including adjustments after that date.
 
 use super::*;
 use crate::calendar::ChinaExchangeCalendar;
 use crate::contract::Venue;
+use ql_time::Period;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -241,8 +247,16 @@ fn ratio_exact_value(x: &ExactRatio) -> Result<ExactValueV11, CbPricingError> {
     ExactValueV11::new(n, x.denominator)
 }
 
-fn ratio_add(a: &ExactRatio, b: &ExactRatio) -> Result<ExactRatio, CbPricingError> {
-    a.plus(b)
+fn civil(date: Date, period: Period) -> Result<Date, CbPricingError> {
+    date.try_add_period(period, false)
+        .map_err(|_| k3a_invalid("K3A statutory date overflow"))
+}
+
+fn supply(c: &W15K3aConfigV15, s: &W15K3aStateV15) -> Result<u64, CbPricingError> {
+    c.issued_shares
+        .checked_add(s.conversion_new_shares)
+        .and_then(|n| n.checked_sub(s.cancelled_shares))
+        .ok_or_else(v11_numeric)
 }
 
 fn sum_u64<I: IntoIterator<Item = u64>>(values: I) -> Result<u64, CbPricingError> {
@@ -255,6 +269,15 @@ fn sum_fen<I: IntoIterator<Item = Fen>>(values: I) -> Result<Fen, CbPricingError
     values
         .into_iter()
         .try_fold(0u128, |a, b| a.checked_add(b).ok_or_else(v11_numeric))
+}
+
+fn acquired_shares(c: &W15K3aConfigV15, s: &W15K3aStateV15) -> Result<u128, CbPricingError> {
+    let opened = sum_u64(c.initial_treasury_lots.values().copied())?;
+    (u128::from(s.treasury_shares)
+        + u128::from(s.cancelled_shares)
+        + u128::from(s.conversion_treasury_shares))
+    .checked_sub(u128::from(opened))
+    .ok_or_else(|| k3a_invalid("opening treasury inventory disappeared"))
 }
 
 fn reduction_allocations(c: &W15K3aConfigV15) -> Result<BTreeMap<ActorIdV11, u64>, CbPricingError> {
@@ -374,15 +397,12 @@ fn set_cash_exact(
     value: &ExactValueV11,
 ) -> Result<(), CbPricingError> {
     if value.numerator < 0 {
-        return Err(k3a_invalid("unfunded cash"));
+        return Err(inst_action("unfunded cash"));
     }
     let denominator = value.denominator;
     let numerator = u128::try_from(value.numerator).map_err(|_| v11_numeric())?;
     let whole = numerator / denominator;
     let residual = numerator % denominator;
-    if !s.cash_fen.contains_key(actor) {
-        return Err(k3a_invalid("cash account is missing"));
-    }
     let whole_fen = s
         .cash_fen
         .get_mut(actor)
@@ -407,11 +427,7 @@ fn mutate_cash(
     if from == to {
         return Ok(());
     }
-    let amount = amount_fen.checked()?;
-    let amount_value = ExactValueV11::new(
-        i128::try_from(amount.numerator).map_err(|_| v11_numeric())?,
-        amount.denominator,
-    )?;
+    let amount_value = ratio_exact_value(amount_fen)?;
     let source_after = cash_exact(s, from)?.checked_sub(&amount_value)?;
     let destination_after = cash_exact(s, to)?.checked_add(&amount_value)?;
     set_cash_exact(s, from, &source_after)?;
@@ -419,66 +435,83 @@ fn mutate_cash(
     Ok(())
 }
 
-fn consume_treasury(s: &mut W15K3aStateV15, mut shares: u64) -> Result<u64, CbPricingError> {
-    let mut consumed = 0u64;
-    let ids = s.treasury_lots.keys().cloned().collect::<Vec<_>>();
-    for id in ids {
-        if shares == 0 {
+// Only dated lots carry a cost. Consume eligible lots in stable ledger order.
+fn consume_treasury(
+    s: &mut W15K3aStateV15,
+    mut context: Option<&mut W15K3aContextV16>,
+    purpose: W15K3aPurposeV15,
+    shares: u64,
+) -> Result<ExactRatio, CbPricingError> {
+    let mut left = shares;
+    let mut cost = ExactRatio::integer(0);
+    for (id, quantity) in &mut s.treasury_lots {
+        if left == 0 {
             break;
         }
-        let lot = s
-            .treasury_lots
-            .get_mut(&id)
-            .ok_or_else(|| k3a_invalid("treasury lot disappeared"))?;
-        let take = (*lot).min(shares);
-        *lot -= take;
-        shares -= take;
-        consumed = consumed.checked_add(take).ok_or_else(v11_numeric)?;
+        let take = (*quantity).min(left);
+        if take == 0 {
+            continue;
+        }
+        if let Some(x) = context.as_deref_mut() {
+            let lot = x
+                .treasury
+                .get_mut(id)
+                .ok_or_else(|| k3a_invalid("treasury lot absent"))?;
+            if lot.purpose != purpose {
+                continue;
+            }
+            let used = lot
+                .cost_fen
+                .times(&ExactRatio::new(u128::from(take), u128::from(lot.shares))?)?;
+            cost = cost.plus(&used)?;
+            lot.cost_fen = lot.cost_fen.minus(&used)?;
+            lot.shares -= take;
+        }
+        *quantity -= take;
+        left -= take;
     }
-    if shares != 0 {
-        return Err(k3a_invalid("insufficient treasury shares"));
+    if left != 0 {
+        return Err(inst_action("insufficient eligible treasury shares"));
     }
     s.treasury_shares = s
         .treasury_shares
-        .checked_sub(consumed)
-        .ok_or_else(|| k3a_invalid("treasury inventory underflow"))?;
-    Ok(consumed)
+        .checked_sub(shares)
+        .ok_or_else(v11_numeric)?;
+    Ok(cost)
 }
 
-fn freeze_record(_c: &W15K3aConfigV15, s: &mut W15K3aStateV15) {
+fn recused(s: &W15K3aStateV15) -> BTreeSet<ActorIdV11> {
+    s.record_cb_holders
+        .iter()
+        .filter(|(id, q)| **q > 0 && s.record_shareholders.get(*id).is_some_and(|q| *q > 0))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+fn freeze_record(s: &mut W15K3aStateV15) {
     if s.record_shareholders.is_empty() && s.record_cb_holders.is_empty() {
         s.record_shareholders = s.registered_shares.clone();
         s.record_cb_holders = s.live_cb_units.clone();
     }
-    s.cb_recused = s
-        .record_cb_holders
-        .iter()
-        .filter(|(id, q)| **q > 0 && s.record_shareholders.get(*id).is_some_and(|q| *q > 0))
-        .map(|(id, _)| id.clone())
-        .collect();
+    s.cb_recused = recused(s);
 }
 
-fn tally(c: &W15K3aConfigV15, s: &mut W15K3aStateV15) -> Result<(), CbPricingError> {
-    freeze_record(c, s);
+fn tally(c: &W15K3aConfigV15, s: &W15K3aStateV15) -> Result<(u128, u128), CbPricingError> {
     let mut attending = 0u128;
     let mut yes = 0u128;
-    for (holder, shares) in &s.record_shareholders {
-        if s.cb_recused.contains(holder) || !s.ballots.contains_key(holder) {
-            continue;
+    for (actor, support) in &s.ballots {
+        let q = s.record_shareholders.get(actor).copied().unwrap_or(0);
+        if q == 0 || !c.actors.shareholders.contains_key(actor) || s.cb_recused.contains(actor) {
+            return Err(k3a_invalid(
+                "invalid shareholder ballot or record-date holding",
+            ));
         }
-        attending = attending
-            .checked_add(u128::from(*shares))
-            .ok_or_else(v11_numeric)?;
-        if s.ballots.get(holder).copied().unwrap_or(false) {
-            yes = yes
-                .checked_add(u128::from(*shares))
-                .ok_or_else(v11_numeric)?;
+        attending += u128::from(q);
+        if *support {
+            yes += u128::from(q);
         }
     }
-    s.shareholder_attending = attending;
-    s.shareholder_yes = yes;
-    s.ballot_closed = true;
-    Ok(())
+    Ok((yes, attending))
 }
 
 pub fn validate_w15_k3a_config(c: &W15K3aConfigV15) -> Result<(), CbPricingError> {
@@ -490,17 +523,20 @@ pub fn validate_w15_k3a_config(c: &W15K3aConfigV15) -> Result<(), CbPricingError
         || c.actors.issuer == c.actors.board
         || c.actors.issuer == c.actors.creditor
         || c.actors.board == c.actors.creditor
-        || (c.purpose == W15K3aPurposeV15::CapitalReduction
-            && (c.egm_resolution_id.is_empty()
-                || c.csrc_filing_id.is_empty()
-                || c.exchange_filing_id.is_empty()))
     {
         return Err(k3a_invalid(
             "invalid K3A identity, venue or resolution record",
         ));
     }
-    if c.purpose == W15K3aPurposeV15::CapitalReduction && c.reduction_target_shares == 0 {
-        return Err(k3a_invalid("capital reduction target is empty"));
+    if c.purpose == W15K3aPurposeV15::CapitalReduction {
+        if c.reduction_target_shares == 0 {
+            return Err(k3a_invalid("capital reduction target is empty"));
+        }
+        inst_unique([
+            c.egm_resolution_id.as_str(),
+            c.csrc_filing_id.as_str(),
+            c.exchange_filing_id.as_str(),
+        ])?;
     }
     if c.reduction_target_shares > c.reduction_denominator {
         return Err(k3a_invalid("reduction target exceeds its denominator"));
@@ -509,20 +545,23 @@ pub fn validate_w15_k3a_config(c: &W15K3aConfigV15) -> Result<(), CbPricingError
         .into_iter()
         .chain(c.actors.shareholders.keys())
         .chain(c.actors.cb_holders.keys())
+        .chain(c.initial_registered_shares.keys())
         .chain(c.initial_cash_fen.keys())
     {
-        if actor.0.is_empty() {
-            return Err(k3a_invalid("empty K3A actor"));
+        if actor.0.is_empty() || !c.initial_cash_fen.contains_key(actor) {
+            return Err(k3a_invalid("empty K3A actor or missing cash account"));
         }
     }
     for strategic in [&c.actors.issuer, &c.actors.board, &c.actors.creditor] {
         if c.actors.shareholders.contains_key(strategic)
             || c.actors.cb_holders.contains_key(strategic)
+            || c.initial_registered_shares.contains_key(strategic)
         {
             return Err(k3a_invalid("strategic actor overlaps an economic holder"));
         }
     }
     inst_unique(c.initial_treasury_lots.keys().map(String::as_str))?;
+    inst_unique(c.property_snapshot.keys().map(String::as_str))?;
     if c.initial_cb_units == 0
         || c.initial_registered_shares.values().any(|q| *q == 0)
         || c.initial_cash_fen.values().any(|q| *q == 0)
@@ -549,22 +588,25 @@ pub fn validate_w15_k3a_config(c: &W15K3aConfigV15) -> Result<(), CbPricingError
         || cl.issue_end > cl.conversion_from
         || cl.conversion_from > cl.conversion_through
         || cl.conversion_through > cl.maturity
-        || cl.conversion_from.date < cl.issue_end.date.add_months(6, false)
+        || cl.conversion_from.date < civil(cl.issue_end.date, Period::Months(6))?
         || cl.convert_open_at < cl.conversion_from
-        || cl.last_convert_at < cl.conversion_from
+        || cl.convert_open_at > cl.conversion_through
+        || cl.last_convert_at < cl.convert_open_at
         || cl.last_convert_at > cl.maturity
         || cl.vote_at < cl.resolution_at
         || cl.buyback_at < cl.resolution_at
         || cl.effective_at <= cl.vote_at
         || cl.settlement_at < cl.effective_at
-        || cl.notice_by > cl.resolution_at.date.add_days(10)
-        || cl.announcement_by > cl.resolution_at.date.add_days(30)
-        || cl.creditor_notice_deadline != cl.notice_by.add_days(30)
-        || cl.creditor_announcement_deadline != cl.announcement_by.add_days(45)
-        || cl.cancel_by != cl.buyback_at.date.add_days(10)
+        || cl.notice_by < cl.resolution_at.date
+        || cl.announcement_by < cl.resolution_at.date
+        || cl.notice_by > civil(cl.resolution_at.date, Period::Days(10))?
+        || cl.announcement_by > civil(cl.resolution_at.date, Period::Days(30))?
+        || cl.creditor_notice_deadline != civil(cl.notice_by, Period::Days(30))?
+        || cl.creditor_announcement_deadline != civil(cl.announcement_by, Period::Days(45))?
+        || cl.cancel_by != civil(cl.buyback_at.date, Period::Days(10))?
         || cl.treasury_dispose_by < cl.buyback_at.date
         || (c.purpose != W15K3aPurposeV15::CapitalReduction
-            && cl.treasury_dispose_by > cl.buyback_at.date.add_months(36, false))
+            && cl.treasury_dispose_by > civil(cl.buyback_at.date, Period::Months(36))?)
     {
         return Err(k3a_invalid("invalid K3A statutory clock"));
     }
@@ -602,14 +644,27 @@ pub fn validate_w15_k3a_state(
     s: &W15K3aStateV15,
 ) -> Result<(), CbPricingError> {
     validate_w15_k3a_config(c)?;
-    if c.initial_cash_fen
-        .keys()
-        .any(|actor| !s.cash_fen.contains_key(actor))
-        || s.cash_fen
-            .keys()
-            .any(|actor| !c.initial_cash_fen.contains_key(actor))
-    {
+    validate_state(c, s)
+}
+
+fn validate_state(c: &W15K3aConfigV15, s: &W15K3aStateV15) -> Result<(), CbPricingError> {
+    if c.initial_cash_fen.keys().ne(s.cash_fen.keys()) {
         return Err(k3a_invalid("K3A cash account set changed"));
+    }
+    let recorded = !s.ballots.is_empty() || s.ballot_closed;
+    if (recorded || !s.cb_recused.is_empty()) && s.cb_recused != recused(s)
+        || recorded && s.last_at.as_ref().is_none_or(|t| t < &c.clocks.vote_at)
+        || s.ballot_closed
+            && s.last_at
+                .as_ref()
+                .is_none_or(|t| t < &c.clocks.effective_at)
+    {
+        return Err(k3a_invalid("invalid K3A ballot chronology or recusal"));
+    }
+    let counts = tally(c, s)?;
+    if (s.shareholder_yes, s.shareholder_attending) != if s.ballot_closed { counts } else { (0, 0) }
+    {
+        return Err(k3a_invalid("K3A ballot tally mismatch"));
     }
     if (s.csrc_filed && !s.egm_resolved) || (s.exchange_filed && !s.csrc_filed) {
         return Err(k3a_invalid("K3A statutory records are out of order"));
@@ -622,6 +677,11 @@ pub fn validate_w15_k3a_state(
             .is_none_or(|at| at < &c.clocks.vote_at || at >= &c.clocks.effective_at)
         {
             return Err(k3a_invalid("invalid pending strike chronology"));
+        }
+        if s.cancelled_shares == 0 || !strike.checked_cmp(&aggregate_strike(c, s)?)?.is_eq() {
+            return Err(k3a_invalid(
+                "pending strike disagrees with aggregate cancellation",
+            ));
         }
     }
     if !s
@@ -648,7 +708,15 @@ pub fn validate_w15_k3a_state(
         || s.record_shareholders
             .keys()
             .chain(s.record_cb_holders.keys())
-            .any(|a| !c.initial_cash_fen.contains_key(a))
+            .chain(s.registered_shares.keys())
+            .chain(s.live_cb_units.keys())
+            .chain(s.cash_residual_by_holder.keys())
+            .any(|a| {
+                !c.initial_cash_fen.contains_key(a)
+                    || a == &c.actors.issuer
+                    || a == &c.actors.board
+                    || a == &c.actors.creditor
+            })
     {
         return Err(k3a_invalid(
             "resolved record snapshot exceeds supplied actor/supply register",
@@ -662,6 +730,12 @@ pub fn validate_w15_k3a_state(
         != c.initial_cb_units
     {
         return Err(k3a_invalid("CB register does not close"));
+    }
+    if s.converted_cb_units == 0
+        && (s.conversion_delivered_shares != 0
+            || s.cash_residual_by_holder.values().any(|v| v.numerator != 0))
+    {
+        return Err(k3a_invalid("conversion without retired principal"));
     }
     let reg = sum_u64(s.registered_shares.values().copied())?;
     if c.issued_shares
@@ -678,12 +752,24 @@ pub fn validate_w15_k3a_state(
     {
         return Err(k3a_invalid("share register does not close"));
     }
+    // Every acquired share costs at least one fen. Opening lots are already funded.
+    let acquired = acquired_shares(c, s)?;
+    if acquired > s.buyback_paid_fen
+        || (acquired == 0 && s.buyback_paid_fen != 0)
+        || (c.purpose == W15K3aPurposeV15::CapitalReduction
+            && acquired > u128::from(c.reduction_target_shares))
+    {
+        return Err(k3a_invalid(
+            "treasury acquisition funding or quantity mismatch",
+        ));
+    }
     let lots = sum_u64(s.treasury_lots.values().copied())?;
-    let issued_after = c
-        .issued_shares
-        .checked_add(s.conversion_new_shares)
-        .and_then(|x| x.checked_sub(s.cancelled_shares))
-        .ok_or_else(v11_numeric)?;
+    let issued_after = supply(c, s)?;
+    if s.cancelled_shares > c.reduction_target_shares
+        || s.treasury_lots.keys().any(String::is_empty)
+    {
+        return Err(k3a_invalid("invalid treasury lot or cancellation quantity"));
+    }
     if lots != s.treasury_shares
         || (c.purpose != W15K3aPurposeV15::CapitalReduction
             && u128::from(s.treasury_shares) * 10 > u128::from(issued_after))
@@ -698,10 +784,11 @@ pub fn validate_w15_k3a_state(
     }
     if !s
         .creditor_claim_fen
-        .checked_cmp(&ratio_add(
-            &ratio_add(&s.creditor_paid_fen, &s.guarantee_fen)?,
-            &s.unresolved_claim_fen,
-        )?)?
+        .checked_cmp(
+            &s.creditor_paid_fen
+                .plus(&s.guarantee_fen)?
+                .plus(&s.unresolved_claim_fen)?,
+        )?
         .is_eq()
         || !s
             .guarantee_fen
@@ -719,8 +806,7 @@ pub fn validate_w15_k3a_state(
                 .locked_fen
                 .checked_cmp(&s.guarantee_escrow_fen)?
                 .is_eq()
-            || escrow.released_fen.checked_cmp(&escrow.locked_fen)?.is_gt()
-            || (!escrow.locked && escrow.released_fen != escrow.locked_fen)
+            || escrow.locked_fen.numerator == 0
         {
             return Err(k3a_invalid("invalid guarantee escrow ledger"));
         }
@@ -794,25 +880,34 @@ fn action_kind_allowed(kind: W15K3aNodeKindV15, action: &W15K3aActionV15) -> boo
     }
 }
 
-fn apply_k3a_action(
+fn frame_action(
     c: &W15K3aConfigV15,
-    s: &mut W15K3aStateV15,
+    frame: &mut K3aFrame,
     node: &W15K3aNodeV15,
     actor: &ActorIdV11,
     action: &W15K3aActionV15,
+    context: Option<&mut W15K3aContextV16>,
 ) -> Result<(), CbPricingError> {
+    let s = &mut frame.state;
     if !action_kind_allowed(node.kind, action) {
         return Err(inst_action("action is not lawful at this K3A node"));
     }
     let is_board = actor == &c.actors.issuer || actor == &c.actors.board;
+    if matches!(
+        action,
+        W15K3aActionV15::ResolveCapitalReduction | W15K3aActionV15::CancelTreasury { .. }
+    ) && context
+        .as_ref()
+        .is_some_and(|x| x.reduction_authorization.is_empty())
+    {
+        return Err(CbPricingError::UnsupportedClause(
+            "resolved reduction authorization required".into(),
+        ));
+    }
     match action {
         W15K3aActionV15::Wait => Ok(()),
         W15K3aActionV15::ResolveCapitalReduction => {
-            if !is_board
-                || node.kind != W15K3aNodeKindV15::Resolution
-                || node.at < c.clocks.resolution_at
-                || s.egm_resolved
-            {
+            if !is_board || node.at < c.clocks.resolution_at || s.egm_resolved {
                 return Err(inst_action("EGM resolution authority/clock"));
             }
             s.egm_resolved = true;
@@ -820,7 +915,6 @@ fn apply_k3a_action(
         }
         W15K3aActionV15::FileCsrcCapitalReduction => {
             if !is_board
-                || node.kind != W15K3aNodeKindV15::Resolution
                 || node.at < c.clocks.resolution_at
                 || !s.egm_resolved
                 || s.csrc_filed
@@ -833,7 +927,6 @@ fn apply_k3a_action(
         }
         W15K3aActionV15::FileExchangeCapitalReduction => {
             if !is_board
-                || node.kind != W15K3aNodeKindV15::Resolution
                 || node.at < c.clocks.resolution_at
                 || !s.egm_resolved
                 || !s.csrc_filed
@@ -847,8 +940,9 @@ fn apply_k3a_action(
         }
         W15K3aActionV15::SendCreditorNotice => {
             if !is_board
-                || node.kind != W15K3aNodeKindV15::CreditorNotice
                 || !s.egm_resolved
+                || s.notice_sent
+                || node.at < c.clocks.resolution_at
                 || node.at.date > c.clocks.notice_by
             {
                 return Err(inst_action("creditor notice authority/clock"));
@@ -858,21 +952,27 @@ fn apply_k3a_action(
         }
         W15K3aActionV15::PublishAnnouncement => {
             if !is_board
-                || node.kind != W15K3aNodeKindV15::Announcement
                 || !s.notice_sent
+                || s.announcement_published
+                || node.at < c.clocks.resolution_at
+                || context.as_ref().is_some_and(|x| x.publication_on.is_some())
                 || node.at.date > c.clocks.announcement_by
             {
                 return Err(inst_action("announcement authority/clock"));
+            }
+            if let Some(x) = context {
+                x.publication_on = Some(node.at.date);
             }
             s.announcement_published = true;
             Ok(())
         }
         W15K3aActionV15::Demand(choice) => {
-            if actor != &c.actors.creditor
-                || node.kind != W15K3aNodeKindV15::CreditorDemand
-                || !s.announcement_published
-                || node.at.date > c.clocks.creditor_announcement_deadline
-            {
+            let in_window = if let Some(x) = context {
+                node.at.date <= creditor_deadline(x, node.at.date)?
+            } else {
+                s.announcement_published && node.at.date <= c.clocks.creditor_announcement_deadline
+            };
+            if actor != &c.actors.creditor || node.at < c.clocks.resolution_at || !in_window {
                 return Err(inst_action("creditor demand authority/clock"));
             }
             if s.creditor_choice
@@ -890,24 +990,72 @@ fn apply_k3a_action(
             shares,
             price_fen,
         } => {
-            if node.kind != W15K3aNodeKindV15::Buyback
-                || (actor != owner && !is_board)
+            if s.pending_strike_fen.is_some() && c.purpose == W15K3aPurposeV15::CapitalReduction {
+                return Err(inst_action("pending cancellation basis"));
+            }
+            if (actor != owner && !is_board)
                 || !s.announcement_published
                 || *shares == 0
                 || *price_fen == 0
                 || node.at < c.clocks.buyback_at
+                || node.at.date > c.clocks.treasury_dispose_by
                 || !c.actors.shareholders.contains_key(owner)
             {
                 return Err(inst_action("buyback authority/clock/quantity"));
             }
             let available = s
                 .registered_shares
-                .get_mut(owner)
+                .get(owner)
+                .copied()
                 .ok_or_else(|| inst_action("shareholder register missing"))?;
             if c.purpose == W15K3aPurposeV15::CapitalReduction {
                 let allocations = reduction_allocations(c)?;
                 let initial = c.initial_registered_shares.get(owner).copied().unwrap_or(0);
-                let bought = initial.saturating_sub(*available);
+                if acquired_shares(c, s)? + u128::from(*shares)
+                    > u128::from(c.reduction_target_shares)
+                {
+                    return Err(inst_action("buyback exceeds authorized reduction"));
+                }
+                // Converting after a sale must not replenish the seller's quota.
+                let opening = sum_u64(c.initial_treasury_lots.values().copied())?;
+                if u128::from(s.treasury_shares)
+                    + u128::from(s.cancelled_shares)
+                    + u128::from(*shares)
+                    > u128::from(opening) + u128::from(c.reduction_target_shares)
+                {
+                    return Err(inst_action("buyback exceeds authorized reduction"));
+                }
+                let bought = if s.conversion_delivered_shares == 0
+                    || !c.actors.cb_holders.contains_key(owner)
+                {
+                    initial.saturating_sub(available)
+                } else {
+                    if s.cancelled_shares > 0 {
+                        return Err(CbPricingError::UnsupportedClause(
+                            "seller allocation after conversions and cancellations is unresolved"
+                                .into(),
+                        ));
+                    }
+                    let mut bought = 0u64;
+                    for (id, q) in &s.treasury_lots {
+                        if *q == 0 || c.initial_treasury_lots.contains_key(id) {
+                            continue;
+                        }
+                        let seller = id
+                            .strip_prefix("treasury:")
+                            .and_then(|v| v.rsplit_once(':'))
+                            .map(|(a, _)| a)
+                            .ok_or_else(|| {
+                                CbPricingError::UnsupportedClause(
+                                    "unattributed reduction purchase".into(),
+                                )
+                            })?;
+                        if seller == owner.0 {
+                            bought = bought.checked_add(*q).ok_or_else(v11_numeric)?;
+                        }
+                    }
+                    bought.max(initial.saturating_sub(available))
+                };
                 if bought
                     .checked_add(*shares)
                     .is_none_or(|total| total > allocations.get(owner).copied().unwrap_or(0))
@@ -915,28 +1063,45 @@ fn apply_k3a_action(
                     return Err(inst_action("buyback exceeds exact proportional allocation"));
                 }
             }
-            *available = available
+            let remaining = available
                 .checked_sub(*shares)
                 .ok_or_else(|| inst_action("insufficient shareholder shares"))?;
+            s.registered_shares.insert(owner.clone(), remaining);
             s.treasury_shares = s
                 .treasury_shares
                 .checked_add(*shares)
                 .ok_or_else(v11_numeric)?;
-            let mut index = s.treasury_lots.len();
-            loop {
-                let id = format!("treasury:{}:{index:08}", owner.0);
-                if let std::collections::btree_map::Entry::Vacant(entry) = s.treasury_lots.entry(id)
-                {
-                    entry.insert(*shares);
-                    break;
-                }
-                index = index.checked_add(1).ok_or_else(v11_numeric)?;
+            if c.purpose != W15K3aPurposeV15::CapitalReduction
+                && u128::from(s.treasury_shares) * 10 > u128::from(supply(c, s)?)
+            {
+                return Err(inst_action("buyback exceeds treasury cap"));
             }
             let amount = ExactRatio::integer(
                 u128::from(*shares)
                     .checked_mul(*price_fen)
                     .ok_or_else(v11_numeric)?,
             );
+            let mut index = s.treasury_lots.len();
+            loop {
+                let id = format!("treasury:{}:{index:08}", owner.0);
+                if let std::collections::btree_map::Entry::Vacant(entry) = s.treasury_lots.entry(id)
+                {
+                    if let Some(x) = context {
+                        x.treasury.insert(
+                            entry.key().clone(),
+                            W15K3aTreasuryLotContextV16 {
+                                purpose: c.purpose,
+                                acquired_at: node.at.date,
+                                shares: *shares,
+                                cost_fen: amount.clone(),
+                            },
+                        );
+                    }
+                    entry.insert(*shares);
+                    break;
+                }
+                index = index.checked_add(1).ok_or_else(v11_numeric)?;
+            }
             mutate_cash(s, &c.actors.issuer, owner, &amount)?;
             s.buyback_paid_fen = s
                 .buyback_paid_fen
@@ -946,42 +1111,68 @@ fn apply_k3a_action(
         }
         W15K3aActionV15::CancelTreasury { shares } => {
             if !is_board
-                || node.kind != W15K3aNodeKindV15::Cancellation
+                || s.pending_strike_fen.is_some()
+                || *shares == 0
+                || c.purpose != W15K3aPurposeV15::CapitalReduction
+                || !s.egm_resolved
+                || !s.csrc_filed
+                || !s.exchange_filed
                 || !s.announcement_published
-                || node.at.date > c.clocks.cancel_by
-                || (c.purpose == W15K3aPurposeV15::CapitalReduction
-                    && (!s.egm_resolved
-                        || !s.csrc_filed
-                        || !s.exchange_filed
-                        || node.at.date <= c.clocks.creditor_notice_deadline
-                        || node.at.date <= c.clocks.creditor_announcement_deadline))
-                || s.creditor_choice.is_some_and(|x| {
-                    matches!(
-                        x,
-                        W15K3aCreditorChoiceV15::DemandRepayment
-                            | W15K3aCreditorChoiceV15::DemandGuarantee
-                    ) && s.unresolved_claim_fen.numerator > 0
-                })
+                || node.at < c.clocks.buyback_at
                 || s.cancelled_shares
                     .checked_add(*shares)
-                    .is_none_or(|total| total > c.reduction_target_shares)
+                    .is_none_or(|n| n > c.reduction_target_shares)
             {
                 return Err(inst_action("treasury cancellation blocked"));
             }
-            consume_treasury(s, *shares)?;
-            s.cancelled_shares = s
-                .cancelled_shares
-                .checked_add(*shares)
-                .ok_or_else(v11_numeric)?;
+            let before_shares = supply(c, s)?;
+            if let Some(x) = context {
+                if node.at.date <= creditor_deadline(x, node.at.date)?
+                    || s.unresolved_claim_fen.numerator > 0
+                {
+                    return Err(inst_action("unresolved creditor protection"));
+                }
+                if x.cancellations.last().is_some_and(|e| !e.adjusted) {
+                    return Err(CbPricingError::UnsupportedClause(
+                        "pending cancellation or strike adjustment".into(),
+                    ));
+                }
+                let cost = consume_treasury(s, Some(x), c.purpose, *shares)?;
+                x.cancellations.push(W15K3aCancellationContextV16 {
+                    at: node.at.clone(),
+                    before_shares,
+                    cancelled_shares: *shares,
+                    before_strike_fen: s.strike_fen.clone(),
+                    attributable_cost_fen: cost,
+                    adjusted: false,
+                });
+            } else {
+                if node.at.date > c.clocks.cancel_by
+                    || node.at.date <= c.clocks.creditor_notice_deadline
+                    || node.at.date <= c.clocks.creditor_announcement_deadline
+                    || (s.unresolved_claim_fen.numerator > 0
+                        && matches!(
+                            s.creditor_choice,
+                            Some(
+                                W15K3aCreditorChoiceV15::DemandRepayment
+                                    | W15K3aCreditorChoiceV15::DemandGuarantee
+                            )
+                        ))
+                {
+                    return Err(inst_action("treasury cancellation blocked"));
+                }
+                consume_treasury(s, None, c.purpose, *shares)?;
+            }
+            s.cancelled_shares += *shares;
             Ok(())
         }
         W15K3aActionV15::OfferGuarantee { fen } => {
             if !is_board
-                || node.kind != W15K3aNodeKindV15::Cancellation
                 || *fen == 0
-                || !s
-                    .creditor_choice
-                    .is_some_and(|x| x == W15K3aCreditorChoiceV15::DemandGuarantee)
+                || s.creditor_choice != Some(W15K3aCreditorChoiceV15::DemandGuarantee)
+                || ExactRatio::integer(*fen)
+                    .checked_cmp(&s.unresolved_claim_fen)?
+                    .is_gt()
             {
                 return Err(inst_action("guarantee offer blocked"));
             }
@@ -1006,7 +1197,13 @@ fn apply_k3a_action(
             Ok(())
         }
         W15K3aActionV15::PayCreditor { fen } => {
-            if !is_board || node.kind != W15K3aNodeKindV15::Settlement || *fen == 0 {
+            if !is_board
+                || node.at < c.clocks.settlement_at
+                || *fen == 0
+                || ExactRatio::integer(*fen)
+                    .checked_cmp(&s.unresolved_claim_fen)?
+                    .is_gt()
+            {
                 return Err(inst_action("creditor settlement authority/clock"));
             }
             let amount = ExactRatio::integer(*fen);
@@ -1016,8 +1213,8 @@ fn apply_k3a_action(
             Ok(())
         }
         W15K3aActionV15::VoteDownward { yes } => {
-            if node.kind != W15K3aNodeKindV15::Vote
-                || node.at < c.clocks.vote_at
+            if node.at < c.clocks.vote_at
+                || node.at > c.clocks.effective_at
                 || actor == &c.actors.creditor
                 || !c.actors.shareholders.contains_key(actor)
                 || s.ballot_closed
@@ -1025,7 +1222,10 @@ fn apply_k3a_action(
             {
                 return Err(inst_action("shareholder ballot authority/clock"));
             }
-            freeze_record(c, s);
+            freeze_record(s);
+            if s.record_shareholders.get(actor).is_none_or(|q| *q == 0) {
+                return Err(inst_action("shareholder not on record date"));
+            }
             if s.cb_recused.contains(actor) {
                 return Err(inst_action("CB holder is mandatorily recused"));
             }
@@ -1033,81 +1233,10 @@ fn apply_k3a_action(
             Ok(())
         }
         W15K3aActionV15::AdjustStrike { movement } => {
-            if !is_board || node.kind != W15K3aNodeKindV15::Vote {
-                return Err(inst_action("strike adjustment authority/clock"));
+            if !is_board || frame.adjustment.is_some() || s.pending_strike_fen.is_some() {
+                return Err(inst_action("strike adjustment authority or duplicate"));
             }
-            let before_cancellation = c
-                .issued_shares
-                .checked_add(s.conversion_new_shares)
-                .ok_or_else(v11_numeric)?;
-            if s.cancelled_shares >= before_cancellation && s.cancelled_shares > 0 {
-                return Err(k3a_invalid("anti-dilution denominator is zero"));
-            }
-            let issued_after = c
-                .issued_shares
-                .checked_add(s.conversion_new_shares)
-                .and_then(|x| x.checked_sub(s.cancelled_shares))
-                .ok_or_else(v11_numeric)?;
-            if issued_after == 0 {
-                return Err(k3a_invalid("strike adjustment has no issued shares"));
-            }
-            let next = if s.cancelled_shares > 0 && s.cancelled_shares < before_cancellation {
-                // Mechanical anti-dilution at cancellation: P1 =
-                // (P0*N0 - buyback consideration)/(N0-cancelled).
-                let numerator = s
-                    .strike_fen
-                    .times(&ExactRatio::integer(u128::from(before_cancellation)))?;
-                if numerator
-                    .checked_cmp(&ExactRatio::integer(s.buyback_paid_fen))?
-                    .is_le()
-                {
-                    return Err(k3a_invalid("anti-dilution strike is non-positive"));
-                }
-                let numerator = numerator.minus(&ExactRatio::integer(s.buyback_paid_fen))?;
-                let denominator = u128::from(before_cancellation - s.cancelled_shares);
-                let next = numerator.times(&ExactRatio::new(1, denominator)?)?;
-                let direction = next.checked_cmp(&s.strike_fen)?;
-                let correct = match movement {
-                    W15K3aStrikeMoveV15::Downward => direction.is_lt(),
-                    W15K3aStrikeMoveV15::Upward => direction.is_gt(),
-                };
-                if !correct {
-                    return Err(inst_action("anti-dilution strike direction mismatch"));
-                }
-                next
-            } else {
-                if *movement != W15K3aStrikeMoveV15::Downward {
-                    return Err(inst_action("upward reset requires a buyback cancellation"));
-                }
-                if !s.ballot_closed
-                    || s.shareholder_attending == 0
-                    || s.shareholder_yes.checked_mul(3).ok_or_else(v11_numeric)?
-                        < s.shareholder_attending
-                            .checked_mul(2)
-                            .ok_or_else(v11_numeric)?
-                {
-                    return Err(inst_action("strike vote is not approved"));
-                }
-                let bps_floor = c
-                    .balance_sheet_fen
-                    .times(&ExactRatio::new(1, u128::from(issued_after))?)?;
-                let floor = if c.terminal_share_mark_fen.checked_cmp(&bps_floor)?.is_ge() {
-                    c.terminal_share_mark_fen.clone()
-                } else {
-                    bps_floor
-                };
-                if floor.numerator == 0 || floor.checked_cmp(&s.strike_fen)?.is_gt() {
-                    return Err(inst_action("downward reset floor is above strike"));
-                }
-                floor
-            };
-            s.pending_strike_fen = Some(next);
-            if node.at >= c.clocks.effective_at {
-                s.strike_fen = s
-                    .pending_strike_fen
-                    .take()
-                    .ok_or_else(|| k3a_invalid("pending strike disappeared"))?;
-            }
+            frame.adjustment = Some(*movement);
             Ok(())
         }
         W15K3aActionV15::Convert {
@@ -1115,8 +1244,8 @@ fn apply_k3a_action(
             units,
             source,
         } => {
-            if node.kind != W15K3aNodeKindV15::Conversion
-                || actor != holder
+            if actor != holder
+                || s.pending_strike_fen.is_some()
                 || *units == 0
                 || node.at < c.clocks.convert_open_at
                 || node.at > c.clocks.last_convert_at
@@ -1131,10 +1260,25 @@ fn apply_k3a_action(
             {
                 return Err(inst_action("conversion authority/clock"));
             }
-            let key = holder.clone();
+            if let Some(x) = &context {
+                if x.cancellations.last().is_some_and(|e| !e.adjusted) {
+                    return Err(CbPricingError::UnsupportedClause(
+                        "conversion before cancellation adjustment".into(),
+                    ));
+                }
+                if *source == W15K3aConversionSourceV15::TreasuryFirst
+                    && x.treasury
+                        .values()
+                        .any(|l| l.shares > 0 && l.purpose != W15K3aPurposeV15::CbConversion)
+                {
+                    return Err(CbPricingError::UnsupportedClause(
+                        "mixed-purpose conversion requires selected delivery lots".into(),
+                    ));
+                }
+            }
             let live = s
                 .live_cb_units
-                .get_mut(&key)
+                .get_mut(holder)
                 .ok_or_else(|| inst_action("CB holder register missing"))?;
             *live = live
                 .checked_sub(*units)
@@ -1171,7 +1315,7 @@ fn apply_k3a_action(
                 }
                 W15K3aConversionSourceV15::NewIssue => (0, shares),
             };
-            consume_treasury(s, from_treasury)?;
+            consume_treasury(s, context, W15K3aPurposeV15::CbConversion, from_treasury)?;
             s.conversion_treasury_shares = s
                 .conversion_treasury_shares
                 .checked_add(from_treasury)
@@ -1201,10 +1345,7 @@ fn apply_k3a_action(
             Ok(())
         }
         W15K3aActionV15::EarlyRepay => {
-            if !is_board
-                || node.kind != W15K3aNodeKindV15::Settlement
-                || node.at < c.clocks.settlement_at
-            {
+            if !is_board || node.at < c.clocks.settlement_at {
                 return Err(inst_action("early repayment authority/clock"));
             }
             if s.unresolved_claim_fen.numerator > 0 {
@@ -1218,134 +1359,193 @@ fn apply_k3a_action(
     }
 }
 
+fn adjust_strike(
+    c: &W15K3aConfigV15,
+    s: &mut W15K3aStateV15,
+    node: &W15K3aNodeV15,
+    movement: W15K3aStrikeMoveV15,
+    context: Option<&mut W15K3aContextV16>,
+) -> Result<(), CbPricingError> {
+    let dated = s.cancelled_shares > 0 && context.is_some();
+    if !dated && (node.at < c.clocks.vote_at || node.at > c.clocks.effective_at) {
+        return Err(inst_action("strike adjustment clock"));
+    }
+    let next = if s.cancelled_shares > 0 {
+        let next = if let Some(x) = context {
+            let event = x
+                .cancellations
+                .last_mut()
+                .filter(|e| !e.adjusted)
+                .ok_or_else(|| inst_action("no pending cancellation adjustment"))?;
+            event.adjusted = true;
+            cancellation_strike_with_context_v16(event)?
+        } else {
+            aggregate_strike(c, s)?
+        };
+        let direction = next.checked_cmp(&s.strike_fen)?;
+        if (movement == W15K3aStrikeMoveV15::Downward && !direction.is_lt())
+            || (movement == W15K3aStrikeMoveV15::Upward && !direction.is_gt())
+        {
+            return Err(inst_action("anti-dilution strike direction mismatch"));
+        }
+        next
+    } else {
+        if movement != W15K3aStrikeMoveV15::Downward {
+            return Err(inst_action("upward reset requires a buyback cancellation"));
+        }
+        if !s.ballot_closed
+            || s.shareholder_attending == 0
+            || s.shareholder_yes * 3 < s.shareholder_attending * 2
+        {
+            return Err(inst_action("strike vote is not approved"));
+        }
+        let floor = if let Some(x) = context {
+            reset_floor(c, x)?
+        } else {
+            let book = c
+                .balance_sheet_fen
+                .times(&ExactRatio::new(1, u128::from(supply(c, s)?))?)?;
+            if c.terminal_share_mark_fen.checked_cmp(&book)?.is_ge() {
+                c.terminal_share_mark_fen.clone()
+            } else {
+                book
+            }
+        };
+        if floor.checked_cmp(&s.strike_fen)?.is_gt() {
+            return Err(inst_action("downward reset floor is above strike"));
+        }
+        floor
+    };
+    if dated || node.at >= c.clocks.effective_at {
+        s.strike_fen = next;
+    } else {
+        s.pending_strike_fen = Some(next);
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct K3aFrame {
     state: W15K3aStateV15,
-    adjustments: Vec<(ActorIdV11, W15K3aActionV15)>,
+    adjustment: Option<W15K3aStrikeMoveV15>,
+    applied_pending: bool,
 }
 fn enter_k3a(
     c: &W15K3aConfigV15,
     state: &W15K3aStateV15,
     node: &W15K3aNodeV15,
 ) -> Result<K3aFrame, CbPricingError> {
-    validate_w15_k3a_state(c, state)?;
     if state.last_at.as_ref().is_some_and(|at| at >= &node.at) {
         return Err(k3a_invalid("K3A predecessor chronology"));
     }
-    let mut state = state.clone();
-    if node.at >= c.clocks.effective_at
-        && let Some(pending) = state.pending_strike_fen.take()
-    {
-        state.strike_fen = pending;
-    }
-    Ok(K3aFrame {
-        state,
-        adjustments: Vec::new(),
-    })
-}
-fn frame_action(
-    c: &W15K3aConfigV15,
-    frame: &mut K3aFrame,
-    node: &W15K3aNodeV15,
-    actor: &ActorIdV11,
-    action: &W15K3aActionV15,
-) -> Result<(), CbPricingError> {
-    if matches!(action, W15K3aActionV15::AdjustStrike { .. }) {
-        frame.adjustments.push((actor.clone(), action.clone()));
-        Ok(())
-    } else {
-        apply_k3a_action(c, &mut frame.state, node, actor, action)
-    }
-}
-fn finish_k3a(
-    c: &W15K3aConfigV15,
-    frame: &K3aFrame,
-    node: &W15K3aNodeV15,
-) -> Result<K3aFrame, CbPricingError> {
-    let mut next = frame.clone();
-    if node.at >= c.clocks.effective_at && !next.state.ballot_closed {
-        tally(c, &mut next.state)?;
-    }
-    if next.adjustments.len() > 1 {
-        return Err(inst_action("multiple strike adjustments at one node"));
-    }
-    for (actor, action) in std::mem::take(&mut next.adjustments) {
-        apply_k3a_action(c, &mut next.state, node, &actor, &action)?;
-    }
-    if next.state.treasury_shares > 0 && node.at.date > c.clocks.treasury_dispose_by {
+    if state.treasury_shares > 0 && node.at.date > c.clocks.treasury_dispose_by {
         return Err(CbPricingError::UnsupportedClause(
             "overdue treasury disposal".into(),
         ));
     }
-    next.state.last_at = Some(node.at.clone());
-    validate_w15_k3a_state(c, &next.state)?;
+    let mut state = state.clone();
+    let applied_pending = node.at >= c.clocks.effective_at && state.pending_strike_fen.is_some();
+    if applied_pending && let Some(pending) = state.pending_strike_fen.take() {
+        state.strike_fen = pending;
+    }
+    Ok(K3aFrame {
+        state,
+        adjustment: None,
+        applied_pending,
+    })
+}
+fn finish_k3a(
+    c: &W15K3aConfigV15,
+    mut next: K3aFrame,
+    node: &W15K3aNodeV15,
+    context: Option<&mut W15K3aContextV16>,
+) -> Result<K3aFrame, CbPricingError> {
+    let s = &mut next.state;
+    if node.at >= c.clocks.effective_at && !s.ballot_closed {
+        freeze_record(s);
+        (s.shareholder_yes, s.shareholder_attending) = tally(c, s)?;
+        s.ballot_closed = true;
+    }
+    if let Some(movement) = next.adjustment.take() {
+        if next.applied_pending {
+            return Err(inst_action("duplicate strike adjustment"));
+        }
+        adjust_strike(c, s, node, movement, context)?;
+    }
+    s.last_at = Some(node.at.clone());
+    validate_state(c, s)?;
     Ok(next)
 }
-pub fn advance_w15_k3a(
+
+fn advance(
     c: &W15K3aConfigV15,
     state: &W15K3aStateV15,
     node: &W15K3aNodeV15,
     choices: &BTreeMap<ActorIdV11, W15K3aActionV15>,
+    mut context: Option<&mut W15K3aContextV16>,
 ) -> Result<W15K3aStateV15, CbPricingError> {
+    validate_w15_k3a_state(c, state)?;
+    validate_node(c, node)?;
     if choices.len() != node.stages.len() {
         return Err(k3a_invalid("missing/extraneous K3A choice"));
     }
-    let mut frame = enter_k3a(c, state, node)?;
-    let mut seen = BTreeSet::new();
-    for stage in &node.stages {
-        if !seen.insert(stage.actor.clone()) {
-            return Err(k3a_invalid("duplicate K3A stage actor"));
+    if let Some(x) = &context {
+        validate_k3a_context(c, state, x, &node.at)?;
+        if choices
+            .values()
+            .filter(|a| matches!(a, W15K3aActionV15::Buyback { .. }))
+            .count()
+            > 1
+        {
+            return Err(CbPricingError::UnsupportedClause(
+                "one attributed acquisition per strict node".into(),
+            ));
         }
+    }
+    let mut frame = enter_k3a(c, state, node)?;
+    for stage in &node.stages {
         let action = choices
             .get(&stage.actor)
             .ok_or_else(|| k3a_invalid("missing stage choice"))?;
         if !stage.actions.iter().any(|(_, a)| a == action) {
             return Err(inst_action("choice is not in menu"));
         }
-        frame_action(c, &mut frame, node, &stage.actor, action)?;
+        frame_action(
+            c,
+            &mut frame,
+            node,
+            &stage.actor,
+            action,
+            context.as_deref_mut(),
+        )?;
     }
-    Ok(finish_k3a(c, &frame, node)?.state)
+    let next = finish_k3a(c, frame, node, context.as_deref_mut())?.state;
+    if let Some(x) = context {
+        validate_k3a_context(c, &next, x, &node.at)?;
+    }
+    Ok(next)
+}
+
+pub fn advance_w15_k3a(
+    c: &W15K3aConfigV15,
+    state: &W15K3aStateV15,
+    node: &W15K3aNodeV15,
+    choices: &BTreeMap<ActorIdV11, W15K3aActionV15>,
+) -> Result<W15K3aStateV15, CbPricingError> {
+    advance(c, state, node, choices, None)
 }
 
 struct W15K3aGame<'a> {
     c: &'a W15K3aConfigV15,
     nodes: &'a [W15K3aNodeV15],
-    initial: W15K3aStateV15,
+    initial: K3aFrame,
     actors: Vec<ActorIdV11>,
 }
 
 impl V11Game for W15K3aGame<'_> {
-    type State = K3aFrame;
-
-    fn initial(&self) -> Self::State {
-        K3aFrame {
-            state: self.initial.clone(),
-            adjustments: Vec::new(),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    fn at(&self, n: usize) -> &InstitutionalInstant {
-        &self.nodes[n].at
-    }
-
-    fn edges(&self, n: usize) -> &[ExactEdgeV11] {
-        &self.nodes[n].successors
-    }
-
-    fn stages(&self, n: usize) -> usize {
-        self.nodes[n].stages.len()
-    }
-
-    fn menu(&self, n: usize, k: usize) -> (&ActorIdV11, Vec<&str>) {
-        let stage = &self.nodes[n].stages[k];
-        (
-            stage.actor_ref(),
-            stage.actions.iter().map(|(id, _)| id.as_str()).collect(),
-        )
+    crate::governance::impl_v11_game_header!(K3aFrame);
+    fn validate_node(&self, n: usize) -> Result<(), CbPricingError> {
+        validate_node(self.c, &self.nodes[n])
     }
 
     fn enter(&self, state: &Self::State, n: usize) -> Result<Self::State, CbPricingError> {
@@ -1365,12 +1565,19 @@ impl V11Game for W15K3aGame<'_> {
             .get(a)
             .ok_or_else(|| k3a_invalid("K3A action index"))?;
         let mut next = state.clone();
-        frame_action(self.c, &mut next, &self.nodes[n], &stage.actor, action)?;
+        frame_action(
+            self.c,
+            &mut next,
+            &self.nodes[n],
+            &stage.actor,
+            action,
+            None,
+        )?;
         Ok(next)
     }
 
     fn finish(&self, state: &Self::State, n: usize) -> Result<Self::State, CbPricingError> {
-        finish_k3a(self.c, state, &self.nodes[n])
+        finish_k3a(self.c, state.clone(), &self.nodes[n], None)
     }
 
     fn terminal(&self, state: &Self::State, _n: usize) -> Result<V11Values, CbPricingError> {
@@ -1404,12 +1611,6 @@ impl V11Game for W15K3aGame<'_> {
                 cash.checked_add(&share_value)?.checked_add(&cb_value)?,
             );
         }
-        if !values.contains_key(&self.c.actors.creditor) {
-            values.insert(
-                self.c.actors.creditor.clone(),
-                ratio_exact_value(&state.creditor_paid_fen)?,
-            );
-        }
         Ok(values)
     }
 
@@ -1418,83 +1619,48 @@ impl V11Game for W15K3aGame<'_> {
     }
 }
 
-trait K3aStageActor {
-    fn actor_ref(&self) -> &ActorIdV11;
-}
-impl K3aStageActor for W15K3aStageV15 {
-    fn actor_ref(&self) -> &ActorIdV11 {
-        &self.actor
+fn validate_node(c: &W15K3aConfigV15, node: &W15K3aNodeV15) -> Result<(), CbPricingError> {
+    inst_unique(node.stages.iter().map(|s| s.actor.0.as_str()))?;
+    if node.stages.len() > 128 {
+        return Err(CbPricingError::ResourceLimit("V11 stage budget".into()));
     }
-}
-
-fn validate_nodes(c: &W15K3aConfigV15, nodes: &[W15K3aNodeV15]) -> Result<(), CbPricingError> {
-    if nodes.is_empty() || nodes[0].at != c.clocks.resolution_at {
-        return Err(k3a_invalid("K3A root must be the resolution instant"));
-    }
-    for node in nodes {
-        inst_unique(node.stages.iter().map(|s| s.actor.0.as_str()))?;
-        for stage in &node.stages {
-            if stage.actions.is_empty() || stage.actions.iter().any(|(id, _)| id.is_empty()) {
-                return Err(k3a_invalid("K3A stage menu is empty or unnamed"));
-            }
-            inst_unique(stage.actions.iter().map(|(id, _)| id.as_str()))?;
-            if !stage
-                .actions
-                .windows(2)
-                .all(|window| window[0].0 < window[1].0)
-            {
-                return Err(k3a_invalid(
-                    "K3A action IDs must be strictly lexicographically sorted",
-                ));
-            }
+    for st in &node.stages {
+        if st.actions.len() > c.max_actions_per_stage {
+            return Err(CbPricingError::ResourceLimit(
+                "K3A stage action bound".into(),
+            ));
+        }
+        if st.actions.is_empty()
+            || st.actions.iter().any(|(id, _)| id.is_empty())
+            || st.actions.windows(2).any(|w| w[0].0 >= w[1].0)
+        {
+            return Err(k3a_invalid(
+                "K3A menu requires nonempty, strictly sorted action IDs",
+            ));
         }
     }
-    let actors = actor_union(
-        c,
-        &W15K3aStateV15 {
-            last_at: None,
-            cash_fen: c.initial_cash_fen.clone(),
-            cash_residual_fen: BTreeMap::new(),
-            live_cb_units: c.actors.cb_holders.clone(),
-            retired_cb_units: 0,
-            converted_cb_units: 0,
-            registered_shares: c.initial_registered_shares.clone(),
-            treasury_shares: sum_u64(c.initial_treasury_lots.values().copied())?,
-            treasury_lots: c.initial_treasury_lots.clone(),
-            cancelled_shares: 0,
-            conversion_delivered_shares: 0,
-            conversion_treasury_shares: 0,
-            conversion_new_shares: 0,
-            strike_fen: c.initial_strike_fen.clone(),
-            pending_strike_fen: None,
-            creditor_claim_fen: c.initial_creditor_claim_fen.clone(),
-            creditor_paid_fen: ExactRatio::integer(0),
-            guarantee_fen: ExactRatio::integer(0),
-            unresolved_claim_fen: c.initial_creditor_claim_fen.clone(),
-            guarantee_escrow_fen: ExactRatio::integer(0),
-            guarantee_escrow: None,
-            notice_sent: false,
-            announcement_published: false,
-            egm_resolved: false,
-            csrc_filed: false,
-            exchange_filed: false,
-            shareholder_yes: 0,
-            shareholder_attending: 0,
-            cb_recused: BTreeSet::new(),
-            record_shareholders: BTreeMap::new(),
-            record_cb_holders: BTreeMap::new(),
-            ballots: BTreeMap::new(),
-            ballot_closed: false,
-            creditor_choice: None,
-            buyback_paid_fen: 0,
-            cash_residual_by_holder: BTreeMap::new(),
-        },
-        nodes,
-    );
-    if actors.is_empty() {
-        return Err(k3a_invalid("K3A actor union is empty"));
-    }
     Ok(())
+}
+
+fn prepared_game<'a>(
+    c: &'a W15K3aConfigV15,
+    initial: &W15K3aStateV15,
+    nodes: &'a [W15K3aNodeV15],
+) -> Result<W15K3aGame<'a>, CbPricingError> {
+    validate_w15_k3a_state(c, initial)?;
+    if nodes.first().is_none_or(|n| n.at != c.clocks.resolution_at) {
+        return Err(k3a_invalid("K3A root must be the resolution instant"));
+    }
+    Ok(W15K3aGame {
+        c,
+        nodes,
+        initial: K3aFrame {
+            state: initial.clone(),
+            adjustment: None,
+            applied_pending: false,
+        },
+        actors: actor_union(c, initial, nodes).into_iter().collect(),
+    })
 }
 
 pub fn solve_w15_k3a(
@@ -1502,18 +1668,7 @@ pub fn solve_w15_k3a(
     initial: &W15K3aStateV15,
     nodes: &[W15K3aNodeV15],
 ) -> Result<ExactGameResultV11, CbPricingError> {
-    validate_w15_k3a_config(c)?;
-    validate_w15_k3a_state(c, initial)?;
-    validate_nodes(c, nodes)?;
-    let actors = actor_union(c, initial, nodes)
-        .into_iter()
-        .collect::<Vec<_>>();
-    let game = W15K3aGame {
-        c,
-        nodes,
-        initial: initial.clone(),
-        actors,
-    };
+    let game = prepared_game(c, initial, nodes)?;
     v11_solve(&game, &c.limits, c.max_actions_per_stage)
 }
 
@@ -1523,24 +1678,10 @@ pub fn verify_w15_k3a_deviation(
     nodes: &[W15K3aNodeV15],
     profile: &ExactProfileV11,
 ) -> Result<W15K3aDeviationReportV15, CbPricingError> {
-    validate_w15_k3a_config(c)?;
-    validate_w15_k3a_state(c, initial)?;
-    validate_nodes(c, nodes)?;
-    let actors = actor_union(c, initial, nodes)
-        .into_iter()
-        .collect::<Vec<_>>();
-    if actors.is_empty() {
-        return Err(k3a_invalid("K3A actor union is empty"));
-    }
+    let game = prepared_game(c, initial, nodes)?;
     let mut limits = c.limits.clone();
     limits.scope = CertificateScopeV11::RootAndEveryFeasibleSubgame;
     limits.epsilon_fen = ExactRatio::integer(0);
-    let game = W15K3aGame {
-        c,
-        nodes,
-        initial: initial.clone(),
-        actors: actors.clone(),
-    };
     let certificate = v11_verify(&game, &limits, c.max_actions_per_stage, profile)?;
     if !matches!(certificate.coverage, ExactCoverageV11::Complete)
         || !matches!(
@@ -1618,44 +1759,133 @@ pub struct W15K3aContextV16 {
 pub fn cancellation_strike_with_context_v16(
     event: &W15K3aCancellationContextV16,
 ) -> Result<ExactRatio, CbPricingError> {
-    ratio_positive(&event.before_strike_fen)?;
-    let denominator = event
-        .before_shares
-        .checked_sub(event.cancelled_shares)
-        .filter(|n| *n > 0)
-        .ok_or_else(|| k3a_invalid("cancellation share basis"))?;
-    if event.cancelled_shares == 0 {
-        return Err(k3a_invalid("zero cancellation event"));
-    }
-    let numerator = event
-        .before_strike_fen
-        .times(&ExactRatio::integer(u128::from(event.before_shares)))?
-        .minus(&event.attributable_cost_fen)?;
-    ratio_positive(&numerator)?;
-    numerator.times(&ExactRatio::new(1, u128::from(denominator))?)
+    cancellation_strike(
+        event.before_shares,
+        event.cancelled_shares,
+        &event.before_strike_fen,
+        &event.attributable_cost_fen,
+    )
 }
+
+fn aggregate_strike(c: &W15K3aConfigV15, s: &W15K3aStateV15) -> Result<ExactRatio, CbPricingError> {
+    cancellation_strike(
+        c.issued_shares
+            .checked_add(s.conversion_new_shares)
+            .ok_or_else(v11_numeric)?,
+        s.cancelled_shares,
+        &s.strike_fen,
+        &ExactRatio::integer(s.buyback_paid_fen),
+    )
+}
+
+fn cancellation_strike(
+    before: u64,
+    cancelled: u64,
+    strike: &ExactRatio,
+    cost: &ExactRatio,
+) -> Result<ExactRatio, CbPricingError> {
+    ratio_positive(strike)?;
+    if cancelled == 0 || cancelled >= before {
+        return Err(k3a_invalid("cancellation share basis"));
+    }
+    let numerator = strike
+        .times(&ExactRatio::integer(u128::from(before)))?
+        .minus(cost)?;
+    ratio_positive(&numerator)?;
+    numerator.times(&ExactRatio::new(1, u128::from(before - cancelled))?)
+}
+
+fn creditor_deadline(x: &W15K3aContextV16, at: Date) -> Result<Date, CbPricingError> {
+    if let Some(receipt) = x.notice_received_on.filter(|d| *d <= at) {
+        civil(receipt, Period::Days(30))
+    } else if let Some(publication) = x.publication_on.filter(|d| *d <= at) {
+        civil(publication, Period::Days(45))
+    } else if x.notice_received_on.is_some() || x.publication_on.is_some() {
+        Err(inst_action("demand precedes receipt or publication"))
+    } else {
+        Err(CbPricingError::UnsupportedClause(
+            "actual publication missing".into(),
+        ))
+    }
+}
+
+fn reset_floor(c: &W15K3aConfigV15, x: &W15K3aContextV16) -> Result<ExactRatio, CbPricingError> {
+    if x.reset_observations.len() != 20 {
+        return Err(CbPricingError::UnsupportedClause(
+            "twenty dated reset observations required".into(),
+        ));
+    }
+    let mut floor = x.contractual_reset_floor_fen.clone().ok_or_else(|| {
+        CbPricingError::UnsupportedClause("contractual reset floor required".into())
+    })?;
+    ratio_positive(&floor)?;
+    let mut previous = c.clocks.vote_at.date;
+    let mut turnover = ExactRatio::integer(0);
+    let mut volume = 0u128;
+    for (i, o) in x.reset_observations.iter().rev().enumerate() {
+        if o.volume_shares == 0
+            || o.turnover_fen.numerator == 0
+            || o.date != c.calendar.shift_business_days(previous, -1)?
+        {
+            return Err(k3a_invalid("invalid reset trading observation"));
+        }
+        previous = o.date;
+        turnover = turnover.plus(&o.turnover_fen)?;
+        volume = volume
+            .checked_add(u128::from(o.volume_shares))
+            .ok_or_else(v11_numeric)?;
+        if i == 0 || i + 1 == x.reset_observations.len() {
+            let vwap = turnover.times(&ExactRatio::new(1, volume)?)?;
+            if vwap.checked_cmp(&floor)?.is_gt() {
+                floor = vwap;
+            }
+        }
+    }
+    Ok(floor)
+}
+
 fn validate_k3a_context(
     c: &W15K3aConfigV15,
     s: &W15K3aStateV15,
     x: &W15K3aContextV16,
     at: &InstitutionalInstant,
 ) -> Result<(), CbPricingError> {
-    for (id, q) in &s.treasury_lots {
-        if *q == 0 {
-            continue;
-        }
-        let lot = x.treasury.get(id).ok_or_else(|| {
-            CbPricingError::UnsupportedClause(
-                "opening treasury acquisition/purpose/cost missing".into(),
-            )
-        })?;
-        if lot.shares != *q || lot.acquired_at > at.date {
-            return Err(k3a_invalid("treasury context quantity/date"));
+    if x.notice_received_on
+        .is_some_and(|d| d < c.clocks.resolution_at.date)
+        || x.publication_on
+            .is_some_and(|d| d < c.clocks.resolution_at.date || d > c.clocks.announcement_by)
+    {
+        return Err(k3a_invalid(
+            "invalid actual creditor notice or publication date",
+        ));
+    }
+    if s.treasury_lots
+        .iter()
+        .any(|(id, q)| *q > 0 && !x.treasury.contains_key(id))
+    {
+        return Err(CbPricingError::UnsupportedClause(
+            "opening treasury acquisition/purpose/cost missing".into(),
+        ));
+    }
+    let mut retained = 0u128;
+    let mut cost = ExactRatio::integer(0);
+    for (id, lot) in &x.treasury {
+        if s.treasury_lots.get(id) != Some(&lot.shares)
+            || lot.acquired_at > s.last_at.as_ref().map_or(at.date, |last| last.date)
+            || lot.shares == 0 && lot.cost_fen.numerator != 0
+        {
+            return Err(k3a_invalid("treasury context quantity/date/cost"));
         }
         lot.cost_fen.checked()?;
-        let deadline = match lot.purpose {
-            W15K3aPurposeV15::CapitalReduction => lot.acquired_at.add_days(10),
-            _ => lot.acquired_at.add_months(36, false),
+        if lot.shares == 0 {
+            continue;
+        }
+        let deadline = if lot.purpose == W15K3aPurposeV15::CapitalReduction {
+            cost = cost.plus(&lot.cost_fen)?;
+            civil(lot.acquired_at, Period::Days(10))?
+        } else {
+            retained += u128::from(lot.shares);
+            civil(lot.acquired_at, Period::Months(36))?
         };
         if at.date > deadline {
             return Err(CbPricingError::UnsupportedClause(
@@ -1663,31 +1893,70 @@ fn validate_k3a_context(
             ));
         }
     }
-    if x.treasury
-        .iter()
-        .any(|(id, lot)| lot.shares != s.treasury_lots.get(id).copied().unwrap_or(0))
-    {
-        return Err(k3a_invalid("treasury context supply mismatch"));
+    if retained * 10 > u128::from(supply(c, s)?) {
+        return Err(k3a_invalid("purpose-specific retention cap"));
     }
-    let retained = x
-        .treasury
-        .values()
-        .filter(|l| l.purpose != W15K3aPurposeV15::CapitalReduction)
-        .try_fold(0u128, |n, l| {
-            n.checked_add(u128::from(l.shares)).ok_or_else(v11_numeric)
-        })?;
-    let supply = c
+    let mut cancelled = 0u64;
+    let mut issued = c.issued_shares;
+    let mut strike: Option<ExactRatio> = None;
+    let mut previous = None;
+    let gross = c
         .issued_shares
         .checked_add(s.conversion_new_shares)
-        .and_then(|n| n.checked_sub(s.cancelled_shares))
         .ok_or_else(v11_numeric)?;
-    if retained.checked_mul(10).ok_or_else(v11_numeric)? > u128::from(supply) {
-        return Err(k3a_invalid("purpose-specific retention cap"));
+    for (index, e) in x.cancellations.iter().enumerate() {
+        let basis = e
+            .before_shares
+            .checked_add(cancelled)
+            .ok_or_else(v11_numeric)?;
+        if c.purpose != W15K3aPurposeV15::CapitalReduction
+            || x.reduction_authorization.is_empty()
+            || !s.egm_resolved
+            || !s.csrc_filed
+            || !s.exchange_filed
+            || !s.announcement_published
+            || e.at < c.clocks.buyback_at
+            || s.last_at.as_ref().is_none_or(|t| t < &e.at)
+            || e.at.date <= creditor_deadline(x, e.at.date)?
+            || previous.is_some_and(|t| t >= &e.at)
+            || !e.adjusted && (index + 1 != x.cancellations.len() || basis != gross)
+            || basis < issued
+            || basis > gross
+            || s.unresolved_claim_fen.numerator != 0
+            || s.pending_strike_fen.is_some()
+            || strike.as_ref().is_some_and(|p| p != &e.before_strike_fen)
+        {
+            return Err(k3a_invalid(
+                "invalid cancellation event date, authority or basis",
+            ));
+        }
+        let next = cancellation_strike_with_context_v16(e)?;
+        strike = Some(if e.adjusted {
+            next
+        } else {
+            e.before_strike_fen.clone()
+        });
+        previous = Some(&e.at);
+        issued = basis;
+        cost = cost.plus(&e.attributable_cost_fen)?;
+        cancelled = cancelled
+            .checked_add(e.cancelled_shares)
+            .ok_or_else(v11_numeric)?;
+    }
+    if cancelled != s.cancelled_shares
+        || strike.as_ref().is_some_and(|p| p != &s.strike_fen)
+        || c.purpose == W15K3aPurposeV15::CapitalReduction
+            && c.initial_treasury_lots.is_empty()
+            && cost != ExactRatio::integer(s.buyback_paid_fen)
+    {
+        return Err(k3a_invalid(
+            "cancellation quantity, strike or cost mismatch",
+        ));
     }
     Ok(())
 }
-/// Strict sibling. Legacy entry points retain externally resolved record/floor
-/// conventions; this path binds actual notice dates, authority, and lot costs.
+/// Dated transitions use actual receipt or publication and event-specific lot costs.
+/// Acquisition costs of opening lots and externally dated notices are supplied facts.
 pub fn advance_w15_k3a_with_context_v16(
     c: &W15K3aConfigV15,
     input: &W15K3aStateV15,
@@ -1695,265 +1964,8 @@ pub fn advance_w15_k3a_with_context_v16(
     node: &W15K3aNodeV15,
     choices: &BTreeMap<ActorIdV11, W15K3aActionV15>,
 ) -> Result<(W15K3aStateV15, W15K3aContextV16), CbPricingError> {
-    validate_w15_k3a_state(c, input)?;
-    validate_k3a_context(c, input, context, &node.at)?;
-    if choices
-        .values()
-        .filter(|a| matches!(a, W15K3aActionV15::Buyback { .. }))
-        .count()
-        > 1
-    {
-        return Err(CbPricingError::UnsupportedClause(
-            "one attributed acquisition per strict node".into(),
-        ));
-    }
     let mut x = context.clone();
-    let mut state = input.clone();
-    let mut replay = node.clone();
-    let mut selected = choices.clone();
-    let mut cfg = c.clone();
-    let mut cancelled_cost = ExactRatio::integer(0);
-    let mut cancelled = 0u64;
-    for (actor, action) in choices {
-        if !node
-            .stages
-            .iter()
-            .any(|st| &st.actor == actor && st.actions.iter().any(|(_, a)| a == action))
-        {
-            return Err(k3a_invalid("context choice not in menu"));
-        }
-        match action {
-            W15K3aActionV15::ResolveCapitalReduction | W15K3aActionV15::CancelTreasury { .. }
-                if x.reduction_authorization.is_empty() =>
-            {
-                return Err(CbPricingError::UnsupportedClause(
-                    "resolved reduction authorization required".into(),
-                ));
-            }
-            W15K3aActionV15::Demand(choice) => {
-                let deadline = if let Some(receipt) = x.notice_received_on {
-                    if node.at.date < receipt {
-                        return Err(inst_action("demand precedes actual receipt"));
-                    }
-                    receipt.add_days(30)
-                } else {
-                    let published = x.publication_on.ok_or_else(|| {
-                        CbPricingError::UnsupportedClause("actual publication missing".into())
-                    })?;
-                    if node.at.date < published {
-                        return Err(inst_action("demand precedes publication"));
-                    }
-                    published.add_days(45)
-                };
-                if actor != &c.actors.creditor
-                    || node.at.date > deadline
-                    || state
-                        .creditor_choice
-                        .is_some_and(|v| v != W15K3aCreditorChoiceV15::Wait)
-                {
-                    return Err(inst_action("binding creditor election/clock"));
-                }
-                if *choice != W15K3aCreditorChoiceV15::Wait {
-                    state.creditor_choice = Some(*choice);
-                }
-                selected.insert(actor.clone(), W15K3aActionV15::Wait);
-            }
-            W15K3aActionV15::CancelTreasury { shares } => {
-                let deadline = if let Some(receipt) = x.notice_received_on {
-                    receipt.add_days(30)
-                } else {
-                    x.publication_on
-                        .ok_or_else(|| {
-                            CbPricingError::UnsupportedClause("actual publication missing".into())
-                        })?
-                        .add_days(45)
-                };
-                if (actor != &c.actors.board && actor != &c.actors.issuer)
-                    || !state.egm_resolved
-                    || !state.csrc_filed
-                    || !state.exchange_filed
-                    || node.at.date <= deadline
-                    || *shares == 0
-                    || state.unresolved_claim_fen.numerator > 0
-                {
-                    return Err(inst_action(
-                        "reduction authority or unresolved creditor protection",
-                    ));
-                }
-                let mut left = *shares;
-                for (id, lot) in &mut x.treasury {
-                    let take = lot.shares.min(left);
-                    if take == 0 {
-                        continue;
-                    }
-                    if lot.purpose != W15K3aPurposeV15::CapitalReduction
-                        || node.at.date > lot.acquired_at.add_days(10)
-                    {
-                        return Err(inst_action("cancellation purpose/deadline"));
-                    }
-                    let cost = lot
-                        .cost_fen
-                        .times(&ExactRatio::new(u128::from(take), u128::from(lot.shares))?)?;
-                    cancelled_cost = cancelled_cost.plus(&cost)?;
-                    lot.cost_fen = lot.cost_fen.minus(&cost)?;
-                    lot.shares -= take;
-                    left -= take;
-                    let quantity = state
-                        .treasury_lots
-                        .get_mut(id)
-                        .ok_or_else(|| k3a_invalid("treasury lot absent"))?;
-                    *quantity -= take;
-                }
-                if left != 0 {
-                    return Err(inst_action("insufficient reduction inventory"));
-                }
-                cancelled = cancelled.checked_add(*shares).ok_or_else(v11_numeric)?;
-                state.treasury_shares -= *shares;
-                state.cancelled_shares = state
-                    .cancelled_shares
-                    .checked_add(*shares)
-                    .ok_or_else(v11_numeric)?;
-                selected.insert(actor.clone(), W15K3aActionV15::Wait);
-            }
-            W15K3aActionV15::AdjustStrike { movement } if !x.cancellations.is_empty() => {
-                let pending: Vec<_> = x.cancellations.iter_mut().filter(|e| !e.adjusted).collect();
-                if pending.len() != 1 {
-                    return Err(CbPricingError::UnsupportedClause(
-                        "one unadjusted cancellation event required".into(),
-                    ));
-                }
-                let e = pending.into_iter().next().expect("one event");
-                let next = cancellation_strike_with_context_v16(e)?;
-                if (actor != &c.actors.board && actor != &c.actors.issuer)
-                    || node.at < e.at
-                    || !state.strike_fen.checked_cmp(&e.before_strike_fen)?.is_eq()
-                {
-                    return Err(inst_action("cancellation adjustment authority/basis"));
-                }
-                let direction = next.checked_cmp(&state.strike_fen)?;
-                if (*movement == W15K3aStrikeMoveV15::Downward && !direction.is_lt())
-                    || (*movement == W15K3aStrikeMoveV15::Upward && !direction.is_gt())
-                {
-                    return Err(inst_action("adjustment direction"));
-                }
-                state.strike_fen = next;
-                e.adjusted = true;
-                selected.insert(actor.clone(), W15K3aActionV15::Wait);
-            }
-            W15K3aActionV15::AdjustStrike { .. } => {
-                if x.reset_observations.len() != 20 {
-                    return Err(CbPricingError::UnsupportedClause(
-                        "twenty dated reset observations required".into(),
-                    ));
-                }
-                let mut previous = c.clocks.vote_at.date;
-                let mut turnover = ExactRatio::integer(0);
-                let mut volume = 0u128;
-                for o in x.reset_observations.iter().rev() {
-                    if o.volume_shares == 0
-                        || !c.calendar.is_business_day(o.date)?
-                        || c.calendar.advance_business_days(o.date, 1)? != previous
-                    {
-                        return Err(k3a_invalid("reset trading-observation dates"));
-                    }
-                    previous = o.date;
-                    turnover = turnover.plus(&o.turnover_fen)?;
-                    volume = volume
-                        .checked_add(u128::from(o.volume_shares))
-                        .ok_or_else(v11_numeric)?;
-                }
-                let last = x.reset_observations.last().expect("twenty observations");
-                let mut floor = turnover.times(&ExactRatio::new(1, volume)?)?;
-                for f in [
-                    last.turnover_fen
-                        .times(&ExactRatio::new(1, u128::from(last.volume_shares))?)?,
-                    x.contractual_reset_floor_fen.clone().ok_or_else(|| {
-                        CbPricingError::UnsupportedClause("contractual reset floor required".into())
-                    })?,
-                ] {
-                    if f.checked_cmp(&floor)?.is_gt() {
-                        floor = f;
-                    }
-                }
-                cfg.terminal_share_mark_fen = floor.clone();
-                cfg.balance_sheet_fen = floor.times(&ExactRatio::integer(u128::from(
-                    c.issued_shares
-                        .checked_add(state.conversion_new_shares)
-                        .and_then(|n| n.checked_sub(state.cancelled_shares))
-                        .ok_or_else(v11_numeric)?,
-                )))?;
-            }
-            W15K3aActionV15::Convert {
-                source: W15K3aConversionSourceV15::TreasuryFirst,
-                ..
-            } if x
-                .treasury
-                .values()
-                .any(|l| l.shares > 0 && l.purpose != W15K3aPurposeV15::CbConversion) =>
-            {
-                return Err(CbPricingError::UnsupportedClause(
-                    "mixed-purpose conversion requires selected delivery lots".into(),
-                ));
-            }
-            _ => {}
-        }
-    }
-    for st in &mut replay.stages {
-        if selected.get(&st.actor) == Some(&W15K3aActionV15::Wait)
-            && choices.get(&st.actor) != Some(&W15K3aActionV15::Wait)
-        {
-            st.actions
-                .push(("context-resolved".into(), W15K3aActionV15::Wait));
-        }
-    }
-    let next = advance_w15_k3a(&cfg, &state, &replay, &selected)?;
-    for (id, quantity) in &next.treasury_lots {
-        if let Some(lot) = x.treasury.get_mut(id) {
-            if lot.shares > 0 && *quantity < lot.shares {
-                lot.cost_fen = lot.cost_fen.times(&ExactRatio::new(
-                    u128::from(*quantity),
-                    u128::from(lot.shares),
-                )?)?;
-            }
-            lot.shares = *quantity;
-        } else {
-            let action = choices
-                .values()
-                .find_map(|a| {
-                    if let W15K3aActionV15::Buyback { price_fen, .. } = a {
-                        Some(*price_fen)
-                    } else {
-                        None
-                    }
-                })
-                .ok_or_else(|| k3a_invalid("new treasury lot without purchase"))?;
-            x.treasury.insert(
-                id.clone(),
-                W15K3aTreasuryLotContextV16 {
-                    purpose: c.purpose,
-                    acquired_at: node.at.date,
-                    shares: *quantity,
-                    cost_fen: ExactRatio::integer(action)
-                        .times(&ExactRatio::integer(u128::from(*quantity)))?,
-                },
-            );
-        }
-    }
-    if cancelled > 0 {
-        x.cancellations.push(W15K3aCancellationContextV16 {
-            at: node.at.clone(),
-            before_shares: c
-                .issued_shares
-                .checked_add(input.conversion_new_shares)
-                .and_then(|n| n.checked_sub(input.cancelled_shares))
-                .ok_or_else(v11_numeric)?,
-            cancelled_shares: cancelled,
-            before_strike_fen: input.strike_fen.clone(),
-            attributable_cost_fen: cancelled_cost,
-            adjusted: false,
-        });
-    }
-    validate_k3a_context(c, &next, &x, &node.at)?;
+    let next = advance(c, input, node, choices, Some(&mut x))?;
     Ok((next, x))
 }
 

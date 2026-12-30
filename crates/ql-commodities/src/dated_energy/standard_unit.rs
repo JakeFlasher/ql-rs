@@ -4,7 +4,7 @@ use super::{
     DatedCommodityPrices, EnergyError, EnergyExtrapolation, EnergyFixings, EnergyIndex, EnergyUnit,
     EnergyUnitPrice, market::label,
 };
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_time::Date;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +34,7 @@ impl From<EnergyUnit> for StandardCommodityUnit {
     }
 }
 impl StandardCommodityUnit {
-    /// Dimension tag and exact integer physical scale (microlitres, 100-nanograms, centijoules).
+    /// Dimension tag and exact integer physical scale (nanolitres, 100-nanograms, centijoules).
     fn scale(self) -> (u8, f64) {
         match self {
             Self::Native(u) => u.scale(),
@@ -65,10 +65,10 @@ impl StandardCommodityUnit {
         target.units_in(self)
     }
     pub fn quantity_in<T: Real>(self, quantity: T, target: Self) -> Result<T, EnergyError> {
-        scaled(quantity, self.units_in(target)?)
+        TapeScope::rollback_on_err(|| scaled(quantity, self.units_in(target)?))
     }
     pub fn price_in<T: Real>(self, price: T, target: Self) -> Result<T, EnergyError> {
-        scaled(price, self.price_factor_in(target)?)
+        TapeScope::rollback_on_err(|| scaled(price, self.price_factor_in(target)?))
     }
     /// Normalize a dated leg's fixed price or basis to a native quote unit.
     /// Currency is metadata here: the amount is not converted into another currency.
@@ -107,11 +107,13 @@ impl<T: Real> DatedCommodityPrices<T> {
         mut levels: Vec<T>,
         outside: EnergyExtrapolation,
     ) -> Result<Self, EnergyError> {
-        let f = quoted_unit.price_factor_in(index.unit().into())?;
-        for x in &mut levels {
-            *x = scaled(*x, f)?;
-        }
-        Self::new(index, dates, levels, outside)
+        TapeScope::rollback_on_err(|| {
+            let f = quoted_unit.price_factor_in(index.unit().into())?;
+            for x in &mut levels {
+                *x = scaled(*x, f)?;
+            }
+            Self::new(index, dates, levels, outside)
+        })
     }
 }
 impl EnergyFixings {

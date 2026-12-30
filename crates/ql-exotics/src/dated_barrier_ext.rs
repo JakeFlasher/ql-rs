@@ -6,8 +6,13 @@
 
 use crate::barrier::{BarrierOptionSpec, MonitoringFrequency, price_barrier_option};
 use crate::dated_quanto::QuantoFxQuote;
-use crate::digital_american::{exp_power_times_norm_cdf, exp_power_times_norm_cdf_diff};
-use crate::double_barrier::DoubleBarrierType;
+use crate::digital_american::{
+    DigitalAmericanSpec, DigitalAmericanVariant, DigitalPayoffKind, barrier_log_gap,
+    discounted_hit, exp_power_times_norm_cdf, exp_power_times_norm_cdf_diff, hit_tail, live_touch,
+    live_touch_shifted,
+};
+use crate::double_barrier::{Corridor, DoubleBarrierType};
+use crate::equity_decision_law::log_ratio;
 use crate::lookback::intrinsic_payoff;
 use ql_ad::{Real, TapeScope};
 use ql_instruments::{
@@ -35,6 +40,13 @@ pub enum BarrierEngineError {
     SeriesDidNotConverge,
     #[error(transparent)]
     Market(#[from] DatedEquityMarketError),
+}
+
+fn finite_price<T: Real>(value: T) -> Result<T, BarrierEngineError> {
+    value
+        .all_lanes_finite()
+        .then_some(value)
+        .ok_or(BarrierEngineError::InvalidInput("non-finite barrier value"))
 }
 
 /// Settlement convention for knock-out rebates on dated barrier options.
@@ -65,6 +77,7 @@ struct BarrierSettlement<T> {
     expiry: Date,
     payment: Date,
     knock_in: bool,
+    monitoring: MonitoringFrequency,
 }
 
 impl<T: Real> BarrierSettlement<T> {
@@ -78,21 +91,15 @@ impl<T: Real> BarrierSettlement<T> {
         if as_of == self.expiry {
             return Ok(df_pay * intrinsic_payoff(spot, self.strike, self.option_type));
         }
-        let df_exp = market.risk_free.relative_discount(as_of, self.expiry)?;
-        let df_q = market.carry.relative_discount(as_of, self.expiry)?;
-        let var = market.variance.variance_increment(as_of, self.expiry)?;
-        let fwd = spot * (df_q / df_exp);
-        if var.val() <= 0.0 {
-            return Ok(df_pay * intrinsic_payoff(fwd, self.strike, self.option_type));
-        }
-        Ok(black76_price(
-            fwd,
+        Ok(crate::dated_vanilla(
+            market,
+            as_of,
+            self.expiry,
+            spot,
             self.strike,
-            var.sqrt(),
-            T::one(),
             df_pay,
-            self.option_type.is_call(),
-        ))
+            self.option_type,
+        )?)
     }
 
     fn price(
@@ -118,12 +125,16 @@ impl<T: Real> BarrierSettlement<T> {
             };
             return Ok(amount * df_pay);
         }
-        if already_triggered || breached_now {
+        let triggered = already_triggered || breached_now;
+        if triggered || !self.monitoring.has_future_checks() {
             let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
-            if self.knock_in {
+            if triggered == self.knock_in {
                 return self.vanilla(as_of, spot, df_pay, market);
             }
-            let df = if self.timing == DatedBarrierRebateTiming::AtHit && !already_triggered {
+            let df = if self.timing == DatedBarrierRebateTiming::AtHit
+                && breached_now
+                && !already_triggered
+            {
                 market
                     .risk_free
                     .relative_discount(self.expiry, self.payment)?
@@ -155,7 +166,6 @@ impl<T: Real> BarrierSettlement<T> {
 fn deferred_knock_out<T: Real>(
     spec: &BarrierOptionSpec<T>,
     timing: DatedBarrierRebateTiming,
-    variance: T,
 ) -> Option<(T, T)> {
     if timing != DatedBarrierRebateTiming::AtPayment
         || !matches!(spec.barrier_type, BarrierType::DownOut | BarrierType::UpOut)
@@ -167,23 +177,25 @@ fn deferred_knock_out<T: Real>(
         rebate: T::zero(),
         ..*spec
     });
-    let barrier = match spec.monitoring {
-        MonitoringFrequency::Continuous => spec.barrier,
-        MonitoringFrequency::Discrete { observations } => crate::barrier::bgk_adjusted_barrier(
-            spec.spot,
-            spec.barrier,
-            spec.vol,
-            spec.expiry,
-            observations,
-        ),
-    };
-    let hit = single_barrier_hit_discount_factor(
-        spec.spot,
-        barrier,
-        spec.barrier_type == BarrierType::DownOut,
-        T::zero(),
-        spec.div_yield - spec.rate,
-        variance,
+    let width = spec.vol * spec.expiry.sqrt();
+    let hit = live_touch_shifted(
+        &DigitalAmericanSpec {
+            option_type: if spec.barrier_type == BarrierType::DownOut {
+                OptionType::Put
+            } else {
+                OptionType::Call
+            },
+            payoff: DigitalPayoffKind::CashOrNothing(T::one()),
+            variant: DigitalAmericanVariant::KnockInAtExpiry,
+            spot: spec.spot,
+            strike: spec.barrier,
+            rate: T::zero(),
+            div_yield: spec.div_yield - spec.rate,
+            vol: spec.vol,
+            expiry: spec.expiry,
+        },
+        width,
+        spec.monitoring.shift_per_sd(),
     );
     Some((survival, hit))
 }
@@ -266,7 +278,10 @@ impl<T: Real> DatedBarrierOption<T> {
         already_triggered: bool,
         market: &DatedEquityMarket<T>,
     ) -> Result<T, BarrierEngineError> {
-        TapeScope::rollback_on_err(|| self.price_inner(as_of, spot, already_triggered, market))
+        TapeScope::rollback_on_err(|| {
+            self.price_inner(as_of, spot, already_triggered, market)
+                .and_then(finite_price)
+        })
     }
 
     fn price_inner(
@@ -298,6 +313,7 @@ impl<T: Real> DatedBarrierOption<T> {
             expiry: self.expiry,
             payment: self.payment,
             knock_in,
+            monitoring: self.monitoring,
         }
         .price(
             as_of,
@@ -324,7 +340,7 @@ impl<T: Real> DatedBarrierOption<T> {
                     expiry: T::one(),
                     monitoring: self.monitoring,
                 };
-                if let Some((survival, hit)) = deferred_knock_out(&spec, self.rebate_timing, var) {
+                if let Some((survival, hit)) = deferred_knock_out(&spec, self.rebate_timing) {
                     let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
                     return Ok(survival * df_delay + self.rebate * df_pay * hit);
                 }
@@ -407,7 +423,10 @@ impl<T: Real> DatedDoubleBarrierOption<T> {
         already_triggered: bool,
         market: &DatedEquityMarket<T>,
     ) -> Result<T, BarrierEngineError> {
-        TapeScope::rollback_on_err(|| self.price_inner(as_of, spot, already_triggered, market))
+        TapeScope::rollback_on_err(|| {
+            self.price_inner(as_of, spot, already_triggered, market)
+                .and_then(finite_price)
+        })
     }
 
     fn price_inner(
@@ -447,6 +466,7 @@ impl<T: Real> DatedDoubleBarrierOption<T> {
             expiry: self.expiry,
             payment: self.payment,
             knock_in: is_ki,
+            monitoring: MonitoringFrequency::Continuous,
         }
         .price(
             as_of,
@@ -521,7 +541,8 @@ pub struct DatedQuantoBarrierMarket<T: Real = f64> {
     pub foreign_carry: EquityDiscountCurve<T>,
     pub equity_variance: EquityVarianceCurve<T>,
     pub fx_variance: EquityVarianceCurve<T>,
-    /// Correlation between foreign equity and FX rate quoted according to `fx_quote`.
+    /// Instantaneous correlation with the FX rate in `fx_quote` orientation.
+    /// Covariance accrues only where the two variance increments overlap.
     pub equity_fx_correlation: T,
     pub fx_quote: QuantoFxQuote,
 }
@@ -610,7 +631,10 @@ impl<T: Real> DatedQuantoBarrierOption<T> {
         already_triggered: bool,
         market: &DatedQuantoBarrierMarket<T>,
     ) -> Result<T, BarrierEngineError> {
-        TapeScope::rollback_on_err(|| self.price_inner(as_of, spot, already_triggered, market))
+        TapeScope::rollback_on_err(|| {
+            self.price_inner(as_of, spot, already_triggered, market)
+                .and_then(finite_price)
+        })
     }
 
     fn price_inner(
@@ -669,7 +693,23 @@ impl<T: Real> DatedQuantoBarrierOption<T> {
             };
             return Ok(dom_mult * (amount * df_dom_pay));
         }
-        let foreign_inputs = || -> Result<_, DatedEquityMarketError> {
+        let foreign_inputs = || -> Result<_, BarrierEngineError> {
+            use crate::dated_forward_quanto_vanilla::{
+                ForwardQuantoVanillaError, curve_covariance,
+            };
+            let cov = curve_covariance(
+                as_of,
+                self.expiry,
+                &market.equity_variance,
+                &market.fx_variance,
+                market.equity_fx_correlation * quote_sign,
+            )
+            .map_err(|error| match error {
+                ForwardQuantoVanillaError::VarianceCurve(e) => BarrierEngineError::Market(e),
+                _ => BarrierEngineError::InvalidInput(
+                    "undefined equity-FX covariance or sensitivity",
+                ),
+            })?;
             Ok((
                 -market
                     .foreign_risk_free
@@ -680,39 +720,32 @@ impl<T: Real> DatedQuantoBarrierOption<T> {
                 market
                     .equity_variance
                     .variance_increment(as_of, self.expiry)?,
-                market.fx_variance.variance_increment(as_of, self.expiry)?,
+                cov,
             ))
         };
-        let covariance = |vs: T, vx: T| {
-            market.equity_fx_correlation * (vs * vx).max_val(T::zero()).sqrt() * quote_sign
-        };
 
-        if already_triggered || breached_now {
-            if is_ki {
+        let triggered = already_triggered || breached_now;
+        if triggered || !self.monitoring.has_future_checks() {
+            if triggered == is_ki {
                 if as_of >= self.expiry {
                     let intr = intrinsic_payoff(spot, self.strike, self.option_type);
                     return Ok(dom_mult * intr * df_dom_pay);
                 }
-                let (r_f_t, q_f_t, v_s, v_x) = foreign_inputs()?;
-                let cov = covariance(v_s, v_x);
+                let (r_f_t, q_f_t, v_s, cov) = foreign_inputs()?;
                 // Under domestic measure, foreign equity forward is S * exp((r_f - q_f - cov_dom_per_for)*T).
-                let fwd_quanto = spot * (r_f_t - q_f_t - cov).exp();
-                let unit_pv = if v_s.val() <= 0.0 {
-                    let intr = intrinsic_payoff(fwd_quanto, self.strike, self.option_type);
-                    df_dom_pay * intr
-                } else {
-                    black76_price(
-                        fwd_quanto,
-                        self.strike,
-                        v_s.sqrt(),
-                        T::one(),
-                        df_dom_pay,
-                        self.option_type.is_call(),
-                    )
-                };
+                let unit_pv = crate::vanilla_from_growth(
+                    spot,
+                    self.strike,
+                    r_f_t - q_f_t - cov,
+                    v_s,
+                    df_dom_pay,
+                    self.option_type,
+                );
                 return Ok(dom_mult * unit_pv);
             }
-            let df = if self.rebate_timing == DatedBarrierRebateTiming::AtHit && !already_triggered
+            let df = if self.rebate_timing == DatedBarrierRebateTiming::AtHit
+                && breached_now
+                && !already_triggered
             {
                 market
                     .domestic_risk_free
@@ -735,17 +768,16 @@ impl<T: Real> DatedQuantoBarrierOption<T> {
             return Ok(dom_mult * surv * df_delay);
         }
 
-        // QuantLib `QuantoTermStructure`: q_quanto * T = q_f * T + r_d * T - r_f * T + sign * rho * sqrt(V_S * V_X).
+        // Flatten the integrated domestic-measure carry for the barrier approximation.
         let r_d_t = -market
             .domestic_risk_free
             .log_discount_change(as_of, self.expiry)?;
-        let (r_f_t, q_f_t, v_s, v_x) = foreign_inputs()?;
-        if v_s.val() <= 0.0 || v_x.val() < 0.0 {
+        let (r_f_t, q_f_t, v_s, cov) = foreign_inputs()?;
+        if v_s.val() <= 0.0 {
             return Err(BarrierEngineError::InvalidInput(
                 "quanto barrier requires positive equity variance and non-negative FX variance",
             ));
         }
-        let cov = covariance(v_s, v_x);
         let q_quanto_t = q_f_t + r_d_t - r_f_t + cov;
         let spec = BarrierOptionSpec {
             option_type: self.option_type,
@@ -760,93 +792,10 @@ impl<T: Real> DatedQuantoBarrierOption<T> {
             expiry: T::one(),
             monitoring: self.monitoring,
         };
-        if let Some((survival, hit)) = deferred_knock_out(&spec, self.rebate_timing, v_s) {
+        if let Some((survival, hit)) = deferred_knock_out(&spec, self.rebate_timing) {
             return Ok(dom_mult * (survival * df_delay + self.rebate * df_dom_pay * hit));
         }
         Ok(dom_mult * price_barrier_option(&spec) * df_delay)
-    }
-}
-
-/// Evaluates $\mathbb{E}^{\mathbb{Q}}[e^{-r T \cdot (\tau / T)} \mathbf{1}_{\{\tau \le T\}}]$ where
-/// $r_t = r T$, $q_t = q T$, and $w = \sigma^2 T$ for a single barrier $H$ (`is_down = true` if $H < S$).
-fn single_barrier_hit_discount_factor<T: Real>(
-    spot: T,
-    barrier: T,
-    is_down: bool,
-    rt: T,
-    qt: T,
-    w: T,
-) -> T {
-    let eta = if is_down { 1.0 } else { -1.0 };
-    let st = w.sqrt();
-    let mu = (rt - qt) / w - 0.5;
-    let log_hs = (barrier / spot).ln();
-    let disc = mu * mu * w * w + rt * w * 2.0;
-    if disc.val() >= 1e-10 * (w * w).val().max(1e-20) {
-        let big_l = disc.sqrt();
-        let lam = big_l / w;
-        let z = (log_hs / st) * eta;
-        let lst = (big_l / st) * eta;
-        exp_power_times_norm_cdf((mu + lam) * log_hs, z + lst)
-            + exp_power_times_norm_cdf((mu - lam) * log_hs, z - lst)
-    } else if disc.val() >= -1e-10 * (w * w).val().max(1e-20) {
-        // Smooth removable-singularity series around disc == 0 (e.g. rt == 0 && rt - qt == 0.5 * w).
-        let d_norm = disc / (w * w);
-        let z = (log_hs / st) * eta;
-        let mut even = z.norm_cdf();
-        let mut source = st * z.norm_pdf() * eta;
-        let mut sum = even;
-        for m in 0..14 {
-            let odd = (log_hs * even + source) / (2 * m + 1) as f64;
-            even = log_hs * odd * d_norm / (2 * m + 2) as f64;
-            source = -(source * w * d_norm) / (2 * m + 2) as f64;
-            sum += even;
-        }
-        (mu * log_hs).exp() * sum * 2.0
-    } else {
-        // Negative discriminant (r < -(r - q - 0.5 * sigma^2)^2 / (2 * sigma^2)): Gauss-Legendre Laplace integral.
-        let ell_abs = log_hs.abs();
-        let kap = -rt - mu * mu * w * 0.5;
-        // Integrate hit density f_tau(u) * exp(-rt * u) for u in (0, 1] via substitution s = sqrt(u) in (0, 1]:
-        // \int_0^1 (|ell| / sqrt(2*pi*w*u^3)) * exp(mu*ell - ell^2/(2*w*u) + kap*u) du
-        // = \int_0^1 (2*|ell| / (sqrt(2*pi*w)*s^2)) * exp(mu*ell - ell^2/(2*w*s^2) + kap*s^2) ds.
-        const GL12_X: [f64; 6] = [
-            0.125_233_408_511_468_9,
-            0.367_831_498_998_180_2,
-            0.587_317_954_286_617_4,
-            0.769_902_674_194_304_7,
-            0.904_117_256_370_474_9,
-            0.981_560_634_246_719_2,
-        ];
-        const GL12_W: [f64; 6] = [
-            0.249_147_045_813_402_8,
-            0.233_492_536_538_354_8,
-            0.203_167_426_723_065_9,
-            0.160_078_328_543_346_2,
-            0.106_939_325_995_318_4,
-            0.047_175_336_386_511_8,
-        ];
-        let panels = 16usize;
-        let inv_p = 1.0 / panels as f64;
-        let mut acc = T::zero();
-        let pref = ell_abs * (2.0 / SQRT_TWO_PI_F64) / st;
-        for p_idx in 0..panels {
-            let a = p_idx as f64 * inv_p;
-            let b = (p_idx + 1) as f64 * inv_p;
-            let mid = 0.5 * (a + b);
-            let half = 0.5 * (b - a);
-            for k in 0..6 {
-                for sign in [-1.0, 1.0] {
-                    let s = mid + sign * half * GL12_X[k];
-                    let s2 = s * s;
-                    let arg = mu * log_hs - (ell_abs * ell_abs) / (w * (2.0 * s2)) + kap * s2;
-                    if arg.val() > -740.0 {
-                        acc += arg.exp() * (half * GL12_W[k] / s2);
-                    }
-                }
-            }
-        }
-        pref * acc
     }
 }
 
@@ -1026,9 +975,14 @@ impl SuoWangDoubleBarrierEngine {
             ));
         }
 
-        let e_end = spec.barrier_lo * (spec.delta1 * spec.expiry).exp();
-        let f_end = spec.barrier_hi * (spec.delta2 * spec.expiry).exp();
-        if f_end.val() <= e_end.val() {
+        if self.series < 1 {
+            return Err(BarrierEngineError::InvalidInput(
+                "Suo-Wang requires a positive series count",
+            ));
+        }
+        let width = log_ratio(spec.barrier_hi, spec.barrier_lo);
+        let end_width = width + (spec.delta2 - spec.delta1) * spec.expiry;
+        if end_width.val() <= 0. {
             return Err(BarrierEngineError::InvalidInput(
                 "curved double barriers cross before expiry: L0*exp(delta1*T) >= U0*exp(delta2*T)",
             ));
@@ -1060,167 +1014,54 @@ impl SuoWangDoubleBarrierEngine {
             spec.option_type.is_call(),
         );
 
-        let is_flat = spec.delta1.val().abs() <= 1e-15
-            && spec.delta2.val().abs() <= 1e-15
-            && !spec.delta1.has_nonzero_derivative_lanes()
-            && !spec.delta2.has_nonzero_derivative_lanes();
-
-        let barrier_out = if is_flat {
-            // Exact QuantLib `suowangdoublebarrierengine.cpp` series (`n in -series..series`).
-            let k_up = u0.min_val(k);
-            let k_down = l0.max_val(k);
-            let mu = b - sig2 * 0.5;
-            let drift_plus = (sig2 + mu) * t;
-            let two_mu_over_sig2 = mu * 2.0 / sig2;
-            let log_l_over_h = (l0 / u0).ln();
-            let log_h_over_s = (u0 / s).ln();
-            let d_fn = |log_x: T| (log_x + drift_plus) / std;
-
-            let mut acc = T::zero();
-            for n in -self.series..self.series {
-                let nf = n as f64;
-                let shift_2n = log_l_over_h * (2.0 * nf);
-                let shift_2nm1 = log_l_over_h * (2.0 * nf - 1.0);
-                let d1 = d_fn((s / u0).ln() + shift_2n);
-                let d2 = d1 - std;
-                let g1 = d_fn(log_h_over_s + shift_2nm1);
-                let g2 = g1 - std;
-                let h1 = d_fn((s / u0).ln() + shift_2nm1);
-                let h2 = h1 - std;
-                let k1 = d_fn((l0 / s).ln() + shift_2nm1);
-                let k2 = k1 - std;
-                let d1_down = d_fn((s / k_down).ln() + shift_2n);
-                let d2_down = d1_down - std;
-                let d1_up = d_fn((s / k_up).ln() + shift_2n);
-                let d2_up = d1_up - std;
-                let k1_down = d_fn((u0 * u0 / (k_down * s)).ln() + shift_2n);
-                let k2_down = k1_down - std;
-                let k1_up = d_fn((u0 * u0 / (k_up * s)).ln() + shift_2n);
-                let k2_up = k1_up - std;
-
-                let log_w_outer = two_mu_over_sig2 * (log_l_over_h * nf);
-                let log_h_over_s_pow = two_mu_over_sig2 * log_h_over_s;
-
-                if spec.option_type.is_call() {
-                    let term =
-                        df * s * exp_power_times_norm_cdf_diff(log_w_outer + shift_2n, d1_down, d1)
-                            - dd * k * exp_power_times_norm_cdf_diff(log_w_outer, d2_down, d2)
-                            - df * (u0 * u0 / s)
-                                * exp_power_times_norm_cdf_diff(
-                                    log_w_outer + shift_2n + log_h_over_s_pow,
-                                    k1_down,
-                                    k1,
-                                )
-                            + dd * k
-                                * exp_power_times_norm_cdf_diff(
-                                    log_w_outer + log_h_over_s_pow,
-                                    k2_down,
-                                    k2,
-                                );
-                    acc += term;
-                } else {
-                    let term = dd * k * exp_power_times_norm_cdf_diff(log_w_outer, h2, d2_up)
-                        - df * s * exp_power_times_norm_cdf_diff(log_w_outer + shift_2n, h1, d1_up)
-                        - dd * k
-                            * exp_power_times_norm_cdf_diff(
-                                log_w_outer + log_h_over_s_pow,
-                                g2,
-                                k2_up,
-                            )
-                        + df * (u0 * u0 / s)
-                            * exp_power_times_norm_cdf_diff(
-                                log_w_outer + shift_2n + log_h_over_s_pow,
-                                g1,
-                                k1_up,
-                            );
-                    acc += term;
-                }
-            }
-            acc.max_val(T::zero())
+        let european = finite_price(european)?;
+        // Intersect the payoff interval with the terminal corridor in
+        // log space, so neither the stock scale nor a sub-ulp change in
+        // a wall is lost in a squared price or an exponentiated level.
+        let log_u_s = log_ratio(u0, s);
+        let log_l_s = log_ratio(l0, s);
+        let lower = log_l_s + spec.delta1 * t;
+        let upper = log_u_s + spec.delta2 * t;
+        let cut = log_ratio(k, s);
+        let (lo, hi, sign) = if spec.option_type.is_call() {
+            (cut.max_val(lower), upper, 1.)
         } else {
-            // Ikeda & Kunitomo (1992) / Suo & Wang (1997) curved exponential boundary formula
-            // L(t) = L0 * exp(delta1 * t), U(t) = U0 * exp(delta2 * t)
-            // (in Ikeda-Kunitomo / Haug 2007 p. 158, delta_upper is U's curvature = spec.delta2
-            // and delta_lower is L's curvature = spec.delta1):
-            let bsig = (b + sig2 * 0.5) * t / std;
-            let log_u_over_l = (u0 / l0).ln();
-            let log_l_over_s = (l0 / s).ln();
-            let d_hi_minus_lo = spec.delta2 - spec.delta1;
-
-            let mut acc1 = T::zero();
-            let mut acc2 = T::zero();
-            if spec.option_type.is_call() {
-                if k.val() < f_end.val() {
-                    let bound = k.max_val(e_end);
-                    let base_d1 = (s / bound).ln();
-                    let base_d2 = (s / f_end).ln();
-                    let base_d3 = (l0 * l0 / (bound * s)).ln();
-                    let base_d4 = (l0 * l0 / (f_end * s)).ln();
-                    for m in -self.series..self.series {
-                        // Align unreflected image (nu = -m) and reflected image (nr = m - 1)
-                        // term-by-term with the upper-reflected flat Suo-Wang sum (-series..series),
-                        // guaranteeing Dual.val == f64 at delta1 = delta2 = 0 for every series >= 1.
-                        let nu = -(m as f64);
-                        let nr = (m - 1) as f64;
-                        let mu1 = (b - spec.delta1 - d_hi_minus_lo * nu) * 2.0 / sig2 + 1.0;
-                        let mu2 = d_hi_minus_lo * (2.0 * nu) / sig2;
-                        let mu3 = (b - spec.delta1 + d_hi_minus_lo * nr) * 2.0 / sig2 + 1.0;
-
-                        let shift_u = log_u_over_l * (2.0 * nu);
-                        let shift_r = log_u_over_l * (2.0 * nr);
-                        let d1 = (base_d1 + shift_u) / std + bsig;
-                        let d2 = (base_d2 + shift_u) / std + bsig;
-                        let d3 = (base_d3 - shift_r) / std + bsig;
-                        let d4 = (base_d4 - shift_r) / std + bsig;
-
-                        let log_refl = log_l_over_s - log_u_over_l * nr;
-                        let log_w1a = mu1 * (log_u_over_l * nu) + mu2 * log_l_over_s;
-                        let log_w1b = mu3 * log_refl;
-                        let log_w2a = (mu1 - 2.0) * (log_u_over_l * nu) + mu2 * log_l_over_s;
-                        let log_w2b = (mu3 - 2.0) * log_refl;
-
-                        acc1 += exp_power_times_norm_cdf_diff(log_w1a, d1, d2)
-                            - exp_power_times_norm_cdf_diff(log_w1b, d3, d4);
-                        acc2 += exp_power_times_norm_cdf_diff(log_w2a, d1 - std, d2 - std)
-                            - exp_power_times_norm_cdf_diff(log_w2b, d3 - std, d4 - std);
-                    }
-                }
-                (s * df * acc1 - k * dd * acc2).max_val(T::zero())
-            } else {
-                if k.val() > e_end.val() {
-                    let bound = k.min_val(f_end);
-                    let base_y1 = (s / e_end).ln();
-                    let base_y2 = (s / bound).ln();
-                    let base_y3 = (l0 * l0 / (e_end * s)).ln();
-                    let base_y4 = (l0 * l0 / (bound * s)).ln();
-                    for m in -self.series..self.series {
-                        let nu = -(m as f64);
-                        let nr = (m - 1) as f64;
-                        let mu1 = (b - spec.delta1 - d_hi_minus_lo * nu) * 2.0 / sig2 + 1.0;
-                        let mu2 = d_hi_minus_lo * (2.0 * nu) / sig2;
-                        let mu3 = (b - spec.delta1 + d_hi_minus_lo * nr) * 2.0 / sig2 + 1.0;
-
-                        let shift_u = log_u_over_l * (2.0 * nu);
-                        let shift_r = log_u_over_l * (2.0 * nr);
-                        let y1 = (base_y1 + shift_u) / std + bsig;
-                        let y2 = (base_y2 + shift_u) / std + bsig;
-                        let y3 = (base_y3 - shift_r) / std + bsig;
-                        let y4 = (base_y4 - shift_r) / std + bsig;
-
-                        let log_refl = log_l_over_s - log_u_over_l * nr;
-                        let log_w1a = (mu1 - 2.0) * (log_u_over_l * nu) + mu2 * log_l_over_s;
-                        let log_w1b = (mu3 - 2.0) * log_refl;
-                        let log_w2a = mu1 * (log_u_over_l * nu) + mu2 * log_l_over_s;
-                        let log_w2b = mu3 * log_refl;
-
-                        acc1 += exp_power_times_norm_cdf_diff(log_w1a, y1 - std, y2 - std)
-                            - exp_power_times_norm_cdf_diff(log_w1b, y3 - std, y4 - std);
-                        acc2 += exp_power_times_norm_cdf_diff(log_w2a, y1, y2)
-                            - exp_power_times_norm_cdf_diff(log_w2b, y3, y4);
-                    }
-                }
-                (k * dd * acc1 - s * df * acc2).max_val(T::zero())
+            (lower, cut.min_val(upper), -1.)
+        };
+        let barrier_out = if lo.val() >= hi.val() {
+            T::zero()
+        } else if -log_l_s.val() + ((b - sig2 * 0.5 - spec.delta1) * t).val().min(0.)
+            > 56. * std.val()
+            && log_u_s.val() - ((b + sig2 * 0.5 - spec.delta2) * t).val().max(0.) > 56. * std.val()
+        {
+            european
+        } else {
+            // The Ikeda–Kunitomo images with ν=−m and νᵣ=m−1 match the
+            // flat Suo–Wang summation term by term, even when truncated.
+            let delta = spec.delta2 - spec.delta1;
+            let drift = b - spec.delta1;
+            let x = (b * t - lo) / std;
+            let y = (b * t - hi) / std;
+            let mut stock = T::zero();
+            let mut cash = T::zero();
+            for m in -self.series..self.series {
+                let direct = -(m as f64);
+                let image = m as f64 - 1.;
+                let z = width * direct / std;
+                let w = (log_l_s - width * image) / std;
+                let p = (drift - delta * direct) * t / std;
+                let q = (drift + delta * image) * t / std;
+                let tilt = delta * t / std * (log_l_s / std) * (2. * direct);
+                let mass = |shift: T| {
+                    let d = shift + z * 2.;
+                    let f = shift + w * 2.;
+                    exp_power_times_norm_cdf_diff((p + shift) * z * 2. + tilt, x + d, y + d)
+                        - exp_power_times_norm_cdf_diff((q + shift) * w * 2., x + f, y + f)
+                };
+                stock += mass(std * 0.5);
+                cash += mass(std * (-0.5));
             }
+            finite_price((s * df * stock - k * dd * cash) * sign)?.max_val(T::zero())
         };
 
         // Suo & Wang `rebateIn` diagnostic series (`suowangdoublebarrierengine.cpp` lines 113-119):
@@ -1234,24 +1075,19 @@ impl SuoWangDoubleBarrierEngine {
         };
         let mut rebate_in = T::zero();
         if sgn != 0.0 && (spec.rebate.val() != 0.0 || spec.rebate.has_nonzero_derivative_lanes()) {
-            let log_h_over_l = (u0 / l0).ln();
-            let log_l_over_h = -log_h_over_l;
             let two_mu_over_sig2 = mu_eff * 2.0 / sig2;
-            let log_u_s = (u0 / s).ln();
-            let log_l_s = (l0 / s).ln();
             for n in -self.series..self.series {
                 let nf = n as f64;
-                let shift = log_h_over_l * (2.0 * nf);
+                let shift = width * (2.0 * nf);
                 let v1 = (log_u_s + shift - mu_eff * t) / std;
                 let v2 = (log_u_s + shift + mu_eff * t) / std;
                 let v3 = (-log_l_s + shift - mu_eff * t) / std;
                 let v4 = (-log_l_s + shift + mu_eff * t) / std;
 
-                let term_h =
-                    exp_power_times_norm_cdf(two_mu_over_sig2 * (log_l_over_h * nf), v1 * sgn)
-                        - exp_power_times_norm_cdf(two_mu_over_sig2 * log_u_s, -v2 * sgn);
+                let term_h = exp_power_times_norm_cdf(two_mu_over_sig2 * (-width * nf), v1 * sgn)
+                    - exp_power_times_norm_cdf(two_mu_over_sig2 * log_u_s, -v2 * sgn);
                 let term_l = exp_power_times_norm_cdf(two_mu_over_sig2 * log_l_s, -v3 * sgn)
-                    - exp_power_times_norm_cdf(two_mu_over_sig2 * (log_h_over_l * nf), v4 * sgn);
+                    - exp_power_times_norm_cdf(two_mu_over_sig2 * (width * nf), v4 * sgn);
                 rebate_in += dd * spec.rebate * sgn * (term_h + term_l);
             }
             if !rebate_in.all_lanes_finite() {
@@ -2345,6 +2181,15 @@ pub enum BinaryBarrierPayoff<T: Real = f64> {
     AssetOrNothing,
 }
 
+impl<T: Real> BinaryBarrierPayoff<T> {
+    fn digital(self) -> DigitalPayoffKind<T> {
+        match self {
+            BinaryBarrierPayoff::CashOrNothing { cash } => DigitalPayoffKind::CashOrNothing(cash),
+            BinaryBarrierPayoff::AssetOrNothing => DigitalPayoffKind::AssetOrNothing,
+        }
+    }
+}
+
 /// Settlement timing for [`AnalyticBinaryBarrierEngine`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BinaryBarrierSettlement {
@@ -2381,7 +2226,7 @@ impl AnalyticBinaryBarrierEngine {
         &self,
         spec: &SingleBarrierBinarySpec<T>,
     ) -> Result<T, BarrierEngineError> {
-        TapeScope::rollback_on_err(|| self.price_scalar_inner(spec))
+        TapeScope::rollback_on_err(|| self.price_scalar_inner(spec).and_then(finite_price))
     }
 
     /// Price over [`DatedEquityMarket`] with optional delayed `payment` date (`expiry <= payment`).
@@ -2433,7 +2278,7 @@ impl AnalyticBinaryBarrierEngine {
                 vol: var.sqrt(),
                 expiry: T::one(),
             })?;
-            Ok(pv * df_delay)
+            finite_price(pv * df_delay)
         })
     }
 
@@ -2468,177 +2313,152 @@ impl AnalyticBinaryBarrierEngine {
             ));
         }
 
+        if spec.settlement == BinaryBarrierSettlement::AtHit
+            && matches!(spec.barrier_type, BarrierType::DownOut | BarrierType::UpOut)
+        {
+            return Err(BarrierEngineError::InvalidInput(
+                "AtHit single-barrier digital requires Knock-In (DownIn or UpIn) touch barrier",
+            ));
+        }
+        Ok(Self::value(spec, 0.))
+    }
+
+    // The contractual level controls the initial breach. A continuity
+    // correction enters only in the subsequent log distances.
+    pub(crate) fn value<T: Real>(spec: &SingleBarrierBinarySpec<T>, shift_per_sd: f64) -> T {
+        use crate::digital_american::discounted_cash;
         let s = spec.spot;
         let h = spec.barrier;
-        let is_down = matches!(
+        let (is_ki, breached) = single_barrier_status(spec.barrier_type, s.val(), h.val());
+        let down = matches!(
             spec.barrier_type,
             BarrierType::DownIn | BarrierType::DownOut
         );
-        let is_ki = matches!(spec.barrier_type, BarrierType::DownIn | BarrierType::UpIn);
-        let breached = if is_down {
-            s.val() <= h.val()
-        } else {
-            s.val() >= h.val()
-        };
-
+        let eta = if down { 1. } else { -1. };
         let rt = spec.rate * spec.expiry;
         let qt = spec.div_yield * spec.expiry;
-        let w = spec.vol * spec.vol * spec.expiry;
-        let df_r = (-rt).exp();
-        let df_q = (-qt).exp();
-
+        let carry = (spec.rate - spec.div_yield) * spec.expiry;
+        let width = if spec.expiry.val() == 0. {
+            T::zero()
+        } else {
+            spec.vol * spec.expiry.sqrt()
+        };
+        let log_shift = if shift_per_sd == 0. {
+            T::zero()
+        } else {
+            width * shift_per_sd
+        };
+        let distance = log_ratio(s, h) * eta + log_shift;
+        let deterministic_hit = (distance + carry * eta).val() <= 0.;
+        let touch = |variant| {
+            live_touch_shifted(
+                &DigitalAmericanSpec {
+                    option_type: if down {
+                        OptionType::Put
+                    } else {
+                        OptionType::Call
+                    },
+                    payoff: spec.payoff_type.digital(),
+                    variant,
+                    spot: s,
+                    strike: h,
+                    rate: spec.rate,
+                    div_yield: spec.div_yield,
+                    vol: spec.vol,
+                    expiry: spec.expiry,
+                },
+                width,
+                shift_per_sd,
+            )
+        };
         if spec.settlement == BinaryBarrierSettlement::AtHit {
-            if !is_ki {
-                return Err(BarrierEngineError::InvalidInput(
-                    "AtHit single-barrier digital requires Knock-In (DownIn or UpIn) touch barrier",
-                ));
-            }
-            let payout_at_hit = match spec.payoff_type {
+            let payout = match spec.payoff_type {
                 BinaryBarrierPayoff::CashOrNothing { cash } => cash,
-                // On a continuous path hitting H, S_tau == H identically.
                 BinaryBarrierPayoff::AssetOrNothing => h,
             };
             if breached {
-                return Ok(payout_at_hit);
+                return payout;
             }
-            if w.val() <= f64::EPSILON {
-                if spec.expiry.val() <= 0.0 {
-                    return Ok(T::zero());
-                }
-                let s_t = s * df_q / df_r;
-                let hit_det = if is_down {
-                    s_t.val() <= h.val()
-                } else {
-                    s_t.val() >= h.val()
-                };
-                if !hit_det {
-                    return Ok(T::zero());
-                }
-                let bt = rt - qt;
-                let tau_frac = if bt.val().abs() > f64::EPSILON {
-                    (h / s).ln() / bt
+            if width.val() == 0. {
+                return if deterministic_hit {
+                    discounted_cash(payout, rt * (distance * eta / carry))
                 } else {
                     T::zero()
                 };
-                return Ok(payout_at_hit * (-rt * tau_frac).exp());
             }
-            return Ok(payout_at_hit * single_barrier_hit_discount_factor(s, h, is_down, rt, qt, w));
+            return touch(DigitalAmericanVariant::KnockInAtHit);
         }
 
-        // `AtExpiry` (`analyticbinarybarrierengine.cpp`):
-        let euro_digital = || -> T {
-            let phi = if spec.option_type.is_call() {
-                1.0
-            } else {
-                -1.0
-            };
-            if spec.strike.val() <= 0.0 {
-                return match (spec.option_type, spec.payoff_type) {
-                    (OptionType::Call, BinaryBarrierPayoff::CashOrNothing { cash }) => df_r * cash,
-                    (OptionType::Call, BinaryBarrierPayoff::AssetOrNothing) => df_q * s,
-                    (OptionType::Put, _) => T::zero(),
-                };
-            }
-            if w.val() < f64::EPSILON {
-                let itm = if spec.option_type.is_call() {
-                    (s * df_q / df_r).val() > spec.strike.val()
-                } else {
-                    (s * df_q / df_r).val() < spec.strike.val()
-                };
-                if !itm {
-                    return T::zero();
-                }
-                return match spec.payoff_type {
-                    BinaryBarrierPayoff::CashOrNothing { cash } => df_r * cash,
-                    BinaryBarrierPayoff::AssetOrNothing => df_q * s,
-                };
-            }
-            let st = w.sqrt();
-            let d2 = ((s / spec.strike).ln() + rt - qt - w * 0.5) / st;
-            let d1 = d2 + st;
-            match spec.payoff_type {
-                BinaryBarrierPayoff::CashOrNothing { cash } => df_r * cash * (d2 * phi).norm_cdf(),
-                BinaryBarrierPayoff::AssetOrNothing => df_q * s * (d1 * phi).norm_cdf(),
-            }
+        let call = spec.option_type.is_call();
+        let phi = if call { 1. } else { -1. };
+        let (cash, shift) = match spec.payoff_type {
+            BinaryBarrierPayoff::CashOrNothing { cash } => (discounted_cash(cash, -rt), -0.5),
+            BinaryBarrierPayoff::AssetOrNothing => (discounted_cash(s, -qt), 0.5),
         };
-
-        if breached {
-            return Ok(if is_ki { euro_digital() } else { T::zero() });
-        }
-
-        if w.val() < f64::EPSILON {
-            let s_t = s * df_q / df_r;
-            let hit_det = if is_down {
-                s.val().min(s_t.val()) <= h.val()
+        let log_m = || log_ratio(s, spec.strike);
+        if width.val() == 0. {
+            let itm = if spec.strike.val() == 0. {
+                call
             } else {
-                s.val().max(s_t.val()) >= h.val()
+                (log_m() + carry).val() * phi > 0.
             };
-            return Ok(if is_ki == hit_det {
-                euro_digital()
+            return if is_ki == (breached || deterministic_hit) && itm {
+                cash
             } else {
                 T::zero()
+            };
+        }
+        let drift = carry + width * width * shift;
+        let z = if spec.strike.val() == 0. {
+            if !call {
+                return T::zero();
+            }
+            None
+        } else {
+            let gap = barrier_log_gap(
+                s,
+                spec.strike,
+                spec.rate,
+                spec.div_yield,
+                spec.expiry,
+                -log_m(),
+            );
+            Some((gap / width + width * shift) * phi)
+        };
+        if breached {
+            return if is_ki {
+                cash * z.map_or(T::one(), Real::norm_cdf)
+            } else {
+                T::zero()
+            };
+        }
+        let tail = hit_tail(rt.val().min(qt.val()));
+        if z.is_none_or(|v| v.val() > tail) {
+            return touch(if is_ki {
+                DigitalAmericanVariant::KnockInAtExpiry
+            } else {
+                DigitalAmericanVariant::KnockOutAtExpiry
             });
         }
-
-        let x = spec.strike.max_val(T::from_f64(f64::MIN_POSITIVE));
-        let eta = if is_down { 1.0 } else { -1.0 };
-        let phi = if spec.option_type.is_call() {
-            1.0
-        } else {
-            -1.0
-        };
-
-        let (mu, k_scale) = match spec.payoff_type {
-            BinaryBarrierPayoff::CashOrNothing { cash } => ((rt - qt) / w - 0.5, df_r * cash),
-            BinaryBarrierPayoff::AssetOrNothing => ((rt - qt) / w + 0.5, df_q * s),
-        };
-
-        let log_s_x = (s / x).ln();
-        let log_s_h = (s / h).ln();
-        let log_h_s = -log_s_h;
-        let log_h2_sx = (h * h / (s * x)).ln();
-
-        let st = w.sqrt();
-        let x1 = (log_s_x / st + mu * st) * phi;
-        let x2 = (log_s_h / st + mu * st) * phi;
-        let y1 = (log_h2_sx / st + mu * st) * eta;
-        let y2 = (log_h_s / st + mu * st) * eta;
-        let two_mu_log_hs = mu * 2.0 * log_h_s;
-        let (cum_x1, cum_x2, refl_y1, refl_y2) = (
-            x1.norm_cdf(),
-            x2.norm_cdf(),
-            exp_power_times_norm_cdf(two_mu_log_hs, y1),
-            exp_power_times_norm_cdf(two_mu_log_hs, y2),
+        if z.is_some_and(|v| v.val() < -tail) {
+            return T::zero();
+        }
+        let cut = log_ratio(spec.strike, h) * eta + log_shift;
+        if cut.val() == 0. && phi != eta {
+            return if is_ki {
+                cash * z.unwrap().norm_cdf()
+            } else {
+                T::zero()
+            };
+        }
+        let (_, _, inside, outside) = ql_instruments::single_barrier_probabilities(
+            distance,
+            drift * eta,
+            width,
+            cut,
+            phi == eta,
         );
-
-        let strike_ge_barrier = spec.strike.val() >= h.val();
-        let alpha = match (
-            spec.barrier_type,
-            spec.option_type.is_call(),
-            strike_ge_barrier,
-        ) {
-            (BarrierType::DownIn, true, true) => refl_y1,
-            (BarrierType::DownIn, true, false) => cum_x1 - cum_x2 + refl_y2,
-            (BarrierType::DownIn, false, true) => cum_x2 - refl_y1 + refl_y2,
-            (BarrierType::DownIn, false, false) => cum_x1,
-
-            (BarrierType::UpIn, true, true) => cum_x1,
-            (BarrierType::UpIn, true, false) => cum_x2 - refl_y1 + refl_y2,
-            (BarrierType::UpIn, false, true) => cum_x1 - cum_x2 + refl_y2,
-            (BarrierType::UpIn, false, false) => refl_y1,
-
-            (BarrierType::DownOut, true, true) => cum_x1 - refl_y1,
-            (BarrierType::DownOut, true, false) => cum_x2 - refl_y2,
-            (BarrierType::DownOut, false, true) => cum_x1 - cum_x2 + refl_y1 - refl_y2,
-            (BarrierType::DownOut, false, false) => T::zero(),
-
-            (BarrierType::UpOut, true, true) => T::zero(),
-            (BarrierType::UpOut, true, false) => cum_x1 - cum_x2 + refl_y1 - refl_y2,
-            (BarrierType::UpOut, false, true) => cum_x2 - refl_y2,
-            (BarrierType::UpOut, false, false) => cum_x1 - refl_y1,
-        };
-
-        Ok((k_scale * alpha).max_val(T::zero()))
+        cash * if is_ki { inside } else { outside }
     }
 }
 
@@ -2706,7 +2526,7 @@ impl AnalyticDoubleBarrierBinaryEngine {
         &self,
         spec: &DoubleBarrierBinarySpec<T>,
     ) -> Result<T, BarrierEngineError> {
-        TapeScope::rollback_on_err(|| self.price_scalar_inner(spec))
+        TapeScope::rollback_on_err(|| self.price_scalar_inner(spec).and_then(finite_price))
     }
 
     /// Price over [`DatedEquityMarket`] with optional delayed `payment` date (`expiry <= payment`).
@@ -2749,7 +2569,7 @@ impl AnalyticDoubleBarrierBinaryEngine {
                 vol: var.sqrt(),
                 expiry: T::one(),
             })?;
-            Ok(pv * df_delay)
+            finite_price(pv * df_delay)
         })
     }
 
@@ -2761,18 +2581,20 @@ impl AnalyticDoubleBarrierBinaryEngine {
             BinaryBarrierPayoff::CashOrNothing { cash } => cash,
             BinaryBarrierPayoff::AssetOrNothing => T::one(),
         };
-        if ![
-            spec.spot,
-            spec.barrier_lo,
-            spec.barrier_hi,
-            spec.rate,
-            spec.div_yield,
-            spec.vol,
-            spec.expiry,
-            cash_in,
-        ]
-        .iter()
-        .all(|v| v.all_lanes_finite())
+        if !self.required_convergence.is_finite()
+            || self.required_convergence <= 0.
+            || ![
+                spec.spot,
+                spec.barrier_lo,
+                spec.barrier_hi,
+                spec.rate,
+                spec.div_yield,
+                spec.vol,
+                spec.expiry,
+                cash_in,
+            ]
+            .iter()
+            .all(|v| v.all_lanes_finite())
             || spec.spot.val() <= 0.0
             || spec.barrier_lo.val() <= 0.0
             || spec.barrier_hi.val() <= spec.barrier_lo.val()
@@ -2787,7 +2609,6 @@ impl AnalyticDoubleBarrierBinaryEngine {
         let s = spec.spot;
         let l = spec.barrier_lo;
         let u = spec.barrier_hi;
-        let variance = spec.vol * spec.vol * spec.expiry;
         let df_r = (-spec.rate * spec.expiry).exp();
         let df_q = (-spec.div_yield * spec.expiry).exp();
 
@@ -2844,119 +2665,173 @@ impl AnalyticDoubleBarrierBinaryEngine {
             }
         }
 
-        let sigmaq = spec.vol * spec.vol;
-        let b = spec.rate - spec.div_yield;
-        let two_b_over_s2 = b * 2.0 / sigmaq;
-        let alpha = -(two_b_over_s2 - 1.0) * 0.5;
-        let beta = -(two_b_over_s2 - 1.0) * (two_b_over_s2 - 1.0) * 0.25 - spec.rate * 2.0 / sigmaq;
-        let z = (u / l).ln();
+        let width = spec.vol * spec.expiry.sqrt();
+        let rt = spec.rate * spec.expiry;
 
-        match spec.settlement {
+        // A wall beyond the representable tail can be removed entirely.
+        // Price the remaining one-touch before standardizing its log gap.
+        let (down, up) = (log_ratio(s, l), log_ratio(u, s));
+        let at_expiry = matches!(
+            spec.settlement,
             DoubleBarrierBinarySettlement::KnockOutAtExpiry
-            | DoubleBarrierBinarySettlement::KnockInAtExpiry => {
-                // Share-measure transformation handles AssetOrNothing at expiry with alpha_eff = alpha - 1!
-                let (alpha_eff, weight_lo, weight_hi, full_pv) = match spec.payoff_type {
-                    BinaryBarrierPayoff::CashOrNothing { cash } => (alpha, cash, cash, cash * df_r),
-                    BinaryBarrierPayoff::AssetOrNothing => (alpha - 1.0, l, u, s * df_q),
-                };
-                let lo_a = weight_lo * (s / l).pow(alpha);
-                let hi_a = weight_hi * (s / u).pow(alpha);
-                let common = T::from_f64(2.0 * PI_F64) / (z * z);
-                let log_s_l = (s / l).ln();
-
-                let mut tot = T::zero();
-                let mut last_term = T::zero();
-                for i in 1..self.max_iteration_expiry {
-                    let i_f = i as f64;
-                    let k_pi_z = T::from_f64(i_f * PI_F64) / z;
-                    let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-                    let term1 = (lo_a - hi_a * sign) / (alpha_eff * alpha_eff + k_pi_z * k_pi_z);
-                    let term2 = (k_pi_z * log_s_l).sin();
-                    let term3 = (-(k_pi_z * k_pi_z - beta) * variance * 0.5).exp();
-                    last_term = common * i_f * term1 * term2 * term3;
-                    tot += last_term;
+                | DoubleBarrierBinarySettlement::KnockInAtExpiry
+        );
+        let stock = at_expiry && matches!(spec.payoff_type, BinaryBarrierPayoff::AssetOrNothing);
+        let mu = (spec.rate - spec.div_yield) * spec.expiry
+            + width * width * if stock { 0.5 } else { -0.5 };
+        let tail = hit_tail(if stock {
+            (spec.div_yield * spec.expiry).val()
+        } else {
+            rt.val()
+        }) * width.val();
+        let lower_far = down.val() + mu.val().min(0.) > tail;
+        let upper_far = up.val() - mu.val().max(0.) > tail;
+        if lower_far || upper_far {
+            let variant = match spec.settlement {
+                DoubleBarrierBinarySettlement::KnockOutAtExpiry => {
+                    DigitalAmericanVariant::KnockOutAtExpiry
                 }
-                if last_term.val().abs() >= self.required_convergence {
-                    return Err(BarrierEngineError::SeriesDidNotConverge);
+                DoubleBarrierBinarySettlement::KnockInAtExpiry => {
+                    DigitalAmericanVariant::KnockInAtExpiry
                 }
-                let ko = tot.max_val(T::zero());
-                if spec.settlement == DoubleBarrierBinarySettlement::KnockOutAtExpiry {
-                    Ok(ko)
-                } else {
-                    Ok((full_pv - ko).max_val(T::zero()))
-                }
-            }
-            DoubleBarrierBinarySettlement::KikoAtHit => {
-                let cash_hit = match spec.payoff_type {
-                    BinaryBarrierPayoff::CashOrNothing { cash } => cash,
-                    BinaryBarrierPayoff::AssetOrNothing => l,
-                };
-                self.kiko_series(s, l, u, alpha, beta, variance, cash_hit)
-            }
-            DoubleBarrierBinarySettlement::KokiAtHit => {
-                let cash_hit = match spec.payoff_type {
-                    BinaryBarrierPayoff::CashOrNothing { cash } => cash,
-                    BinaryBarrierPayoff::AssetOrNothing => u,
-                };
-                // Matching line 142 of `analyticdoublebarrierbinaryengine.cpp`: swap `barrier_lo` and `barrier_hi`.
-                self.kiko_series(s, u, l, alpha, beta, variance, cash_hit)
-            }
-            DoubleBarrierBinarySettlement::OneTouchAtHit => {
-                let (c_lo, c_hi) = match spec.payoff_type {
-                    BinaryBarrierPayoff::CashOrNothing { cash } => (cash, cash),
-                    BinaryBarrierPayoff::AssetOrNothing => (l, u),
-                };
-                let kiko = self.kiko_series(s, l, u, alpha, beta, variance, c_lo)?;
-                let koki = self.kiko_series(s, u, l, alpha, beta, variance, c_hi)?;
-                Ok(kiko + koki)
-            }
+                DoubleBarrierBinarySettlement::KikoAtHit if lower_far => return Ok(T::zero()),
+                DoubleBarrierBinarySettlement::KokiAtHit if upper_far => return Ok(T::zero()),
+                _ => DigitalAmericanVariant::KnockInAtHit,
+            };
+            return Ok(live_touch(
+                &DigitalAmericanSpec {
+                    option_type: if lower_far {
+                        OptionType::Call
+                    } else {
+                        OptionType::Put
+                    },
+                    payoff: spec.payoff_type.digital(),
+                    variant,
+                    spot: s,
+                    strike: if lower_far { u } else { l },
+                    rate: spec.rate,
+                    div_yield: spec.div_yield,
+                    vol: spec.vol,
+                    expiry: spec.expiry,
+                },
+                width,
+            ));
         }
+        if at_expiry {
+            let corridor = Corridor::new(s, l, u, width);
+            let drift = (spec.rate - spec.div_yield) * spec.expiry / width - width * 0.5;
+            let (d, full) = match spec.payoff_type {
+                BinaryBarrierPayoff::CashOrNothing { cash } => (drift, cash * df_r),
+                BinaryBarrierPayoff::AssetOrNothing => (drift + width, s * df_q),
+            };
+            let (out, inside, last) =
+                corridor.terminal(d, None, self.max_iteration_expiry.saturating_sub(1));
+            if !last.is_finite() || last >= self.required_convergence {
+                return Err(BarrierEngineError::SeriesDidNotConverge);
+            }
+            let is_ki = spec.settlement == DoubleBarrierBinarySettlement::KnockInAtExpiry;
+            let small_is_in = inside.val() <= out.val();
+            let small = if small_is_in { inside } else { out };
+            let small = if small.val() < 0. { T::zero() } else { small };
+            return Ok(full
+                * if is_ki == small_is_in {
+                    small
+                } else {
+                    T::one() - small
+                });
+        }
+
+        let (low, high) = match spec.payoff_type {
+            BinaryBarrierPayoff::CashOrNothing { cash } => (cash, cash),
+            BinaryBarrierPayoff::AssetOrNothing => (l, u),
+        };
+        let exit = |distance: T, other: T, drift: T| {
+            self.first_exit(distance / width, other / width, drift / width, rt)
+        };
+        let mut value = T::zero();
+        if spec.settlement != DoubleBarrierBinarySettlement::KokiAtHit {
+            value += low * exit(down, up, -mu)?;
+        }
+        if spec.settlement != DoubleBarrierBinarySettlement::KikoAtHit {
+            value += high * exit(up, down, mu)?;
+        }
+        Ok(value)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn kiko_series<T: Real>(
+    /// Unit payment on first reaching the nearer coordinate origin before
+    /// the opposite wall. Drift is measured toward that paying boundary.
+    fn first_exit<T: Real>(
         &self,
-        spot: T,
-        b_in: T,
-        b_out: T,
-        alpha: T,
-        beta: T,
-        variance: T,
-        cash: T,
+        x: T,
+        opposite: T,
+        drift: T,
+        rt: T,
     ) -> Result<T, BarrierEngineError> {
-        let z = (b_out / b_in).ln();
-        let log_s_in = (spot / b_in).ln();
-        let mut tot = T::zero();
-        let mut last_term = T::zero();
-        let scale_outer = cash * (spot / b_in).pow(alpha);
-
-        for i in 1..self.max_iteration_kiko {
-            let i_f = i as f64;
-            let k_pi_z = T::from_f64(i_f * PI_F64) / z;
-            let k2 = k_pi_z * k_pi_z;
-            let factor = k2 - beta;
-            let half_var = variance * 0.5;
-            let fv_half = factor * half_var;
-            let one_m_exp_over_factor = if fv_half.val().abs() < 1e-6 {
-                half_var
-                    * (T::one()
-                        - fv_half
-                            * (T::from_f64(0.5)
-                                - fv_half
-                                    * (T::from_f64(1.0 / 6.0)
-                                        - fv_half * (T::from_f64(1.0 / 24.0) - fv_half / 120.0))))
+        let span = x + opposite;
+        let rad = drift * drift + rt * 2.;
+        let scaled_rad = rad.val() * span.val() * span.val();
+        let mut last = f64::INFINITY;
+        let mut value;
+        if span.val() < 1. && scaled_rad >= -1. {
+            // Sum the perpetuity exactly. Remove the post-expiry flux
+            // with an exponentially convergent sine expansion.
+            value = if scaled_rad <= 1. {
+                // sinh(sqrt(w))/sqrt(w), including the removable root.
+                let ratio = |w: T| {
+                    let mut p = T::one();
+                    for i in (1..=10).rev() {
+                        p = T::one() + w * p / ((2 * i) * (2 * i + 1)) as f64;
+                    }
+                    p
+                };
+                (drift * x).exp() * (opposite / span) * ratio(rad * opposite * opposite)
+                    / ratio(rad * span * span)
             } else {
-                -((-fv_half).exp_m1()) / factor
+                let lambda = rad.sqrt();
+                let exponent = if drift.val() > 0. {
+                    -rt * 2. / (drift + lambda)
+                } else {
+                    drift - lambda
+                };
+                (exponent * x).exp() * (-lambda * opposite * 2.).exp_m1()
+                    / (-lambda * span * 2.).exp_m1()
             };
-            let term1 = -T::one() + k2 * one_m_exp_over_factor;
-            let term2 = (k_pi_z * log_s_in).sin();
-            last_term = term1 * term2 * (2.0 / (i_f * PI_F64));
-            tot += last_term;
+            for i in 1..self.max_iteration_kiko {
+                let k = T::from_f64(i as f64 * PI_F64) / span;
+                if k.val() > 56. {
+                    last = 0.;
+                    break;
+                }
+                let factor = k * k + rad;
+                let term =
+                    (drift * x - factor * 0.5).exp() * (k * x).sin() * k * 2. / (span * factor);
+                value -= term;
+                last = term.val().abs();
+            }
+        } else {
+            // Differentiate the reflected transition density at the wall.
+            // Reweight one-sided hitting times with nonpositive exponents.
+            value = discounted_hit(x, drift, rt);
+            for i in 1..self.max_iteration_kiko {
+                let offset = span * i as f64;
+                let rem = span * (i - 1) as f64 + opposite;
+                let (toward, u, v) = if drift.val() >= 0. {
+                    (drift, -drift * offset * 2., -drift * rem * 2.)
+                } else {
+                    (-drift, drift * (offset + x) * 2., drift * offset * 2.)
+                };
+                let a = u.exp() * discounted_hit(offset * 2. + x, toward, rt);
+                let b = v.exp() * discounted_hit(rem * 2. + x, toward, rt);
+                value += a - b;
+                last = a.val().abs() + b.val().abs();
+                if last == 0. {
+                    break;
+                }
+            }
         }
-        if (last_term * scale_outer).val().abs() >= self.required_convergence {
+        if !last.is_finite() || last >= self.required_convergence {
             return Err(BarrierEngineError::SeriesDidNotConverge);
         }
-        tot += T::one() - log_s_in / z;
-        Ok((tot * scale_outer).max_val(T::zero()))
+        Ok(if value.val() < 0. { T::zero() } else { value })
     }
 }

@@ -617,3 +617,347 @@ fn ikonen_toivanen_lcp_achieves_second_order_temporal_convergence_and_bounds() {
         .price;
     assert!(c_am_q > c_eu_q + 0.1);
 }
+
+#[test]
+fn dominated_deterministic_exercise_kinks_do_not_reject_smooth_risk() {
+    use ql_ad::Dual2;
+    let c = Dual2::<1>::from_value;
+    let g = grid(21, 3, 3, 8);
+    let m = HhwDynamics {
+        spot: Dual2::variable(100., 0),
+        v0: c(0.),
+        kappa: c(1.5),
+        theta: c(0.),
+        vol_of_vol: c(0.),
+        rate_reversion: c(0.1),
+        rate_vol: c(0.),
+        rho_sv: c(0.),
+        rho_sr: c(0.),
+        rho_vr: c(0.),
+    };
+    for (is_call, r, q) in [(true, 0.1, 0.), (false, 0., 0.1)] {
+        let risk = FlatForwardCurve::new(Date::EPOCH, c(r));
+        let carry = FlatForwardCurve::new(Date::EPOCH, c(q));
+        for exercise in [American { from: 0. }, Bermudan(&[0.])] {
+            let o = HhwOption {
+                strike: c(100.),
+                expiry: 1.,
+                is_call,
+                exercise,
+                dividends: &[],
+            };
+            let v = price_hhw_option(&m, &g, &o, &risk, &carry).unwrap();
+            close(v.price.val, 100. * (1. - (-0.1f64).exp()), 1e-12);
+            close(v.price.d1[0], if is_call { 1. } else { -(-q).exp() }, 1e-12);
+            assert_eq!(v.price.d2[0][0], 0.);
+            let kink = HhwOption {
+                is_call: !is_call,
+                ..o
+            };
+            assert!(matches!(
+                price_hhw_option(&m, &g, &kink, &risk, &carry),
+                Err(PdeError::InvalidParameters(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn hhw_collapsed_ignores_target_variance_at_zero_reversion_even_for_active_kappa() {
+    use ql_ad::Dual;
+    let c = Dual::<1>::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let g = grid(51, 3, 3, 16);
+    let price = |theta| {
+        let m = HhwDynamics {
+            spot: c(100.),
+            v0: c(0.04),
+            theta: c(theta),
+            kappa: Dual::variable(0., 0),
+            vol_of_vol: c(0.),
+            rate_reversion: c(0.1),
+            rate_vol: c(0.),
+            rho_sv: c(0.),
+            rho_sr: c(0.),
+            rho_vr: c(0.),
+        };
+        let o = HhwOption {
+            strike: c(100.),
+            expiry: 1.,
+            is_call: true,
+            exercise: European,
+            dividends: &[],
+        };
+        price_hhw_option(&m, &g, &o, &curve, &curve).unwrap().price
+    };
+    let ordinary = price(0.08);
+    let remote = price(1e15);
+    assert_eq!(ordinary.val, remote.val);
+    close(ordinary.d[0] / 0.04, remote.d[0] / (1e15 - 0.04), 1e-10);
+}
+
+#[test]
+fn valuation_cash_reads_the_ex_state_before_comparing_cum_exercise() {
+    use ql_pde::{HhwFdValue, price_hhw_controlled_option};
+    let (r, q) = curves();
+    let cfg = grid(41, 15, 9, 30);
+    let m = HhwDynamics {
+        vol_of_vol: 0.,
+        rate_vol: 0.,
+        ..market()
+    };
+    let df = (-0.05_f64).exp();
+    for amount in [100., 101., 110.] {
+        let cash = [cash(0., amount)];
+        for (is_call, strike, exercise, expected, slope) in [
+            (true, 115., European, 0., 0.),
+            (false, 115., European, 115. * df, -0.5),
+            (false, 115., Bermudan(&[0.]), 115. * df, -0.5),
+            (false, 115., American { from: 0. }, 115., -0.5),
+            (true, 85., Bermudan(&[0.]), 15., 1.),
+            (true, 85., American { from: 0. }, 15., 1.),
+        ] {
+            let o = HhwOption {
+                is_call,
+                strike,
+                exercise,
+                dividends: &cash,
+                ..terms()
+            };
+            let v = price_hhw_controlled_option(&m, &cfg, &o, &r, &q).unwrap();
+            let kink = !is_call && amount == m.spot;
+            let delta = if is_call || kink { slope } else { 0. };
+            for (p, d, g) in [
+                (v.raw.price, v.raw.delta, v.raw.gamma),
+                (v.price, v.greeks.delta, v.greeks.gamma),
+            ] {
+                close(p, expected, 1e-12);
+                close(d, delta, 1e-12);
+                if kink {
+                    assert!(g.is_nan());
+                } else {
+                    assert_eq!(g, 0.);
+                }
+            }
+            assert!(v.raw.theta.is_none());
+            assert_eq!(v.correction, 0.);
+        }
+    }
+
+    // A put on worthless shares is an exercisable cash claim. With
+    // zero continuous yield the discounted stock is a martingale at
+    // each stopping time, so the one-sided slopes are zero and -1.
+    for exercise in [Bermudan(&[0.1]), American { from: 0.1 }] {
+        let cash = [cash(0., 100.)];
+        let o = HhwOption {
+            is_call: false,
+            exercise,
+            dividends: &cash,
+            ..terms()
+        };
+        let [a, b] = [market().vol_of_vol, 0.].map(|vol_of_vol| {
+            let m = HhwDynamics {
+                vol_of_vol,
+                ..market()
+            };
+            price_hhw_option(&m, &cfg, &o, &r, &q).unwrap()
+        });
+        assert_eq!(a.price, b.price);
+        assert!(a.price > o.strike * df);
+        close(a.delta, -0.5, 1e-5);
+        assert!(a.gamma.is_nan());
+    }
+
+    // All future claims and the stochastic state match an ex-dividend quotation.
+    for exercise in [European, American { from: 0. }, Bermudan(&[0.3])] {
+        let remaining = [cash(0.55, 3.)];
+        let all = [cash(0., 7.), remaining[0]];
+        let cum = HhwOption {
+            strike: 105.,
+            dividends: &all,
+            exercise,
+            ..terms()
+        };
+        let ex = HhwOption {
+            dividends: &remaining,
+            ..cum
+        };
+        let a = price_hhw_controlled_option(&market(), &cfg, &cum, &r, &q).unwrap();
+        let b = price_hhw_controlled_option(
+            &HhwDynamics {
+                spot: 93.,
+                ..market()
+            },
+            &cfg,
+            &ex,
+            &r,
+            &q,
+        )
+        .unwrap();
+        assert!(a.raw.theta.is_none());
+        assert_eq!(
+            HhwFdValue {
+                theta: None,
+                ..b.raw
+            },
+            a.raw
+        );
+        assert_eq!(a.price, b.price);
+        assert_eq!(a.greeks, b.greeks);
+    }
+}
+
+#[test]
+fn live_valuation_cash_matches_the_negative_ex_spot_sensitivity() {
+    use ql_ad::Dual2;
+    let c = Dual2::<2>::from_value;
+    let cfg = grid(61, 1, 1, 24);
+    let market = HhwDynamics {
+        spot: Dual2::variable(100., 0),
+        v0: c(0.04),
+        kappa: c(1.5),
+        theta: c(0.04),
+        vol_of_vol: c(0.),
+        rate_reversion: c(0.1),
+        rate_vol: c(0.),
+        rho_sv: c(0.),
+        rho_sr: c(0.),
+        rho_vr: c(0.),
+    };
+    let risk = FlatForwardCurve::new(Date::EPOCH, c(0.05));
+    let carry = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    for d in [0., 7., 35., 101.] {
+        let cash = [HhwCashDividend {
+            time: 0.,
+            amount: Dual2::variable(d, 1),
+        }];
+        let opt = HhwOption {
+            strike: c(95.),
+            expiry: 1.,
+            is_call: false,
+            exercise: European,
+            dividends: &cash,
+        };
+        let v = price_hhw_option(&market, &cfg, &opt, &risk, &carry).unwrap();
+        close(v.price.d1[0], v.delta.val, 1e-12);
+        close(v.price.d1[1], -v.delta.val, 1e-12);
+        close(v.price.d2[0][0], v.gamma.val, 1e-12);
+        close(v.price.d2[0][1], -v.gamma.val, 1e-12);
+        close(v.price.d2[1][1], v.gamma.val, 1e-12);
+    }
+}
+
+#[test]
+fn zero_cash_quote_preserves_the_price_and_one_sided_event_risk() {
+    use ql_ad::Dual;
+    let c = Dual::<1>::from_value;
+    let g = grid(41, 1, 1, 24);
+    let m = HhwDynamics {
+        spot: c(100.),
+        v0: c(0.04),
+        theta: c(0.04),
+        kappa: c(1.5),
+        vol_of_vol: c(0.),
+        rate_vol: c(0.),
+        rate_reversion: c(0.1),
+        rho_sv: c(0.),
+        rho_sr: c(0.),
+        rho_vr: c(0.),
+    };
+    let (r, q) = (
+        FlatForwardCurve::new(Date::EPOCH, c(0.05)),
+        FlatForwardCurve::new(Date::EPOCH, c(0.)),
+    );
+    for remaining in [0.01, 0.045, 2.] {
+        let quote = |amount| {
+            let cash = [
+                HhwCashDividend {
+                    time: 0.133,
+                    amount,
+                },
+                HhwCashDividend {
+                    time: 0.55,
+                    amount: c(remaining),
+                },
+            ];
+            let o = HhwOption {
+                strike: c(100.),
+                expiry: 1.,
+                is_call: true,
+                exercise: European,
+                dividends: &cash,
+            };
+            price_hhw_option(&m, &g, &o, &r, &q).unwrap().price
+        };
+        let ad = quote(Dual::variable(0., 0));
+        let p = quote(c(0.)).val;
+        assert_eq!(p, ad.val);
+        let h = 1e-5;
+        let fd = (4. * quote(c(h)).val - quote(c(2. * h)).val - 3. * p) / (2. * h);
+        close(ad.d[0], fd, 2e-5);
+        // The small-cash mesh correction must itself be smooth when
+        // another future payment is near the spatial error scale.
+        let scale = m.spot.val / (g.nx as f64).powi(2);
+        let d = 0.25 * scale;
+        let h = 1e-6;
+        let fd = (quote(c(d + h)).val - quote(c(d - h)).val) / (2. * h);
+        close(quote(Dual::variable(d, 0)).d[0], fd, 2e-5);
+    }
+    for (time, exercise, is_call) in [
+        (0., Bermudan(&[0.]), true),
+        (0.133, European, true),
+        (0.5, American { from: 0. }, false),
+        (1., American { from: 0. }, true),
+        (1., American { from: 0. }, false),
+    ] {
+        let price = |amount| {
+            let cash = [HhwCashDividend { time, amount }];
+            let o = HhwOption {
+                strike: c(100.),
+                expiry: 1.,
+                is_call,
+                exercise,
+                dividends: &cash,
+            };
+            price_hhw_option(&m, &g, &o, &r, &q).unwrap().price
+        };
+        let ad = price(Dual::variable(0., 0));
+        let p = price(c(0.)).val;
+        assert_eq!(p, ad.val);
+        if time > 0. {
+            // With a future cash amount the mesh is fixed across these bumps.
+            let h = 1e-5;
+            let fd = (4. * price(c(h)).val - price(c(2. * h)).val - 3. * p) / (2. * h);
+            close(ad.d[0], fd, 2e-5);
+        }
+        if is_call && time == 1. {
+            // Terminal cum exercise dominates the ex-dividend payoff.
+            assert_eq!(ad.d[0], 0.);
+            assert_eq!(price(c(15.)).val, p);
+        }
+    }
+}
+
+#[test]
+fn a_terminal_cash_dividend_matches_two_vanilla_payoffs() {
+    let (r, q) = curves();
+    let g = grid(401, 1, 1, 128);
+    let m = HhwDynamics {
+        vol_of_vol: 0.,
+        rate_vol: 0.,
+        ..market()
+    };
+    let cash = [cash(1., 90.)];
+    for is_call in [true, false] {
+        let black = |k| ql_vol::black_scholes_price(m.spot, k, 0.2, 1., 0.05, 0., is_call);
+        let reference = black(105.) - if is_call { 0. } else { black(90.) };
+        let o = HhwOption {
+            strike: 15.,
+            is_call,
+            dividends: &cash,
+            ..terms()
+        };
+        let v = price_hhw_option(&m, &g, &o, &r, &q).unwrap();
+        close(v.price, reference, 0.002);
+    }
+}

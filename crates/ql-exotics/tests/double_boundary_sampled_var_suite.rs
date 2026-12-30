@@ -582,6 +582,334 @@ fn build_sampled_schedule(start_day: i32, end_day: i32, m: usize) -> Vec<Date> {
         .collect()
 }
 
+const PTD_INPUT: [f64; 13] = [
+    0.04, 1.5, 0.04, 0.45, -0.65, 1.6, 0.05, 0.40, -0.6, 1.7, 0.045, 0.43, -0.55,
+];
+
+fn ptd_ctmc<T: Real>(
+    x: [T; 13],
+    cfg: CtmcSampledHestonConfig,
+    budget: usize,
+    vol: bool,
+) -> Result<T, NonlinearVarianceError> {
+    ptd_ctmc_with_grid(x, cfg, budget, vol, vec![0., 1. / 3., 2. / 3., 1.])
+}
+
+fn ptd_ctmc_with_grid<T: Real>(
+    x: [T; 13],
+    cfg: CtmcSampledHestonConfig,
+    budget: usize,
+    vol: bool,
+    knots: Vec<f64>,
+) -> Result<T, NonlinearVarianceError> {
+    let dc = DayCounter::Act360;
+    let origin = d_offset(0);
+    let flat = flat_curve(origin, &dc, T::zero());
+    let (params, _) = x[1..].as_chunks::<4>();
+    let pieces = params
+        .iter()
+        .map(|&[kappa, theta, sigma_v, rho]| PtdHestonPiece {
+            kappa,
+            theta,
+            sigma_v,
+            rho,
+        })
+        .collect();
+    let model = PiecewiseTimeDependentHestonModel::new(x[0], knots, pieces);
+    let market = VarianceSwapMarket {
+        spot: Some(T::from_f64(100.)),
+        history: VarianceHistory::None,
+        todays_close: VarianceTodayClose::SpotIfUnpublished,
+        dynamics: Some(VarianceDynamics::Heston {
+            model: &model,
+            origin,
+            clock: &dc,
+            observed_variance: Some(x[0]),
+        }),
+        financing: Some(&flat),
+        dividend_yield: Some(&flat),
+    };
+    let swap = DatedVarianceSwap::new(
+        make_index(),
+        VarianceObservations::Sampled(build_sampled_schedule(0, 360, 3)),
+        d_offset(360),
+        VarianceAnnualization::ReturnsPerYear(3.),
+        T::from_f64(0.04),
+        T::one(),
+    )?;
+    let payoff = if vol {
+        RealizedVariancePayoff::VolatilitySwap {
+            strike_vol: T::from_f64(0.2),
+            signed_notional_per_decimal_vol: T::one(),
+        }
+    } else {
+        RealizedVariancePayoff::Cap {
+            level: T::from_f64(0.045),
+        }
+    };
+    let out = swap.price_nonlinear_ctmc(
+        origin,
+        SwapValuationDates::at(origin),
+        &flat,
+        &market,
+        payoff,
+        VarianceTransformOptions {
+            max_evaluations: budget,
+            ..Default::default()
+        },
+        cfg,
+    )?;
+    Ok(out.npv)
+}
+
+#[test]
+fn ctmc_invalid_dimensions_and_work_limits_return_errors_without_recording() {
+    let cfg = CtmcSampledHestonConfig {
+        grid_states: 12,
+        ..Default::default()
+    };
+    for bad in [
+        CtmcSampledHestonConfig {
+            grid_states: usize::MAX,
+            ..cfg
+        },
+        CtmcSampledHestonConfig {
+            euler_order: usize::MAX,
+            ..cfg
+        },
+        CtmcSampledHestonConfig {
+            euler_terms: 1075,
+            ..cfg
+        },
+    ] {
+        assert!(matches!(
+            ptd_ctmc(PTD_INPUT, bad, 64, false),
+            Err(NonlinearVarianceError::Terms)
+        ));
+    }
+    let _guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| PTD_INPUT.map(|v| t.input(v)));
+    let before = TapeScope::with_active(|t| t.len());
+    for vol in [true, false] {
+        assert!(matches!(
+            ptd_ctmc(x, cfg, 1, vol),
+            Err(NonlinearVarianceError::WorkLimit)
+        ));
+        assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    }
+}
+
+#[test]
+fn ctmc_hessian_scopes_zero_vol_of_vol_to_live_model_intervals() {
+    let cfg = CtmcSampledHestonConfig {
+        grid_states: 12,
+        ..Default::default()
+    };
+    let mut x = PTD_INPUT;
+    x[11] = 0.;
+    for vol in [true, false] {
+        let grid = vec![0., 0.5, 1., 1.5];
+        let expected = ptd_ctmc_with_grid(x, cfg, 64, vol, grid.clone()).unwrap();
+        let guard = TapeScope::guard_with_hessian();
+        let mut vars = x.map(TapeVar::from_f64);
+        vars[11] = TapeScope::with_active(|t| t.input(0.));
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(matches!(
+            ptd_ctmc(vars, cfg, 64, vol),
+            Err(NonlinearVarianceError::BoundaryRisk)
+        ));
+        assert_eq!(before, TapeScope::with_active(|t| t.len()));
+        let value = ptd_ctmc_with_grid(vars, cfg, 64, vol, grid).unwrap();
+        let (pv, grad, hess) = guard
+            .stop()
+            .unwrap()
+            .value_grad_and_hessian(&value, &[vars[11]]);
+        assert!((pv - expected).abs() < 1e-10);
+        assert_eq!(grad[0], 0.);
+        assert_eq!(hess[0][0], 0.);
+    }
+}
+
+#[test]
+fn ctmc_cross_block_hessian_matches_direct_mixed_derivatives() {
+    let cfg = CtmcSampledHestonConfig {
+        grid_states: 12,
+        ..Default::default()
+    };
+    let mut x = PTD_INPUT.map(Dual2::<2>::from_value);
+    x[0] = Dual2::variable(PTD_INPUT[0], 0);
+    x[12] = Dual2::variable(PTD_INPUT[12], 1);
+    for vol in [true, false] {
+        let expected = ptd_ctmc(x, cfg, 64, vol).unwrap();
+        let guard = TapeScope::guard_with_hessian();
+        let vars = TapeScope::with_active(|t| PTD_INPUT.map(|v| t.input(v)));
+        let value = ptd_ctmc(vars, cfg, 64, vol).unwrap();
+        let (pv, grad, hess) = guard
+            .stop()
+            .unwrap()
+            .value_grad_and_hessian(&value, &[vars[0], vars[12]]);
+        assert!((pv - expected.val).abs() < 1e-10);
+        assert!((grad[1] - expected.d1[1]).abs() < 1e-9);
+        assert!(expected.d2[0][1].abs() > 1e-8);
+        assert!((hess[0][1] - expected.d2[0][1]).abs() < 1e-8);
+    }
+}
+
+fn ctmc_price<T: Real>(
+    k: T,
+    n: i32,
+    params: [f64; 5],
+    payoff: RealizedVariancePayoff<T>,
+    cfg: Option<CtmcSampledHestonConfig>,
+    budget: usize,
+) -> Result<ql_exotics::DatedNonlinearVarianceValue<T>, NonlinearVarianceError> {
+    let dc = DayCounter::Act365Fixed;
+    let origin = d_offset(0);
+    let z = flat_curve(origin, &dc, T::zero());
+    let [v, kappa, theta, xi, rho] = params.map(T::from_f64);
+    let model = make_heston(v, kappa, theta, xi, rho);
+    let market = VarianceSwapMarket {
+        spot: Some(T::from_f64(100.)),
+        history: VarianceHistory::None,
+        todays_close: VarianceTodayClose::SpotIfUnpublished,
+        dynamics: Some(VarianceDynamics::Heston {
+            model: &model,
+            origin,
+            clock: &dc,
+            observed_variance: Some(v),
+        }),
+        financing: Some(&z),
+        dividend_yield: Some(&z),
+    };
+    let trade = DatedVarianceSwap::new(
+        make_index(),
+        VarianceObservations::Sampled((0..=n).map(|i| d_offset(365 * i / n)).collect()),
+        d_offset(365),
+        VarianceAnnualization::ReturnsPerYear(n as f64),
+        k,
+        T::one(),
+    )
+    .unwrap();
+    let dates = SwapValuationDates::at(origin);
+    let opt = VarianceTransformOptions {
+        max_evaluations: budget,
+        ..Default::default()
+    };
+    if let Some(cfg) = cfg {
+        trade.price_nonlinear_ctmc(origin, dates, &z, &market, payoff, opt, cfg)
+    } else {
+        trade.price_nonlinear(origin, dates, &z, &market, payoff, opt)
+    }
+}
+
+#[test]
+fn ctmc_refines_a_negative_wing_only_with_available_automatic_budget() {
+    let params = [0.004, 0.05, 0.04, 0.005, -0.9];
+    let level = 5. * 0.004886036232898882;
+    let quote = |cfg, budget| {
+        ctmc_price(
+            level,
+            20,
+            params,
+            RealizedVariancePayoff::Cap { level },
+            cfg,
+            budget,
+        )
+    };
+    assert!(matches!(
+        quote(Some(Default::default()), 107),
+        Err(NonlinearVarianceError::Numerical)
+    ));
+    let cap = quote(None, 107).unwrap();
+    let reference = quote(
+        Some(CtmcSampledHestonConfig {
+            euler_order: 60,
+            euler_terms: 36,
+            ..Default::default()
+        }),
+        128,
+    )
+    .unwrap();
+    assert_eq!(cap.evaluations, 45 + 62);
+    assert!(reference.npv > 2e-11 && (cap.npv - reference.npv).abs() < 1e-14);
+
+    let _guard = TapeScope::guard();
+    let k = TapeScope::with_active(|t| t.variable(level));
+    let before = TapeScope::with_active(|t| t.len());
+    let eval = |budget| {
+        ctmc_price(
+            k,
+            20,
+            params,
+            RealizedVariancePayoff::Cap { level: k },
+            None,
+            budget,
+        )
+    };
+    assert!(matches!(eval(106), Err(NonlinearVarianceError::WorkLimit)));
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+    let tape = eval(107).unwrap();
+    assert_eq!(tape.evaluations, cap.evaluations);
+    assert!((tape.npv.val() - cap.npv).abs() < 1e-14);
+    let slope = TapeScope::gradient_from(tape.npv).get(k.idx as usize);
+    assert!((-1.0..0.0).contains(&slope));
+}
+
+#[test]
+fn ctmc_cap_and_floored_at_strike_swap_agree_far_into_the_wing() {
+    // max(X,K)-K = (X-K)+ even if K-E[X] rounds to K.
+    fn rates<T: Real>(k: T) -> [T; 3] {
+        let cfg = CtmcSampledHestonConfig {
+            grid_states: 12,
+            ..Default::default()
+        };
+        let eval =
+            |payoff| ctmc_price(k, 3, [0.04, 1.5, 0.04, 0.5, -0.7], payoff, Some(cfg), 64).unwrap();
+        let cap = eval(RealizedVariancePayoff::Cap { level: k });
+        let floored = eval(RealizedVariancePayoff::CappedFlooredSwap {
+            floor: Some(k),
+            cap: None,
+        });
+        assert!(floored.floor_rate.unwrap().val() <= k.val());
+        [cap.fair_variance.unwrap(), cap.npv, floored.npv]
+    }
+
+    let m = rates(0.04)[0];
+    let mut previous = m;
+    for level in [0.01, m, 2. * m, 100. * m, 1e3 * m, 1e12 * m, 1e100] {
+        let [_, cap, swap] = rates(level);
+        assert!(
+            (0. ..=previous + 1e-10).contains(&cap),
+            "{level}: {cap} after {previous}"
+        );
+        assert!((cap - swap).abs() < 1e-14, "{level}: {cap} vs {swap}");
+        if level >= 1e12 * m {
+            assert_eq!(cap, 0.);
+        } else if level >= 1e3 * m {
+            assert!(cap < 1e-10, "{level}: {cap}");
+        }
+        previous = cap;
+    }
+    let h = m * 1e-4;
+    let fd = (rates(m + h)[1] - rates(m - h)[1]) / (2. * h);
+    for level in [m, 1e12 * m] {
+        let expected = rates(Dual::<1>::variable(level, 0))[1];
+        let _guard = TapeScope::guard();
+        let k = TapeScope::with_active(|t| t.variable(level));
+        let [_, cap, swap] = rates(k);
+        for value in [cap, swap] {
+            let slope = TapeScope::gradient_from(value).get(k.idx as usize);
+            assert!((value.val() - expected.val).abs() < 1e-12);
+            assert!((slope - expected.d[0]).abs() < 1e-10);
+            if level == m {
+                assert!((slope - fd).abs() < 1e-6);
+            } else {
+                assert!(slope.abs() < 1e-16);
+            }
+        }
+    }
+}
+
 #[test]
 fn ctmc_sampled_heston_cross_validates_m2_and_converges_to_continuous_cir() {
     use RealizedVariancePayoff::*;
@@ -858,94 +1186,65 @@ fn ctmc_sampled_heston_cross_validates_m2_and_converges_to_continuous_cir() {
     );
 }
 
+// v0, kappa, theta, sigma_v, rho, cap level
+const MONTHLY_INPUTS: [f64; 6] = [0.04, 1.5, 0.04, 0.45, -0.65, 0.045];
+
+fn monthly_rate<T: Real>(x: &[T], cap_level: Option<T>) -> Result<T, NonlinearVarianceError> {
+    let origin = d_offset(0);
+    let dc = DayCounter::Act360;
+    let disc = flat_curve(origin, &dc, T::from_f64(0.02));
+    let div = flat_curve(origin, &dc, T::zero());
+    let heston = make_heston(x[0], x[1], x[2], x[3], x[4]);
+    let market = VarianceSwapMarket {
+        spot: Some(T::from_f64(100.)),
+        history: VarianceHistory::None,
+        todays_close: VarianceTodayClose::SpotIfUnpublished,
+        dynamics: Some(VarianceDynamics::Heston {
+            model: &heston,
+            origin,
+            clock: &dc,
+            observed_variance: Some(x[0]),
+        }),
+        financing: Some(&disc),
+        dividend_yield: Some(&div),
+    };
+    let swap = DatedVarianceSwap::new(
+        make_index(),
+        VarianceObservations::Sampled(build_sampled_schedule(0, 360, 12)),
+        d_offset(360),
+        VarianceAnnualization::ReturnsPerYear(12.),
+        T::from_f64(0.04),
+        T::from_f64(10_000.),
+    )?;
+    let payoff = match cap_level {
+        Some(level) => RealizedVariancePayoff::Cap { level },
+        None => RealizedVariancePayoff::VolatilitySwap {
+            strike_vol: T::from_f64(0.2),
+            signed_notional_per_decimal_vol: T::from_f64(1_000.),
+        },
+    };
+    let v = swap.price_nonlinear(
+        origin,
+        SwapValuationDates::at(origin),
+        &disc,
+        &market,
+        payoff,
+        Default::default(),
+    )?;
+    Ok(if cap_level.is_some() {
+        v.cap_rate.unwrap()
+    } else {
+        v.fair_volatility.unwrap()
+    })
+}
+
 #[test]
 fn ctmc_sampled_heston_dual_and_tapevar_ad_vs_central_fd() {
-    use RealizedVariancePayoff::*;
-    let dc = DayCounter::Act360;
-    let origin = d_offset(0);
-    let idx = make_index();
-    let sched = build_sampled_schedule(0, 360, 12);
-    let pay = d_offset(360);
-    let dates = SwapValuationDates::at(origin);
-    let opts = VarianceTransformOptions::default();
-
-    // Parameters: [v0, kappa, theta, sigma_v, rho, strike_level]
-    let x0 = [0.04, 1.5, 0.04, 0.45, -0.65, 0.045];
+    let x0 = MONTHLY_INPUTS;
     let steps = [1e-4, 1e-3, 1e-4, 1e-3, 1e-3, 1e-4];
 
-    let eval_cap = |x: [f64; 6]| -> f64 {
-        let disc = flat_curve(origin, &dc, 0.02);
-        let div = flat_curve(origin, &dc, 0.0);
-        let heston = make_heston(x[0], x[1], x[2], x[3], x[4]);
-        let mkt = VarianceSwapMarket {
-            spot: Some(100.0),
-            history: VarianceHistory::None,
-            todays_close: VarianceTodayClose::SpotIfUnpublished,
-            dynamics: Some(VarianceDynamics::Heston {
-                model: &heston,
-                origin,
-                clock: &dc,
-                observed_variance: Some(x[0]),
-            }),
-            financing: Some(&disc),
-            dividend_yield: Some(&div),
-        };
-        let swap = DatedVarianceSwap::new(
-            idx.clone(),
-            VarianceObservations::Sampled(sched.clone()),
-            pay,
-            VarianceAnnualization::ReturnsPerYear(12.0),
-            0.04,
-            10_000.0,
-        )
-        .unwrap();
-        swap.price_nonlinear(origin, dates, &disc, &mkt, Cap { level: x[5] }, opts)
-            .unwrap()
-            .cap_rate
-            .unwrap()
-    };
-
-    let eval_vol = |x: [f64; 5]| -> f64 {
-        let disc = flat_curve(origin, &dc, 0.02);
-        let div = flat_curve(origin, &dc, 0.0);
-        let heston = make_heston(x[0], x[1], x[2], x[3], x[4]);
-        let mkt = VarianceSwapMarket {
-            spot: Some(100.0),
-            history: VarianceHistory::None,
-            todays_close: VarianceTodayClose::SpotIfUnpublished,
-            dynamics: Some(VarianceDynamics::Heston {
-                model: &heston,
-                origin,
-                clock: &dc,
-                observed_variance: Some(x[0]),
-            }),
-            financing: Some(&disc),
-            dividend_yield: Some(&div),
-        };
-        let swap = DatedVarianceSwap::new(
-            idx.clone(),
-            VarianceObservations::Sampled(sched.clone()),
-            pay,
-            VarianceAnnualization::ReturnsPerYear(12.0),
-            0.04,
-            10_000.0,
-        )
-        .unwrap();
-        swap.price_nonlinear(
-            origin,
-            dates,
-            &disc,
-            &mkt,
-            VolatilitySwap {
-                strike_vol: 0.2,
-                signed_notional_per_decimal_vol: 1_000.0,
-            },
-            opts,
-        )
-        .unwrap()
-        .fair_volatility
-        .unwrap()
-    };
+    let eval_cap = |x: [f64; 6]| monthly_rate(&x, Some(x[5])).unwrap();
+    let eval_vol = |x: [f64; 5]| monthly_rate(&x, None).unwrap();
 
     // Cap FD vs Dual<6> vs TapeVar
     let mut fd_cap = [0.0; 6];
@@ -956,51 +1255,8 @@ fn ctmc_sampled_heston_dual_and_tapevar_ad_vs_central_fd() {
         fd_cap[i] = (eval_cap(xp) - eval_cap(xm)) / (2.0 * steps[i]);
     }
     let xd: [Dual<6>; 6] = std::array::from_fn(|i| Dual::<6>::variable(x0[i], i));
-    let disc_d = flat_curve(origin, &dc, Dual::<6>::from_f64(0.02));
-    let div_d = flat_curve(origin, &dc, Dual::<6>::zero());
-    let heston_d = make_heston(xd[0], xd[1], xd[2], xd[3], xd[4]);
-    let mkt_d = VarianceSwapMarket {
-        spot: Some(Dual::<6>::from_f64(100.0)),
-        history: VarianceHistory::None,
-        todays_close: VarianceTodayClose::SpotIfUnpublished,
-        dynamics: Some(VarianceDynamics::Heston {
-            model: &heston_d,
-            origin,
-            clock: &dc,
-            observed_variance: Some(xd[0]),
-        }),
-        financing: Some(&disc_d),
-        dividend_yield: Some(&div_d),
-    };
-    let swap_d = DatedVarianceSwap::new(
-        idx.clone(),
-        VarianceObservations::Sampled(sched.clone()),
-        pay,
-        VarianceAnnualization::ReturnsPerYear(12.0),
-        Dual::<6>::from_f64(0.04),
-        Dual::<6>::from_f64(10_000.0),
-    )
-    .unwrap();
-    let cap_d = swap_d
-        .price_nonlinear(origin, dates, &disc_d, &mkt_d, Cap { level: xd[5] }, opts)
-        .unwrap()
-        .cap_rate
-        .unwrap();
-    let vol_d = swap_d
-        .price_nonlinear(
-            origin,
-            dates,
-            &disc_d,
-            &mkt_d,
-            VolatilitySwap {
-                strike_vol: Dual::<6>::from_f64(0.2),
-                signed_notional_per_decimal_vol: Dual::<6>::from_f64(1_000.0),
-            },
-            opts,
-        )
-        .unwrap()
-        .fair_volatility
-        .unwrap();
+    let cap_d = monthly_rate(&xd, Some(xd[5])).unwrap();
+    let vol_d = monthly_rate(&xd, None).unwrap();
 
     for i in 0..6 {
         let tol = 5e-4 * (1.0 + fd_cap[i].abs());
@@ -1030,36 +1286,7 @@ fn ctmc_sampled_heston_dual_and_tapevar_ad_vs_central_fd() {
     let _guard = TapeScope::guard();
     let tv: [TapeVar<f64>; 6] =
         TapeScope::with_active(|t| std::array::from_fn(|i| t.variable(x0[i])));
-    let disc_t = flat_curve(origin, &dc, TapeVar::from_f64(0.02));
-    let div_t = flat_curve(origin, &dc, TapeVar::zero());
-    let heston_t = make_heston(tv[0], tv[1], tv[2], tv[3], tv[4]);
-    let mkt_t = VarianceSwapMarket {
-        spot: Some(TapeVar::from_f64(100.0)),
-        history: VarianceHistory::None,
-        todays_close: VarianceTodayClose::SpotIfUnpublished,
-        dynamics: Some(VarianceDynamics::Heston {
-            model: &heston_t,
-            origin,
-            clock: &dc,
-            observed_variance: Some(tv[0]),
-        }),
-        financing: Some(&disc_t),
-        dividend_yield: Some(&div_t),
-    };
-    let swap_t = DatedVarianceSwap::new(
-        idx,
-        VarianceObservations::Sampled(sched),
-        pay,
-        VarianceAnnualization::ReturnsPerYear(12.0),
-        TapeVar::from_f64(0.04),
-        TapeVar::from_f64(10_000.0),
-    )
-    .unwrap();
-    let cap_t = swap_t
-        .price_nonlinear(origin, dates, &disc_t, &mkt_t, Cap { level: tv[5] }, opts)
-        .unwrap()
-        .cap_rate
-        .unwrap();
+    let cap_t = monthly_rate(&tv, Some(tv[5])).unwrap();
     let grad_cap = TapeScope::gradient_from(cap_t);
     for i in 0..6 {
         let g_i = grad_cap.get(tv[i].idx as usize);
@@ -1069,21 +1296,7 @@ fn ctmc_sampled_heston_dual_and_tapevar_ad_vs_central_fd() {
             cap_d.d[i]
         );
     }
-    let vol_t = swap_t
-        .price_nonlinear(
-            origin,
-            dates,
-            &disc_t,
-            &mkt_t,
-            VolatilitySwap {
-                strike_vol: TapeVar::from_f64(0.2),
-                signed_notional_per_decimal_vol: TapeVar::from_f64(1_000.0),
-            },
-            opts,
-        )
-        .unwrap()
-        .fair_volatility
-        .unwrap();
+    let vol_t = monthly_rate(&tv, None).unwrap();
     let grad_vol = TapeScope::gradient_from(vol_t);
     for i in 0..5 {
         let g_i = grad_vol.get(tv[i].idx as usize);
@@ -1096,18 +1309,7 @@ fn ctmc_sampled_heston_dual_and_tapevar_ad_vs_central_fd() {
 
     // Rollback on error leaves active tape length unchanged.
     let len_before = TapeScope::with_active(|t| t.len());
-    let err = swap_t
-        .price_nonlinear(
-            origin,
-            dates,
-            &disc_t,
-            &mkt_t,
-            Cap {
-                level: TapeVar::from_f64(-0.01),
-            },
-            opts,
-        )
-        .unwrap_err();
+    let err = monthly_rate(&tv, Some(TapeVar::from_f64(-0.01))).unwrap_err();
     assert!(matches!(err, NonlinearVarianceError::Terms));
     assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
 }
@@ -1545,72 +1747,12 @@ fn ctmc_sampled_heston_small_sigmav_nonstationary_and_near_zero_variance() {
 
 #[test]
 fn ctmc_sampled_heston_tapevar_hessian_matches_dual2_fast() {
-    use RealizedVariancePayoff::*;
-    let dc = DayCounter::Act360;
-    let origin = d_offset(0);
-    let idx = make_index();
-    let sched = build_sampled_schedule(0, 360, 12);
-    let pay = d_offset(360);
-    let dates = SwapValuationDates::at(origin);
-    let opts = VarianceTransformOptions::default();
-
-    // Parameters: [v0, kappa, theta, sigma_v, rho, strike_level]
-    let x0 = [0.04, 1.5, 0.04, 0.45, -0.65, 0.045];
+    let x0 = MONTHLY_INPUTS;
 
     // Dual2<6> reference for Cap and VolatilitySwap.
     let xd2: [Dual2<6>; 6] = std::array::from_fn(|i| Dual2::<6>::variable(x0[i], i));
-    let disc_d2 = flat_curve(origin, &dc, Dual2::<6>::from_f64(0.02));
-    let div_d2 = flat_curve(origin, &dc, Dual2::<6>::zero());
-    let heston_d2 = make_heston(xd2[0], xd2[1], xd2[2], xd2[3], xd2[4]);
-    let mkt_d2 = VarianceSwapMarket {
-        spot: Some(Dual2::<6>::from_f64(100.0)),
-        history: VarianceHistory::None,
-        todays_close: VarianceTodayClose::SpotIfUnpublished,
-        dynamics: Some(VarianceDynamics::Heston {
-            model: &heston_d2,
-            origin,
-            clock: &dc,
-            observed_variance: Some(xd2[0]),
-        }),
-        financing: Some(&disc_d2),
-        dividend_yield: Some(&div_d2),
-    };
-    let swap_d2 = DatedVarianceSwap::new(
-        idx.clone(),
-        VarianceObservations::Sampled(sched.clone()),
-        pay,
-        VarianceAnnualization::ReturnsPerYear(12.0),
-        Dual2::<6>::from_f64(0.04),
-        Dual2::<6>::from_f64(10_000.0),
-    )
-    .unwrap();
-    let cap_d2 = swap_d2
-        .price_nonlinear(
-            origin,
-            dates,
-            &disc_d2,
-            &mkt_d2,
-            Cap { level: xd2[5] },
-            opts,
-        )
-        .unwrap()
-        .cap_rate
-        .unwrap();
-    let vol_d2 = swap_d2
-        .price_nonlinear(
-            origin,
-            dates,
-            &disc_d2,
-            &mkt_d2,
-            VolatilitySwap {
-                strike_vol: Dual2::<6>::from_f64(0.2),
-                signed_notional_per_decimal_vol: Dual2::<6>::from_f64(1_000.0),
-            },
-            opts,
-        )
-        .unwrap()
-        .fair_volatility
-        .unwrap();
+    let cap_d2 = monthly_rate(&xd2, Some(xd2[5])).unwrap();
+    let vol_d2 = monthly_rate(&xd2, None).unwrap();
 
     // TapeVar under TapeScope::guard_with_hessian() must stay compact, fast, and match Dual2<6>.
     let t0 = Instant::now();
@@ -1618,36 +1760,7 @@ fn ctmc_sampled_heston_tapevar_hessian_matches_dual2_fast() {
         let guard = TapeScope::guard_with_hessian();
         let tv: [TapeVar<f64>; 6] =
             TapeScope::with_active(|t| std::array::from_fn(|i| t.input(x0[i])));
-        let disc_t = flat_curve(origin, &dc, TapeVar::from_f64(0.02));
-        let div_t = flat_curve(origin, &dc, TapeVar::zero());
-        let heston_t = make_heston(tv[0], tv[1], tv[2], tv[3], tv[4]);
-        let mkt_t = VarianceSwapMarket {
-            spot: Some(TapeVar::from_f64(100.0)),
-            history: VarianceHistory::None,
-            todays_close: VarianceTodayClose::SpotIfUnpublished,
-            dynamics: Some(VarianceDynamics::Heston {
-                model: &heston_t,
-                origin,
-                clock: &dc,
-                observed_variance: Some(tv[0]),
-            }),
-            financing: Some(&disc_t),
-            dividend_yield: Some(&div_t),
-        };
-        let swap_t = DatedVarianceSwap::new(
-            idx.clone(),
-            VarianceObservations::Sampled(sched.clone()),
-            pay,
-            VarianceAnnualization::ReturnsPerYear(12.0),
-            TapeVar::from_f64(0.04),
-            TapeVar::from_f64(10_000.0),
-        )
-        .unwrap();
-        let cap_t = swap_t
-            .price_nonlinear(origin, dates, &disc_t, &mkt_t, Cap { level: tv[5] }, opts)
-            .unwrap()
-            .cap_rate
-            .unwrap();
+        let cap_t = monthly_rate(&tv, Some(tv[5])).unwrap();
         let tape_len = TapeScope::with_active(|t| t.len());
         let (v, g, h) = guard.stop().unwrap().value_grad_and_hessian(&cap_t, &tv);
         (v, g, h, tape_len)
@@ -1656,46 +1769,7 @@ fn ctmc_sampled_heston_tapevar_hessian_matches_dual2_fast() {
         let guard = TapeScope::guard_with_hessian();
         let tv: [TapeVar<f64>; 5] =
             TapeScope::with_active(|t| std::array::from_fn(|i| t.input(x0[i])));
-        let disc_t = flat_curve(origin, &dc, TapeVar::from_f64(0.02));
-        let div_t = flat_curve(origin, &dc, TapeVar::zero());
-        let heston_t = make_heston(tv[0], tv[1], tv[2], tv[3], tv[4]);
-        let mkt_t = VarianceSwapMarket {
-            spot: Some(TapeVar::from_f64(100.0)),
-            history: VarianceHistory::None,
-            todays_close: VarianceTodayClose::SpotIfUnpublished,
-            dynamics: Some(VarianceDynamics::Heston {
-                model: &heston_t,
-                origin,
-                clock: &dc,
-                observed_variance: Some(tv[0]),
-            }),
-            financing: Some(&disc_t),
-            dividend_yield: Some(&div_t),
-        };
-        let swap_t = DatedVarianceSwap::new(
-            idx,
-            VarianceObservations::Sampled(sched),
-            pay,
-            VarianceAnnualization::ReturnsPerYear(12.0),
-            TapeVar::from_f64(0.04),
-            TapeVar::from_f64(10_000.0),
-        )
-        .unwrap();
-        let vol_t = swap_t
-            .price_nonlinear(
-                origin,
-                dates,
-                &disc_t,
-                &mkt_t,
-                VolatilitySwap {
-                    strike_vol: TapeVar::from_f64(0.2),
-                    signed_notional_per_decimal_vol: TapeVar::from_f64(1_000.0),
-                },
-                opts,
-            )
-            .unwrap()
-            .fair_volatility
-            .unwrap();
+        let vol_t = monthly_rate(&tv, None).unwrap();
         let tape_len = TapeScope::with_active(|t| t.len());
         let (v, g, h) = guard.stop().unwrap().value_grad_and_hessian(&vol_t, &tv);
         (v, g, h, tape_len)

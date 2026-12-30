@@ -2,17 +2,20 @@ use super::AsianFixing;
 use crate::choi_basket::{ChoiConfig, ChoiError, MAX_CHOI_DIM, try_price_choi_basket};
 use ql_instruments::OptionType;
 
-// Computing a mean directly avoids overflowing an intermediate sum of positive prices.
-#[derive(Default)]
-struct Mean {
-    count: usize,
-    value: f64,
-}
-impl Mean {
-    fn add(&mut self, x: f64) {
-        self.count += 1;
-        self.value += (x - self.value) / self.count as f64;
+// Keep n*K and the observations together until after cancellation.
+fn residual(prices: impl Iterator<Item = f64>, strike: f64, n: f64) -> f64 {
+    let w = ql_ad::ScaledJetCoeff::from_f64;
+    let mut terms: Vec<_> = prices.map(|v| (w(-1.), [v])).collect();
+    terms.push((w(n), [strike]));
+    let sum = ql_ad::sum_products(&terms);
+    if sum.is_finite() {
+        return sum / n;
     }
+    // A finite mean may have an unrepresentable running total.
+    for (weight, _) in &mut terms {
+        *weight = *weight / n;
+    }
+    ql_ad::sum_products(&terms)
 }
 
 /// Discounted arithmetic-average-price option under deterministic forwards and variance.
@@ -40,14 +43,11 @@ pub fn try_price_choi_arithmetic_asian(
     if n == 0.0 {
         return Err(ChoiError::InvalidInput("empty average"));
     }
-    let mut known = Mean::default();
     for &p in past_prices {
         if !p.is_finite() || p <= 0.0 {
             return Err(ChoiError::InvalidInput("historical fixing"));
         }
-        known.add(p);
     }
-    let mut remaining = Mean::default();
     let mut previous: Option<&AsianFixing> = None;
     for p in fixings {
         p.validate()
@@ -57,19 +57,28 @@ pub fn try_price_choi_arithmetic_asian(
         {
             return Err(ChoiError::InvalidInput("inconsistent fixing schedule"));
         }
-        if p.total_variance == 0.0 {
-            known.add(p.forward);
-        } else {
-            remaining.add(p.forward);
-        }
         previous = Some(p);
     }
-    let residual = (-known.value).mul_add(known.count as f64 / n, strike);
-    if residual <= 0.0 || remaining.count == 0 {
+    let cut = fixings.partition_point(|p| p.total_variance == 0.);
+    let stochastic = &fixings[cut..];
+    let strike_left = |n_points| {
+        residual(
+            past_prices
+                .iter()
+                .copied()
+                .chain(fixings[..n_points].iter().map(|p| p.forward)),
+            strike,
+            n,
+        )
+    };
+    let residual_strike = strike_left(cut);
+    if residual_strike <= 0. || stochastic.is_empty() {
         // The strictly positive stochastic basket cannot reverse exercise.
-        let gap = remaining
-            .value
-            .mul_add(remaining.count as f64 / n, -residual);
+        let gap = if stochastic.is_empty() {
+            -residual_strike
+        } else {
+            -strike_left(fixings.len())
+        };
         let price = discount * if kind.is_call() { gap } else { -gap }.max(0.0);
         return price
             .is_finite()
@@ -82,22 +91,46 @@ pub fn try_price_choi_arithmetic_asian(
     let mut variances = Vec::new();
     let mut forwards = Vec::new();
     let mut weights = Vec::new();
-    let stochastic = &fixings[fixings.len() - remaining.count..];
     for group in stochastic.chunk_by(|a, b| a.total_variance == b.total_variance) {
         if variances.len() == MAX_CHOI_DIM {
             return Err(ChoiError::WorkLimit);
         }
-        let mut f = Mean::default();
-        for p in group {
-            f.add(p.forward);
-        }
+        let count = group.len() as f64;
         variances.push(group[0].total_variance);
-        forwards.push(f.value);
-        weights.push(f.count as f64 / n);
+        forwards.push(if group.len() == 1 {
+            group[0].forward
+        } else {
+            -residual(group.iter().map(|p| p.forward), 0., count)
+        });
+        weights.push(count / n);
+    }
+    if variances.len() == 1 {
+        let v = ql_vol::black76_price_with_difference(
+            forwards[0] * weights[0],
+            residual_strike,
+            -strike_left(fixings.len()),
+            variances[0].sqrt(),
+            1.,
+            discount,
+            kind.is_call(),
+        );
+        return v
+            .is_finite()
+            .then_some(v)
+            .ok_or(ChoiError::NumericalFailure);
     }
     let cov = variances
         .iter()
         .map(|&v| variances.iter().map(|&u| v.min(u)).collect())
         .collect::<Vec<_>>();
-    Ok(try_price_choi_basket(&forwards, &weights, &cov, residual, discount, kind, cfg)?.price)
+    Ok(try_price_choi_basket(
+        &forwards,
+        &weights,
+        &cov,
+        residual_strike,
+        discount,
+        kind,
+        cfg,
+    )?
+    .price)
 }

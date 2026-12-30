@@ -132,14 +132,17 @@ impl Redemption {
             let k = self.cash - reserve;
             let mut value = if self.shares == 0. {
                 Balance::cash(self.cash * risky)
-            } else if k <= 0. {
-                Balance::shares((free + reserve) * rf)
             } else if std == 0. {
-                if free > k {
-                    Balance::shares((free + reserve) * rf)
+                // Use the event's stock level before multiplying by shares.
+                // Splitting the reserve first can turn a cash tie into conversion.
+                let conversion = self.shares * b.stock(j + b.width - a.width, g.h)?;
+                if conversion > self.cash {
+                    Balance::shares(conversion * rf)
                 } else {
                     Balance::cash(self.cash * risky)
                 }
+            } else if k <= 0. {
+                Balance::shares((free + reserve) * rf)
             } else {
                 let log = if (free - k).abs() < 0.5 * k {
                     ((free - k) / k).ln_1p()

@@ -79,15 +79,61 @@ fn small_rate_changes_survive_discounting_and_decay() {
 }
 
 #[test]
-fn deposit_buckets_preserve_net_cash_and_long_dated_time_risk() {
-    use ql_ad::{Dual, Dual2};
-    for (t, beta) in [(0.25_f64, 1e-17), (3.0, 0.5)] {
+fn supplied_repricing_buckets_net_before_discounting() {
+    for (t, beta) in [(0.25_f64, 1e-17), (1., 0.6), (3.0, 0.5)] {
         let mut s = one_bucket(t, 1e18, 1e18);
         s.pass_through_deposit_beta = beta;
+        s.short_shock_bps = 300.;
+        s.long_shock_bps = 225.;
+        let report = try_evaluate_bcbs_d368_six_scenario_irrbb(&s).unwrap();
+        assert_eq!(report.scenario_report.baseline_eve, 0.);
+        assert_eq!(report.scenario_report.scenario_delta_eves, [0.; 6]);
+        assert!(!report.supervisory_outlier);
+
+        s.asset_repricing_cashflows[0] = 1e18_f64.next_up();
         let r = try_evaluate_bcbs_d368_six_scenario_irrbb(&s).unwrap();
-        let expected = beta * 1e18 / (1.0 + (20.0 * (t - 1.0)).exp());
-        assert!((r.scenario_report.baseline_eve - expected).abs() < 1e-14);
+        assert_eq!(r.scenario_report.baseline_eve, 128.);
+        assert_eq!(
+            r.scenario_report.scenario_delta_eves[0],
+            128. * (-t * 0.02).exp_m1()
+        );
     }
+}
+
+#[test]
+fn deposit_beta_affects_only_earnings_repriced_within_one_year() {
+    use ql_ad::Dual2;
+    type D = Dual2<2>;
+    for t in [0.25, 0.95, 1., 1.05, 2.] {
+        let mut s = one_bucket(D::variable(t, 0), 100., 80.);
+        s.pass_through_deposit_beta = D::variable(0.6, 1);
+        let r = try_evaluate_bcbs_d368_six_scenario_irrbb(&s)
+            .unwrap()
+            .scenario_report;
+        assert_eq!(r.baseline_eve.val, 20.);
+        assert_eq!(r.baseline_eve.d1, [0.; 2]);
+        assert!(
+            r.scenario_delta_eves
+                .iter()
+                .all(|d| d.d1[1] == 0. && d.d2[1] == [0.; 2])
+        );
+        let up = r.parallel_up_delta_nii_1y;
+        let down = -r.parallel_down_delta_nii_1y;
+        assert_eq!((up.val, up.d1, up.d2), (down.val, down.d1, down.d2));
+        if t < 1. {
+            assert!((up.val - 0.02 * (1. - t) * 52.).abs() < 1e-15);
+            assert!((up.d1[0] + 1.04).abs() < 1e-15);
+            assert!((up.d1[1] + 1.6 * (1. - t)).abs() < 1e-15);
+            assert!((up.d2[0][1] - 1.6).abs() < 1e-15);
+        } else {
+            assert_eq!((up.val, up.d1, up.d2), (0., [0.; 2], [[0.; 2]; 2]));
+        }
+    }
+}
+
+#[test]
+fn long_dated_time_risk_and_vanishing_short_shocks() {
+    use ql_ad::{Dual, Dual2};
 
     let mut limit = one_bucket(Dual::<1>::from_value(40.0), 100.0, 0.0);
     limit.decay_tau_years = Dual::variable(f64::from_bits(1), 0);
@@ -185,5 +231,55 @@ fn irrbb_err_rolls_back_tape_scope() {
     assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
     if let Some(mut tape) = guard.stop() {
         tape.clear();
+    }
+}
+
+#[test]
+fn signed_buckets_retain_the_residual_in_baseline_and_income() {
+    let mut s = spec();
+    s.bucket_midpoints_years = vec![0.25, 0.5, 0.75];
+    s.asset_repricing_cashflows = vec![1e18, 1., -1e18];
+    s.liability_repricing_cashflows = vec![0.; 3];
+    s.baseline_zero_rates = vec![0.; 3];
+    assert_eq!(
+        try_evaluate_bcbs_d368_six_scenario_irrbb(&s)
+            .unwrap()
+            .scenario_report
+            .baseline_eve,
+        1.
+    );
+    s.asset_repricing_cashflows[2] = -3e18;
+    assert_eq!(
+        try_evaluate_bcbs_d368_six_scenario_irrbb(&s)
+            .unwrap()
+            .scenario_report
+            .parallel_up_delta_nii_1y,
+        0.01
+    );
+}
+
+#[test]
+fn stressed_and_baseline_cashflows_can_offset_extreme_discounting() {
+    use ql_ad::Dual2;
+    for (cf, r) in [(1e300, 8.), (1e-300, -8.)] {
+        let mut s = one_bucket(Dual2::<1>::from_value(100.), cf, 0.);
+        s.baseline_zero_rates[0] = Dual2::variable(r, 0);
+        let report = try_evaluate_bcbs_d368_six_scenario_irrbb(&s)
+            .unwrap()
+            .scenario_report;
+        let half = (-r * 50.).exp();
+        let present = (cf * half) * half;
+        for (v, w) in [
+            (report.baseline_eve, present),
+            (report.scenario_delta_eves[0], present * (-2f64).exp_m1()),
+            (report.scenario_delta_eves[1], present * 2f64.exp_m1()),
+        ] {
+            assert!(
+                (v.val / w - 1.).abs() < 2e-13
+                    && (v.d1[0] / w + 100.).abs() < 2e-11
+                    && (v.d2[0][0] / w - 1e4).abs() < 2e-9,
+                "{v:?}, expected {w}"
+            );
+        }
     }
 }

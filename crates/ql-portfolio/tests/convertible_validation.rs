@@ -315,6 +315,77 @@ fn zero_net_face_book_retains_cash_pv_and_gross_normalization() {
 }
 
 #[test]
+fn governance_frontier_prices_live_and_historical_repayments_on_election_principal() {
+    use frontier_fixture::{d, market, spec};
+    use ql_portfolio::*;
+    let m = market(14., 0., 0., 0., 0.);
+    let config = ccb::CbGovernanceGameConfig {
+        allow_discretionary_reset: false,
+        allow_call_waiver: false,
+        ..Default::default()
+    };
+    // At zero carry each day earns 1 on full face. Historical cash has already settled.
+    for (repay, exercise, expected) in [(5, 3, 141.), (5, 8, 123.), (2, 8, 73.)] {
+        let mut s = spec(100.);
+        s.maturity_date = d(1, 10);
+        s.conversion.window_start = d(1, exercise);
+        s.conversion.window_end = d(1, exercise);
+        s.conversion.accrued_interest = true;
+        s.coupons.push(ccb::CouponPeriod {
+            start_date: s.issue_date,
+            end_date: s.maturity_date,
+            payment_date: s.maturity_date,
+            kind: ccb::CouponKind::Fixed { rate: 3.65 },
+            day_count: ccb::DayCountConvention::Act365Fixed,
+            ex_coupon_days: 0,
+            fixing_date: None,
+        });
+        s.corporate_actions
+            .push(ccb::CorporateAction::PartialRedemption {
+                effective_date: d(1, repay),
+                fraction: 0.5,
+                source_id: "half".into(),
+            });
+        let history = ccb::CbHistoricalState {
+            closes: &[],
+            corporate_actions: &s.corporate_actions,
+            observed_at: ccb::Timestamp("2024-01-03T15:00:00+08:00".into()),
+            missing_observation_policy: ccb::MissingObservationPolicy::Skip,
+        };
+        let c = ccb::resolve_contract(
+            s.clone().validate().unwrap(),
+            &ccb::ChinaExchangeCalendar::sse_2024().unwrap(),
+            m.valuation_date,
+            (repay < 3).then_some(&history),
+        )
+        .unwrap();
+        let result = evaluate_resolved_convertible_book_with_frontier(
+            &[ResolvedConvertiblePosition::new(&c, &m, cb_request(), 200.)],
+            &[Some(ConvertiblePositionFrontierSpec::GovernanceGame(
+                &config,
+            ))],
+            None,
+        )
+        .unwrap();
+        let frontier = result.frontier[0].as_ref().unwrap();
+        let comparison = frontier
+            .comparison
+            .as_ref()
+            .unwrap_or_else(|| panic!("{:?}", frontier.report));
+        for value in [
+            comparison.feature_unit_cash,
+            comparison.baseline_unit_cash,
+            comparison.canonical_unit_cash,
+        ] {
+            assert!(
+                (value - expected).abs() < 1e-9,
+                "{repay}, {exercise}, {value}"
+            );
+        }
+    }
+}
+
+#[test]
 fn frontier_preserves_typed_matched_baselines_face_scaling_and_signed_basis() {
     use ql_portfolio::*;
     let small = frontier_fixture::resolve(frontier_fixture::spec(100.0));
@@ -751,6 +822,67 @@ fn panel_rank_bounds_and_nonconvergence_do_not_masquerade_as_usable_quote_risk()
     assert_eq!(fit.report.data_jacobian_rank, 1);
     assert!(fit.report.converged);
     assert!(fit.native_quote_cash_sensitivities.is_some());
+    // Calibration rows remain interior. A different live position can
+    // still exhaust the permitted two-sided shift on the repriced book.
+    for (vol, hazard) in [(0.3, 0.0), (0.0, 0.02)] {
+        let boundary = frontier_fixture::market(10.0, vol, 0.02, 0.0, hazard);
+        let held = ResolvedConvertiblePosition::new(&contract, &boundary, cb_request(), 100.0);
+        let evaluate = |lots: &[f64]| {
+            let mut book = positions.to_vec();
+            book.extend(lots.iter().map(|&face| ResolvedConvertiblePosition {
+                signed_face_notional: face,
+                ..held
+            }));
+            evaluate_resolved_convertible_book_with_frontier(
+                &book,
+                &[],
+                Some(ConvertiblePanelCalibrationSpec {
+                    rows: &rows,
+                    config: &config,
+                }),
+            )
+            .unwrap()
+        };
+        let single = evaluate(&[100.0]);
+        for lots in [
+            &[100.0][..],
+            &[100.0, -99.0],
+            &[100., -100.0_f64.next_down()],
+            &[1e50, 1., 1e-80, -1e50, -1.],
+        ] {
+            let constrained = evaluate(lots).calibration.unwrap();
+            assert!(constrained.native_quote_cash_sensitivities.is_none());
+            assert!(
+                constrained
+                    .quote_risk_status
+                    .starts_with("constrained branch")
+            );
+        }
+        for lots in [
+            &[0.0][..],
+            &[100.0, -100.0],
+            &[50.0, 50.0, -100.0],
+            &[37., 63., -100.],
+            &[1e50, -1e50],
+        ] {
+            let neutral = evaluate(lots).calibration.unwrap();
+            assert_eq!(neutral.quote_risk_status, fit.quote_risk_status);
+            assert_eq!(
+                neutral.native_quote_cash_sensitivities,
+                fit.native_quote_cash_sensitivities
+            );
+        }
+        let interior = evaluate(&[]).book;
+        let hedged = evaluate(&[1e50, -1e50]).book;
+        assert_eq!(hedged.total_cash_pv, interior.total_cash_pv);
+        assert_eq!(hedged.total_cash_delta, interior.total_cash_delta);
+        assert_eq!(
+            hedged.total_parallel_hazard_01,
+            interior.total_parallel_hazard_01
+        );
+        assert_eq!(hedged.net_face_notional, interior.net_face_notional);
+        assert_eq!(single, evaluate(&[100.0]));
+    }
     for row in &mut rows {
         row.quote.target = -0.1;
     }
@@ -1199,4 +1331,412 @@ fn convertible_rejects_out_of_range_maturity_and_nonpositive_conversion_ratio() 
         ));
         assert!(dag == dag_before);
     }
+}
+
+#[test]
+fn wide_crr_steps_retain_upside_and_cache_after_failed_revaluation() {
+    let t = PortfolioTrade::ConvertibleBond {
+        id: 7,
+        notional: 100.0,
+        maturity_tenor_idx: 0,
+        conversion_ratio: 1.0,
+        coupon_rate: 0.0,
+        credit_spread: 0.0,
+        call_price: None,
+        put_price: None,
+        steps: 1,
+    };
+    let trades = [t];
+    let mut m = MarketSnapshot {
+        eq_spot: 100.0,
+        ois_quotes: [0.; 3],
+        fwd_quotes: [0.; 3],
+        ..market()
+    };
+    let mut dag = PortfolioDag::new();
+    for vol in [0.2, 400.0, 355.0, 350.0, 0.2] {
+        m.eq_vol = vol;
+        let got = dag.try_evaluate_portfolio_typed(&trades, &m).unwrap();
+        let fresh = PortfolioDag::new()
+            .try_evaluate_portfolio_typed(&trades, &m)
+            .unwrap();
+        assert_eq!(got.total_npv, fresh.total_npv);
+        assert_eq!(got.total_par_dv01, fresh.total_par_dv01);
+        // ATM call plus par with p = 1/(1+exp(vol)), even when exp(2 vol) overflows.
+        let expected = 100.0 * (1.0 + (vol * 0.5).tanh());
+        assert!((got.total_npv - expected).abs() < 2e-12, "{got:?}");
+        assert!(
+            (got.total_par_dv01[0] + 0.5 * expected).abs() < 2e-11,
+            "{got:?}"
+        );
+        assert!((got.total_eq_delta - 1.0 / (1.0 + (-vol).exp())).abs() < 2e-14);
+        let cached = dag.cached_trade_valuation(7).unwrap().clone();
+        let invalid = MarketSnapshot {
+            eq_vol: 800.0,
+            ..m.clone()
+        };
+        assert!(dag.try_evaluate_portfolio_typed(&trades, &invalid).is_err());
+        assert_eq!(dag.cached_trade_valuation(7), Some(&cached));
+        assert_eq!(
+            dag.try_evaluate_portfolio_typed(&trades, &m)
+                .unwrap()
+                .trade_recomputes,
+            0
+        );
+    }
+}
+
+fn book_risks(b: &ql_portfolio::ResolvedConvertibleBookValuation) -> [f64; 7] {
+    [
+        b.total_cash_pv,
+        b.total_cash_delta,
+        b.total_gamma_pnl_1pct,
+        b.total_vega_1vol_point,
+        b.total_parallel_rate_01,
+        b.total_parallel_hazard_01,
+        b.net_face_notional,
+    ]
+}
+
+#[test]
+fn opposing_convertible_lots_net_only_matching_terms_before_scaling() {
+    use ql_portfolio::{
+        ResolvedConvertiblePosition as P, evaluate_resolved_convertible_book as price,
+    };
+    let c = frontier_fixture::resolve(frontier_fixture::spec(100.));
+    let same = c.clone();
+    let other = frontier_fixture::market(10., 0.3, 0.02, 0., 0.02);
+    let anchor = P::new(&c, &other, cb_request(), 100.);
+    let control = price(&[anchor]).unwrap();
+    for (spot, vol, hazard) in [
+        (10., 0.3, 0.),
+        (10., 0., 0.02),
+        (8., 0.2, 0.04),
+        (14., 0.5, 0.01),
+    ] {
+        let market = frontier_fixture::market(spot, vol, 0.02, 0., hazard);
+        let duplicate = market.clone();
+        let held = |face| P::new(&c, &market, cb_request(), face);
+        let mut request = cb_request();
+        request.risk.include_greeks = !request.risk.include_greeks;
+        let short = P::new(&same, &duplicate, request, -100.);
+        for rows in [
+            [anchor, held(37.), held(63.), short],
+            [short, held(37.), anchor, held(63.)],
+            [held(63.), anchor, short, held(37.)],
+        ] {
+            let book = price(&rows).unwrap();
+            assert_eq!(book_risks(&book), book_risks(&control));
+            assert_eq!(book.gross_face_notional, 300.);
+            assert_eq!(book.positions.len(), 4);
+            for (p, r) in rows.iter().zip(book.positions) {
+                assert_eq!(r, price(&[*p]).unwrap().positions[0]);
+            }
+        }
+        let tick = 100.0_f64.next_up() - 100.;
+        let closed = price(&[held(37.), held(63.), held(-100.0_f64.next_up())]).unwrap();
+        assert_eq!(
+            book_risks(&closed),
+            book_risks(&price(&[held(-tick)]).unwrap())
+        );
+        // Differing market snapshots with a common instrument id stay separate.
+        let directions = price(&[anchor, short]).unwrap();
+        let standalone = price(&[short]).unwrap();
+        assert_eq!(
+            directions.total_cash_pv,
+            control.total_cash_pv + standalone.total_cash_pv
+        );
+        assert_ne!(directions.total_cash_pv, 0.);
+    }
+}
+
+#[test]
+fn convertible_fractional_face_preserves_representable_cash() {
+    use ql_portfolio::{
+        ResolvedConvertiblePosition as P, evaluate_resolved_convertible_book as price,
+    };
+    let c = frontier_fixture::resolve(frontier_fixture::spec(250.));
+    let market = frontier_fixture::market(10., 0.3, 0.02, 0., 0.02);
+    let tiny = f64::from_bits(1);
+    let b = price(&[P::new(&c, &market, cb_request(), tiny)]).unwrap();
+    assert!(b.positions[0].report.model_price > 250.);
+    assert_eq!(b.total_cash_pv, tiny);
+    let normal = price(&[P::new(&c, &market, cb_request(), 100.)]).unwrap();
+    assert_eq!(normal.per_100(tiny), tiny);
+}
+
+#[test]
+fn calibrated_boundaries_follow_live_net_positions_and_settlement() {
+    use frontier_fixture::{d, market, resolve, spec};
+    use ql_portfolio::{
+        ConvertibleBookError, ConvertiblePanelCalibrationSpec as Panel,
+        ResolvedConvertiblePosition as P,
+        evaluate_resolved_convertible_book_with_frontier as quote,
+    };
+    let date = d(1, 5);
+    let at_date = |vol, hazard| {
+        let mut m = market(10., vol, 0.02, 0., hazard);
+        m.valuation_date = date;
+        m.discount_curve.reference_date = date;
+        m.credit_curve.as_mut().unwrap().reference_date = date;
+        m.equity_surface.as_mut().unwrap().valuation_date = date;
+        m
+    };
+    let mut due = spec(100.);
+    due.corporate_actions
+        .push(ccb::CorporateAction::PartialRedemption {
+            effective_date: date,
+            fraction: 1.,
+            source_id: "final".into(),
+        });
+    let closed = ccb::try_roll_cb_lifecycle(&resolve(due), 2, Some(10.))
+        .unwrap()
+        .contract;
+    assert!(closed.closed_lifecycle());
+    let live = ccb::resolve_contract(
+        spec(100.).validate().unwrap(),
+        &ccb::ChinaExchangeCalendar::sse_2024().unwrap(),
+        date,
+        None,
+    )
+    .unwrap();
+    let base = at_date(0.3, 0.02);
+    let held = P::new(&live, &base, cb_request(), 100.);
+    // The target and prior coincide. Only the book's extra instrument
+    // can hit a floor for these shifts.
+    for (dh, dv) in [(0., 0.), (-0.01, -0.05)] {
+        let rows = [ccb::CbPanelObservationRow {
+            contract: &live,
+            market: &base,
+            quote: panel_quote(dh, ccb::QuoteConvention::Oas),
+            quote_scale: 1.,
+        }];
+        let config = ccb::CbPanelCalibrationConfig {
+            model: cb_request().model,
+            prior_weight: 1.,
+            prior_oas_shift: dh,
+            prior_vol_shift: dv,
+            ..Default::default()
+        };
+        let price = |book: &[P<'_>]| {
+            quote(
+                book,
+                &[],
+                Some(Panel {
+                    rows: &rows,
+                    config: &config,
+                }),
+            )
+        };
+        let anchor = price(&[held]).unwrap();
+        let expected = anchor.calibration.unwrap().native_quote_cash_sensitivities;
+        assert!(expected.is_some());
+        // Strictly positive shifts remain interior even below 1e-10.
+        let small = at_date(1e-12 - dv, 1e-12 - dh);
+        let tiny = P::new(&live, &small, cb_request(), 100.);
+        assert!(
+            price(&[tiny])
+                .unwrap()
+                .calibration
+                .unwrap()
+                .native_quote_cash_sensitivities
+                .is_some()
+        );
+        for (vol, hazard) in [(0.3, 0.), (0., 0.02)] {
+            let m = at_date(vol, hazard);
+            let extra = P::new(&live, &m, cb_request(), 100.);
+            if dh == 0. {
+                let value = price(&[held, extra]).unwrap();
+                assert!(
+                    value
+                        .calibration
+                        .unwrap()
+                        .native_quote_cash_sensitivities
+                        .is_none()
+                );
+            } else {
+                assert!(matches!(
+                    price(&[held, extra]),
+                    Err(ConvertibleBookError::InvalidPosition { index: 1, .. })
+                ));
+            }
+            // The closed claim owes no risk, even if a valid bump is too
+            // small to move the quote. The model still requires validation.
+            let mut settled = P {
+                contract: &closed,
+                ..extra
+            };
+            settled.pricing_request.risk.spot_bump = f64::from_bits(1);
+            let mut invalid = settled;
+            invalid.pricing_request.model = ccb::CbModel::TfLattice(ccb::TfLatticeConfig {
+                steps_per_year: 0,
+                ..Default::default()
+            });
+            assert!(matches!(
+                price(&[held, invalid]),
+                Err(ConvertibleBookError::Pricing { index: 1, .. })
+            ));
+            for extra in [
+                P {
+                    signed_face_notional: 0.,
+                    ..extra
+                },
+                settled,
+            ] {
+                let result = price(&[held, extra]).unwrap();
+                assert_eq!(result.book.positions[1].cash_pv, 0.);
+                assert_eq!(result.book.total_cash_pv, anchor.book.total_cash_pv);
+                assert_eq!(
+                    result.calibration.unwrap().native_quote_cash_sensitivities,
+                    expected
+                );
+            }
+            let neutral = price(&[
+                held,
+                extra,
+                P {
+                    signed_face_notional: -100.,
+                    ..extra
+                },
+            ])
+            .unwrap();
+            assert_eq!(
+                neutral.calibration.unwrap().native_quote_cash_sensitivities,
+                expected
+            );
+        }
+        let mut bad = at_date(0.3, 0.02);
+        bad.credit_curve.as_mut().unwrap().hazard_rates[0] = f64::NAN;
+        let inactive = P::new(&live, &bad, cb_request(), 0.);
+        assert!(price(&[held, inactive]).is_err());
+    }
+}
+
+#[test]
+fn quote_derivative_remains_finite_after_native_quote_weight() {
+    use ql_portfolio::*;
+    let mut terms = frontier_fixture::spec(100.);
+    terms.maturity_date = ccb::Date::from_ymd(2026, 11, 3).unwrap();
+    terms.conversion.window_end = terms.maturity_date;
+    let c = ccb::resolve_contract(
+        terms.validate().unwrap(),
+        &ccb::ChinaExchangeCalendar::sse_2012_2026().unwrap(),
+        frontier_fixture::d(1, 3),
+        None,
+    )
+    .unwrap();
+    let mut m = frontier_fixture::market(1., 0.15, 0.02, 0., 0.02);
+    m.equity_surface.as_mut().unwrap().max_time = 3.;
+    let config = ccb::CbPanelCalibrationConfig {
+        model: cb_request().model,
+        prior_weight: 3.,
+        ..Default::default()
+    };
+    let rows = [ccb::CbPanelObservationRow {
+        market: &m,
+        contract: &c,
+        quote: panel_quote(0., ccb::QuoteConvention::Oas),
+        quote_scale: 1.,
+    }];
+    let price = |face| {
+        evaluate_resolved_convertible_book_with_frontier(
+            &[ResolvedConvertiblePosition::new(&c, &m, cb_request(), face)],
+            &[],
+            Some(ConvertiblePanelCalibrationSpec {
+                rows: &rows,
+                config: &config,
+            }),
+        )
+        .unwrap()
+    };
+    let small = price(100.);
+    let risk = small.book.positions[0].report.greeks.cs01;
+    assert!((risk * 1.5e306).is_infinite());
+    // One OAS observation and prior weight three give d shift / d quote = 1/4.
+    for sign in [1., -1.] {
+        let quote_risk = |face| {
+            price(face)
+                .calibration
+                .unwrap()
+                .native_quote_cash_sensitivities
+                .unwrap()[0]
+        };
+        let tiny = f64::from_bits(250) * sign;
+        let expected = (0.25 * risk / 100.) * tiny;
+        assert_ne!(expected, 0.);
+        assert_eq!(quote_risk(tiny), expected);
+        let native = quote_risk(sign * 1.5e308);
+        assert!((native / (0.25 * risk * 1.5e306 * sign) - 1.).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn frontier_cash_basis_keeps_a_representable_fractional_position() {
+    use ql_portfolio::*;
+    let c = frontier_fixture::resolve(frontier_fixture::spec(250.));
+    let m = frontier_fixture::market(10., 0.15, 0., 0., 0.);
+    let notice = ccb::RedemptionNoticeWindowConfig {
+        notice_trade_sessions: 0,
+        notice_conversion_sessions: 2,
+        payment_settlement_sessions: 1,
+        redemption_cash_override: Some(1000.),
+        ..Default::default()
+    };
+    let tiny = f64::from_bits(1);
+    let price = |face| {
+        evaluate_resolved_convertible_book_with_frontier(
+            &[ResolvedConvertiblePosition::new(&c, &m, cb_request(), face)],
+            &[Some(
+                ConvertiblePositionFrontierSpec::RedemptionNoticeWindow(&notice),
+            )],
+            None,
+        )
+        .unwrap()
+        .frontier[0]
+            .as_ref()
+            .unwrap()
+            .comparison
+            .as_ref()
+            .unwrap()
+            .baseline_vs_canonical_cash_basis
+    };
+    let expected = (price(250.) / 250.) * tiny;
+    assert!(expected > 0.);
+    assert_eq!(price(tiny), expected);
+    assert_eq!(price(-tiny), -expected);
+}
+
+#[test]
+fn opposing_face_netting_preserves_caller_overflow_and_gross_bounds() {
+    use ql_portfolio::{
+        ConvertibleBookError, ResolvedConvertiblePosition as P,
+        evaluate_resolved_convertible_book as price,
+    };
+    let c = frontier_fixture::resolve(frontier_fixture::spec(100.));
+    let ma = frontier_fixture::market(30., 0.3, 0.02, 0., 0.02);
+    let mb = frontier_fixture::market(29., 0.3, 0.02, 0., 0.02);
+    let x = |face| P::new(&c, &ma, cb_request(), face);
+    let y = |face| P::new(&c, &mb, cb_request(), face);
+    // Consolidating the first market alone exceeds f64::MAX. In caller
+    // order the intervening short keeps all original subtotals finite.
+    let a = x(5e307);
+    let b = y(-5e307);
+    let d = x(-2.5e306);
+    let book = price(&[a, b, a, d]).unwrap();
+    let expected = price(&[x(50.), y(-50.), x(50.), x(-2.5)])
+        .unwrap()
+        .total_cash_pv;
+    assert!((book.total_cash_pv / 1e306 - expected).abs() < 1e-12);
+    assert!(matches!(
+        price(&[a, a, b, d]),
+        Err(ConvertibleBookError::Numerical(
+            "aggregate component overflow"
+        ))
+    ));
+    // Both exact sums round to the next tick. An uncorrected gross
+    // running sum would be one tick below net face.
+    let big = 2.0_f64.powi(60);
+    let book = price(&[x(big), x(64.), x(100.), x(-1.)]).unwrap();
+    assert_eq!(book.net_face_notional, big.next_up());
+    assert_eq!(book.gross_face_notional, big.next_up());
 }

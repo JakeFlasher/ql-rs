@@ -1,7 +1,8 @@
 //! Put-avoidance precision resets vs floor resets, pre-put and put-counter reset defenses, put-triggered cash preservation, and final-two-year put calendar boundary reset evasion.
 
-use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use crate::analytics::CbAnalyticsContext;
+use crate::analytics::common::{all_finite, cash_products, validated_bridge};
+use ql_math::scaled_math::{log_ratio, mul_ratio};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -25,8 +26,7 @@ impl CbPutAvoidancePrecisionResetSpec {
         option_delta_to_parity: f64,
         stock_annualized_volatility: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let current_conversion_price = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date);
@@ -121,29 +121,39 @@ pub fn evaluate_cb_put_avoidance_precision_reset_vs_floor_reset(
         ));
     }
 
-    let pre_reset_parity_100 = 100.0 * spec.stock_spot_price / spec.current_conversion_price;
-    let full_floor_reset_parity_100 =
-        100.0 * spec.stock_spot_price / spec.legal_floor_conversion_price;
+    let pre_reset_parity_100 =
+        mul_ratio(100., spec.stock_spot_price, spec.current_conversion_price);
+    let full_floor_reset_parity_100 = mul_ratio(
+        100.,
+        spec.stock_spot_price,
+        spec.legal_floor_conversion_price,
+    );
     let target_precision_reset_parity_100 = spec.put_trigger_parity_threshold_100
         + spec.board_target_safety_buffer_above_put_parity_100;
-    let raw_precision_conversion_price =
-        100.0 * spec.stock_spot_price / target_precision_reset_parity_100;
+    let raw_precision_conversion_price = mul_ratio(
+        100.,
+        spec.stock_spot_price,
+        target_precision_reset_parity_100,
+    );
     let precision_reset_conversion_price = raw_precision_conversion_price.clamp(
         spec.legal_floor_conversion_price,
         spec.current_conversion_price,
     );
-    let achieved_precision_reset_parity_100 =
-        100.0 * spec.stock_spot_price / precision_reset_conversion_price;
-    let reset_depth_utilization_ratio =
-        if (spec.current_conversion_price - spec.legal_floor_conversion_price) > 1e-12 {
-            ((spec.current_conversion_price - precision_reset_conversion_price)
-                / (spec.current_conversion_price - spec.legal_floor_conversion_price))
-                .clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-    let parity_shortfall_vs_full_floor_reset_100 =
-        (full_floor_reset_parity_100 - achieved_precision_reset_parity_100).max(0.0);
+    let achieved_precision_reset_parity_100 = mul_ratio(
+        100.,
+        spec.stock_spot_price,
+        precision_reset_conversion_price,
+    );
+    let reset_depth_utilization_ratio = super::reset_depth(
+        spec.current_conversion_price,
+        precision_reset_conversion_price,
+        spec.legal_floor_conversion_price,
+    );
+    let parity_shortfall_vs_full_floor_reset_100 = mul_ratio(
+        full_floor_reset_parity_100,
+        precision_reset_conversion_price - spec.legal_floor_conversion_price,
+        precision_reset_conversion_price,
+    );
     let cb_valuation_disappointment_gap_100 =
         parity_shortfall_vs_full_floor_reset_100 * spec.option_delta_to_parity;
     let stock_drawdown_buffer_before_put_retrigger_ratio = ((achieved_precision_reset_parity_100
@@ -151,16 +161,19 @@ pub fn evaluate_cb_put_avoidance_precision_reset_vs_floor_reset(
         / achieved_precision_reset_parity_100)
         .max(0.0);
     let dt = 30.0 / 252.0;
-    let one_month_put_retrigger_probability =
-        if achieved_precision_reset_parity_100 <= spec.put_trigger_parity_threshold_100 {
-            1.0
-        } else {
-            let z = ((spec.put_trigger_parity_threshold_100 / achieved_precision_reset_parity_100)
-                .ln()
-                + 0.5 * spec.stock_annualized_volatility * spec.stock_annualized_volatility * dt)
+    let one_month_put_retrigger_probability = if achieved_precision_reset_parity_100
+        <= spec.put_trigger_parity_threshold_100
+    {
+        1.0
+    } else {
+        let z =
+            (log_ratio(
+                spec.put_trigger_parity_threshold_100,
+                achieved_precision_reset_parity_100,
+            ) + 0.5 * spec.stock_annualized_volatility * spec.stock_annualized_volatility * dt)
                 / (spec.stock_annualized_volatility * dt.sqrt());
-            ql_math::distributions::norm_cdf(z)
-        };
+        ql_math::distributions::norm_cdf(z)
+    };
 
     let report = CbPutAvoidancePrecisionResetReport {
         pre_reset_parity_100,
@@ -377,9 +390,13 @@ pub fn evaluate_cb_conditional_put_counter_reset_defense_and_buffer_extension(
         spec.conditional_put_trigger_ratio * spec.current_conversion_price_yuan;
     let remaining_days_until_put_triggered =
         spec.required_consecutive_days_for_put - spec.current_consecutive_days_below_put_trigger;
-    let single_day_stock_return_needed_to_reset_counter = (put_trigger_stock_price_yuan
-        - spec.current_stock_price_yuan)
-        / spec.current_stock_price_yuan;
+    let single_day_stock_return_needed_to_reset_counter = cash_products([
+        [
+            spec.conditional_put_trigger_ratio,
+            spec.current_conversion_price_yuan,
+        ],
+        [-1., spec.current_stock_price_yuan],
+    ]) / spec.current_stock_price_yuan;
     let is_achievable_within_ten_percent_daily_price_limit =
         single_day_stock_return_needed_to_reset_counter <= 0.10;
     let estimated_buying_capital_to_lift_stock_million_yuan = spec
@@ -396,7 +413,7 @@ pub fn evaluate_cb_conditional_put_counter_reset_defense_and_buffer_extension(
             * (newly_gained_buffer_trading_days_after_reset as f64 / 252.0);
     let defense_benefit_to_intervention_cost_multiple =
         avoided_immediate_put_cash_outflow_million_yuan
-            / estimated_buying_capital_to_lift_stock_million_yuan.max(1e-6);
+            / estimated_buying_capital_to_lift_stock_million_yuan;
 
     let report = CbConditionalPutCounterResetDefenseReport {
         put_trigger_stock_price_yuan,
@@ -463,8 +480,7 @@ impl CbPutTriggeredDownwardResetDefenseAndCashPreservationSpec {
         emergency_liquidity_cost_rate: f64,
         pre_conversion_shares_million: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             in_put_eligible_final_two_years,
             current_stock_spot_yuan: ctx.market.spot,
@@ -579,11 +595,15 @@ pub fn evaluate_cb_put_triggered_downward_reset_defense_and_cash_preservation(
         shares_pre_million / (spec.pre_conversion_shares_million + shares_pre_million);
     let post_reset_full_conversion_dilution_ratio =
         shares_post_million / (spec.pre_conversion_shares_million + shares_post_million);
-    let incremental_defensive_reset_dilution_ratio =
-        post_reset_full_conversion_dilution_ratio - pre_reset_full_conversion_dilution_ratio;
-    let incremental_dilution_equity_cost_million_yuan = (shares_post_million - shares_pre_million)
-        * spec.current_stock_spot_yuan
-        * (1.0 - post_reset_full_conversion_dilution_ratio);
+    let (added, incremental_defensive_reset_dilution_ratio) = super::reset_increments(
+        spec.pre_conversion_shares_million,
+        shares_pre_million,
+        shares_post_million,
+        spec.current_conversion_price_yuan,
+        spec.proposed_defensive_conversion_price_yuan,
+    );
+    let incremental_dilution_equity_cost_million_yuan =
+        added * spec.current_stock_spot_yuan * (1.0 - post_reset_full_conversion_dilution_ratio);
     let net_issuer_defensive_reset_benefit_million_yuan = if spec.in_put_eligible_final_two_years {
         put_distress_financing_cost_million_yuan - incremental_dilution_equity_cost_million_yuan
     } else {
@@ -654,7 +674,7 @@ impl CbPutTriggerFinalTwoYearsCalendarBoundaryAndResetEvasionSpec {
         issuer_unrestricted_cash_to_outstanding_cb_ratio: f64,
         downward_reset_board_evasion_probability: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let total_maturity_interest_years = 6usize;
         let rem_years = bridge.remaining_maturity_years.clamp(0.05, 6.0);
         let elapsed_years = (6.0 - rem_years).clamp(0.0, 5.99);
@@ -700,7 +720,8 @@ pub struct CbPutTriggerFinalTwoYearsCalendarBoundaryAndResetEvasionReport {
 }
 
 /// Apply the supplied window/progress and reset-evasion weights. A rollover flag
-/// describes counter expiry, not an immediate mutation of a still-valid count.
+/// describes future counter expiry. The weighted support is a scenario score
+/// and can stay positive even when this year's right cannot vest.
 /// The reset price reaches equality with the strict below-threshold condition.
 pub fn evaluate_cb_put_trigger_final_two_years_calendar_boundary_and_reset_evasion(
     spec: &CbPutTriggerFinalTwoYearsCalendarBoundaryAndResetEvasionSpec,

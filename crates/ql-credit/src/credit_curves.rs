@@ -1,7 +1,7 @@
 //! Hazard-rate spread/factor curve adapters and unconditional default-density curves.
 
 use crate::{CreditError, SurvivalProbabilityCurve, exact_curve_knots};
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_time::{Date, DayCounter};
 
 /// Common query interface for single-name default-probability term structures.
@@ -27,6 +27,15 @@ impl<T: Real> DefaultProbabilityTermStructure<T> for SurvivalProbabilityCurve<T>
 
     fn hazard_rate(&self, t: f64) -> T {
         Self::hazard_rate(self, t)
+    }
+
+    fn default_density(&self, t: f64) -> T {
+        let hazard = self.hazard_rate(t);
+        if t <= 0. {
+            return hazard;
+        }
+        let log = -self.integrated_hazard(0., t);
+        crate::dated_affine_survival::weighted_exp(log, hazard)
     }
 
     fn default_probability(&self, t1: f64, t2: f64) -> T {
@@ -110,7 +119,7 @@ macro_rules! impl_delegating_hazard_curve {
             }
 
             pub fn default_density(&self, t: f64) -> T {
-                self.survival_probability(t) * self.hazard_rate(t)
+                self.effective.default_density(t)
             }
 
             pub fn default_probability(&self, t1: f64, t2: f64) -> T {
@@ -133,6 +142,10 @@ macro_rules! impl_delegating_hazard_curve {
 
             fn hazard_rate(&self, t: f64) -> T {
                 self.effective.hazard_rate(t)
+            }
+
+            fn default_density(&self, t: f64) -> T {
+                self.effective.default_density(t)
             }
 
             fn default_probability(&self, t1: f64, t2: f64) -> T {
@@ -359,45 +372,183 @@ pub enum DefaultDensityInterpolation {
     Linear,
 }
 
-// Keep the low bits separate until after subtraction from one. The correction
-// is only for rounding: the sum already carries every density derivative.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct DefaultMass<T> {
-    sum: T,
-    correction: f64,
+pub(super) struct RateIntegral<T> {
+    pub(super) value: Wide,
+    risk: T,
 }
 
-impl<T: Real> DefaultMass<T> {
-    fn zero() -> Self {
+// Given delta = (dN − (N/D) dD)/D, recover the full centered change in
+// N/D. Each multiplication by −dD/D contributes one further live order.
+pub(super) fn quotient_change<T: Real>(delta: T, d_den: T, den: Wide) -> T {
+    let unit = Wide::from_f64(1.);
+    let minus_inv = -unit / den;
+    let mut risk = delta;
+    for _ in 1..T::derivative_order() {
+        risk = T::sum_products(&[(unit, [delta, T::one()]), (minus_inv, [risk, d_den])]);
+    }
+    risk
+}
+
+impl<T: Real> RateIntegral<T> {
+    pub(super) fn zero() -> Self {
         Self {
-            sum: T::zero(),
-            correction: 0.,
+            value: Wide::ZERO,
+            risk: T::zero(),
         }
     }
 
-    fn add(&mut self, amount: T) {
-        let a = self.sum.val();
-        let b = amount.val();
-        self.sum += amount;
-        let total = self.sum.val();
-        self.correction += if a.abs() >= b.abs() {
-            (a - total) + b
-        } else {
-            (b - total) + a
-        };
+    // Survival can be just the residual of one rounded density × duration.
+    // Carry the products through the subtraction from one. The density
+    // integral is linear, so its live lanes use the same unrounded weights.
+    pub(super) fn add(&mut self, density: T, duration: Wide) {
+        self.value = self.value + duration * density.val();
+        self.risk += T::lift_jet2_fn(&[density], 0., |_| duration, |_, _| Wide::ZERO);
+    }
+
+    // Integrate p/S directly. Rounding p·dt first can erase an entire
+    // conditional probability. Keep the denominator derivatives scaled too.
+    fn add_fraction(&mut self, density: T, weight: Wide, survival: T) {
+        let s = survival.val();
+        let delta = weight / s;
+        if !survival.has_nonzero_derivative_lanes() {
+            self.add(density, delta);
+            return;
+        }
+        let value = delta * density.val();
+        let slope = -value / s;
+        self.value = self.value + value;
+        if T::derivative_order() > 2 {
+            let ds = survival - s;
+            let first = T::sum_products(&[(delta, [density - density.val()]), (slope, [ds])]);
+            self.risk += quotient_change(first, ds, Wide::from_f64(s));
+            return;
+        }
+        self.risk += T::lift_jet2_fn(
+            &[density, survival],
+            0.,
+            |i| if i == 0 { delta } else { slope },
+            |i, j| match (i, j) {
+                (0, 0) => Wide::ZERO,
+                (1, 1) => -slope * 2. / s,
+                _ => -delta / s,
+            },
+        );
+    }
+
+    pub(super) fn resolved(self) -> T {
+        self.risk + self.value.to_f64()
     }
 
     fn remaining(self) -> f64 {
-        (1. - self.sum.val()) - self.correction
+        (Wide::from_f64(1.) - self.value).to_f64()
     }
 
-    fn check(self) -> Result<Self, CreditError> {
+    pub(super) fn survival(self) -> T {
+        T::from_f64(self.remaining()) - self.risk
+    }
+
+    pub(super) fn check(self) -> Result<Self, CreditError> {
         let s = self.remaining();
-        if self.sum.all_lanes_finite() && s > 0. && s <= 1. {
+        if self.risk.all_lanes_finite() && s > 0. && s <= 1. {
             Ok(self)
         } else {
             Err(CreditError::InvalidInput)
         }
+    }
+}
+
+// Borrowed by both the strict density curve and the clamped CDS bootstrap.
+// A grid without an explicit time-zero node holds its first density flat.
+pub(super) struct DensityGrid<'a, T> {
+    pub(super) times: &'a [f64],
+    pub(super) densities: &'a [T],
+    pub(super) interpolation: DefaultDensityInterpolation,
+}
+
+impl<T: Real> DensityGrid<'_, T> {
+    pub(super) fn at(&self, i: usize, t: f64) -> T {
+        let [(left, wl), (right, wr)] = self.density_weights(i, t, t);
+        if wr.is_zero() {
+            left
+        } else {
+            T::sum_products(&[(wl, [left]), (wr, [right])])
+        }
+    }
+
+    pub(super) fn hazard(&self, i: usize, t: f64, survival: T) -> T {
+        let [(left, wl), (right, wr)] = self.density_weights(i, t, t);
+        if wr.is_zero() {
+            return left / survival;
+        }
+        let mut rate = RateIntegral::zero();
+        rate.add_fraction(left, wl, survival);
+        rate.add_fraction(right, wr, survival);
+        rate.resolved()
+    }
+
+    // Both interpolants integrate exactly at the interval midpoint. Keep the
+    // midpoint and weights scaled even between adjacent binary64 times.
+    fn density_weights(&self, i: usize, lo: f64, hi: f64) -> [(T, Wide); 2] {
+        let one = Wide::from_f64(1.);
+        if i == self.times.len() {
+            return [(self.densities[i - 1], one), (T::zero(), Wide::ZERO)];
+        }
+        if i == 0
+            || self.interpolation == DefaultDensityInterpolation::BackwardFlat
+            || (lo == hi && lo == self.times[i])
+        {
+            return [(self.densities[i], one), (T::zero(), Wide::ZERO)];
+        }
+        let a = Wide::from_f64(self.times[i - 1]);
+        let b = Wide::from_f64(self.times[i]);
+        let mid = (Wide::from_f64(lo) + Wide::from_f64(hi)) * 0.5;
+        let width = b - a;
+        [
+            (self.densities[i - 1], (b - mid) / width),
+            (self.densities[i], (mid - a) / width),
+        ]
+    }
+
+    fn integrate_segment(
+        &self,
+        mass: &mut RateIntegral<T>,
+        i: usize,
+        from: f64,
+        to: f64,
+        survival: Option<T>,
+    ) {
+        let dt = Wide::from_f64(to) - Wide::from_f64(from);
+        for (density, weight) in self.density_weights(i, from, to) {
+            if !weight.is_zero() {
+                if let Some(s) = survival {
+                    mass.add_fraction(density, dt * weight, s);
+                } else {
+                    mass.add(density, dt * weight);
+                }
+            }
+        }
+    }
+
+    pub(super) fn integral(&self, lo: f64, hi: f64) -> RateIntegral<T> {
+        self.integrate(lo, hi, None)
+    }
+
+    pub(super) fn conditional_mass(&self, lo: f64, hi: f64, survival: T) -> T {
+        self.integrate(lo, hi, Some(survival)).resolved()
+    }
+
+    fn integrate(&self, lo: f64, hi: f64, survival: Option<T>) -> RateIntegral<T> {
+        let mut mass = RateIntegral::zero();
+        let mut left = lo;
+        let mut i = self.times.partition_point(|&x| x <= left);
+        while left < hi {
+            let right = self.times.get(i).copied().unwrap_or(hi).min(hi);
+            self.integrate_segment(&mut mass, i, left, right, survival);
+            left = right;
+            i += 1;
+        }
+        mass
     }
 }
 
@@ -411,7 +562,7 @@ pub struct InterpolatedDefaultDensityCurve<T: Real = f64> {
     densities: Vec<T>,
     interpolation: DefaultDensityInterpolation,
     /// Exact cumulative default probability `\int_0^{t_i} p(u) du` at each node `i`.
-    cumulative_masses: Vec<DefaultMass<T>>,
+    cumulative_masses: Vec<RateIntegral<T>>,
 }
 
 impl<T: Real> InterpolatedDefaultDensityCurve<T> {
@@ -445,11 +596,11 @@ impl<T: Real> InterpolatedDefaultDensityCurve<T> {
                 densities,
                 interpolation,
             };
-            let mut mass = DefaultMass::zero();
+            let mut mass = RateIntegral::zero();
             curve.cumulative_masses.push(mass);
             for i in 1..curve.times.len() {
                 let (a, b) = (curve.times[i - 1], curve.times[i]);
-                curve.integrate_segment(&mut mass, i, a, b);
+                curve.grid().integrate_segment(&mut mass, i, a, b, None);
                 curve.cumulative_masses.push(mass.check()?);
             }
             Ok(curve)
@@ -524,42 +675,18 @@ impl<T: Real> InterpolatedDefaultDensityCurve<T> {
             return self.densities[0];
         }
         let i = self.times.partition_point(|&x| x < t);
-        let [(left, wl), (right, wr)] = self.density_weights(i, t, t);
-        if wr == 0. {
-            left
-        } else {
-            left * wl + right * wr
+        self.grid().at(i, t)
+    }
+
+    fn grid(&self) -> DensityGrid<'_, T> {
+        DensityGrid {
+            times: &self.times,
+            densities: &self.densities,
+            interpolation: self.interpolation,
         }
     }
 
-    // Both interpolants integrate exactly at the interval midpoint. Average the
-    // weights instead of rounding that midpoint onto an adjacent pillar.
-    fn density_weights(&self, i: usize, lo: f64, hi: f64) -> [(T, f64); 2] {
-        if i == self.times.len() {
-            return [(self.densities[i - 1], 1.), (T::zero(), 0.)];
-        }
-        if self.interpolation == DefaultDensityInterpolation::BackwardFlat
-            || (lo == hi && lo == self.times[i])
-        {
-            return [(self.densities[i], 1.), (T::zero(), 0.)];
-        }
-        let (a, b) = (self.times[i - 1], self.times[i]);
-        let weight = |x: f64, y: f64| (x / (b - a)).midpoint(y / (b - a));
-        [
-            (self.densities[i - 1], weight(b - lo, b - hi)),
-            (self.densities[i], weight(lo - a, hi - a)),
-        ]
-    }
-
-    fn integrate_segment(&self, mass: &mut DefaultMass<T>, i: usize, from: f64, to: f64) {
-        for (density, weight) in self.density_weights(i, from, to) {
-            if weight > 0. {
-                mass.add(density * ((to - from) * weight));
-            }
-        }
-    }
-
-    fn cumulative_mass(&self, t: f64) -> Result<DefaultMass<T>, CreditError> {
+    fn cumulative_mass(&self, t: f64) -> Result<RateIntegral<T>, CreditError> {
         if !t.is_finite() || t < 0.0 {
             return Err(CreditError::InvalidInput);
         }
@@ -579,7 +706,7 @@ impl<T: Real> InterpolatedDefaultDensityCurve<T> {
             let start = self.times[node];
             let mut mass = self.cumulative_masses[node];
             if t != start {
-                self.integrate_segment(&mut mass, i, start, t);
+                self.grid().integrate_segment(&mut mass, i, start, t, None);
             }
             mass.check()
         })
@@ -590,7 +717,7 @@ impl<T: Real> InterpolatedDefaultDensityCurve<T> {
     /// flat tail density would violate `S(t) > 0`.
     pub fn try_survival_probability(&self, t: f64) -> Result<T, CreditError> {
         let mass = self.cumulative_mass(t)?;
-        Ok((T::one() - mass.sum) - mass.correction)
+        Ok(mass.survival())
     }
 
     /// Exact survival probability `S(t) = 1 - \int_0^t p(u) du \in (0, 1]` on valid times
@@ -615,7 +742,8 @@ impl<T: Real> InterpolatedDefaultDensityCurve<T> {
         if !s.all_lanes_finite() || s.val() <= 0.0 {
             return T::from_f64(f64::NAN);
         }
-        self.default_density(t) / s
+        let i = self.times.partition_point(|&x| x < t);
+        self.grid().hazard(i, t, s)
     }
 
     /// Unconditional probability of default `\int_{t_1}^{t_2} p(u) du = S(t_1) - S(t_2)`.
@@ -639,18 +767,9 @@ impl<T: Real> InterpolatedDefaultDensityCurve<T> {
             }
             // Integrate only the requested interval. Subtracting two cumulative
             // masses can erase all default risk in a low-density period.
-            let mut mass = DefaultMass::zero();
-            let mut left = lo;
-            let mut i = self.times.partition_point(|&x| x <= left);
-            while left < hi {
-                let right = self.times.get(i).copied().unwrap_or(hi).min(hi);
-                self.integrate_segment(&mut mass, i, left, right);
-                left = right;
-                i += 1;
-            }
-            mass
+            self.grid().integral(lo, hi)
         };
-        let p = mass.sum + mass.correction;
+        let p = mass.resolved();
         if t1 > t2 { -p } else { p }
     }
 
@@ -662,17 +781,23 @@ impl<T: Real> InterpolatedDefaultDensityCurve<T> {
         if hi == lo {
             return T::zero();
         }
-        let mass = self.default_probability(lo, hi);
-        if !mass.all_lanes_finite() {
+        if lo == 0. {
+            return self.default_probability(lo, hi);
+        }
+        if hi > self.max_time() && !TapeScope::probe(|| self.cumulative_mass(hi).is_ok()) {
             return T::from_f64(f64::NAN);
         }
         let survival = self.survival_probability(lo);
+        let mass = self.grid().conditional_mass(lo, hi, survival);
+        if !mass.all_lanes_finite() {
+            return T::from_f64(f64::NAN);
+        }
         // Use the smaller of the two conditional probabilities. This keeps
         // near-certain default bounded even when the interval rounds upward.
-        if mass.val() > 0.5 * survival.val() {
+        if mass.val() > 0.5 {
             T::one() - self.survival_probability(hi) / survival
         } else {
-            mass / survival
+            mass
         }
     }
 }

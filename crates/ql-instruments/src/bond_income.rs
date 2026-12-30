@@ -75,32 +75,36 @@ impl<T: Real> BondIncomeSource<T> for &DatedFixedBond {
     fn accrued_per_100(&mut self, date: Date) -> Result<T, Self::Error> {
         DatedFixedBond::accrued_per_100(self, date).map(T::from_f64)
     }
+    fn amount_at(&mut self, i: usize) -> Result<T, Self::Error> {
+        let coupons = self.fixed_coupons();
+        let amount = if let Some(c) = coupons.get(i) {
+            c.interest(c.accrual_start, c.accrual_end)?
+        } else {
+            self.principal_payments()
+                .get(i - coupons.len())
+                .ok_or(DatedFixedBondError::InvalidDates)?
+                .amount
+        };
+        Ok(T::from_f64(amount))
+    }
     fn cash_at(&mut self, i: usize) -> Result<BondIncomeMark<T>, Self::Error> {
-        let (amount, bps) = if let Some(c) = self.fixed_coupons().get(i) {
+        let amount = self.amount_at(i)?;
+        let bps = if let Some(c) = self.fixed_coupons().get(i) {
             let tau = c.rate.day_counter().year_fraction(
                 c.accrual_start,
                 c.accrual_end,
                 Some(c.reference_start),
                 Some(c.reference_end),
             );
-            (
-                c.interest(c.accrual_start, c.accrual_end)?,
-                c.notional * 0.0001 * tau,
-            )
+            c.notional * 0.0001 * tau
         } else {
-            (
-                self.principal_payments()
-                    .get(i - self.fixed_coupons().len())
-                    .ok_or(DatedFixedBondError::InvalidDates)?
-                    .amount,
-                0.,
-            )
+            0.
         };
         if !bps.is_finite() || bps < 0. {
             return Err(DatedFixedBondError::InvalidNotional);
         }
         Ok(BondIncomeMark {
-            amount: T::from_f64(amount),
+            amount,
             coupon_bps: T::from_f64(bps),
         })
     }

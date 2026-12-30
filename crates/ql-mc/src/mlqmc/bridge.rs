@@ -21,12 +21,12 @@ fn splitmix64(mut x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Deterministically derive a nonzero `u32` Owen-scramble seed for a given
+/// Deterministically derive a nonzero `u32` Owen-scramble seed candidate for a given
 /// `(base_seed, level, replicate)` tuple.
 ///
-/// Distinct levels and replicates receive independent scramble seeds so level
-/// estimators $\hat Y_\ell$ and replicate means $\bar Y_{\ell, r}$ are
-/// statistically independent.
+/// The MLQMC estimators resolve collisions in level and replicate order.
+/// The QuantLib Burley mode also checks the first group of coordinate
+/// scrambles after expanding each candidate through MT19937.
 pub fn derive_mlqmc_scramble_seed(base_seed: u64, level: usize, replicate: usize) -> u32 {
     let mut h = splitmix64(base_seed ^ 0x517c_c1b7_2722_0a95);
     h = splitmix64(
@@ -43,15 +43,56 @@ pub fn derive_mlqmc_scramble_seed(base_seed: u64, level: usize, replicate: usize
     if s == 0 { 1 } else { s }
 }
 
+// Replay earlier levels so adaptive, fixed and SIMD estimators use identical
+// streams. A replacement must also avoid all later original draws.
+pub(super) fn level_scrambles(
+    base: u64,
+    level: usize,
+    replicates: usize,
+    mode: MlqmcScrambleMode,
+) -> impl Iterator<Item = u32> {
+    use std::collections::HashSet;
+    let key = move |seed| match mode {
+        MlqmcScrambleMode::OwenDigitalNet => seed,
+        MlqmcScrambleMode::QuantLibBurley => QuantLibBurleySobol::first_group(seed),
+    };
+    let mut used = HashSet::with_capacity((level + 1) * replicates);
+    let mut reserved: Option<HashSet<u32>> = None;
+    let mut assign = move |l, r| {
+        let mut seed = derive_mlqmc_scramble_seed(base, l, r);
+        if used.insert(key(seed)) {
+            return seed;
+        }
+        let originals = reserved.get_or_insert_with(|| {
+            (0..=super::MLQMC_MAX_LEVEL_CAP)
+                .flat_map(|l| (0..replicates).map(move |r| derive_mlqmc_scramble_seed(base, l, r)))
+                .map(key)
+                .collect()
+        });
+        loop {
+            seed = seed.wrapping_add(0x9e37_79b9);
+            let candidate = key(seed);
+            if seed != 0 && !originals.contains(&candidate) && used.insert(candidate) {
+                return seed;
+            }
+        }
+    };
+    for l in 0..level {
+        for r in 0..replicates {
+            assign(l, r);
+        }
+    }
+    (0..replicates).map(move |r| assign(level, r))
+}
+
 /// Scrambling strategy for Owen-randomized Sobol points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MlqmcScrambleMode {
-    /// Exact Owen nested-uniform-scrambled $(t, m, s)$-net in base 2 built from
-    /// [`SobolGenerator::try_with_family`]. For every power of two $N = 2^m$,
-    /// ordinals `0..N` stratify every 1D and $(t, m, s)$ elementary interval
-    /// without a skip-origin boundary break, achieving full $O(N^{-3+\varepsilon})$
-    /// smooth RQMC variance decay while keeping prefix coordinates bit-exact
-    /// across dimensions.
+    /// Base-2 digital net built from [`SobolGenerator::try_with_family`] with
+    /// [Burley's hash-based permutations](https://jcgt.org/published/0009/04/01/paper.pdf#page=15).
+    /// Power-of-two prefixes include rank zero before permutation and preserve
+    /// net stratification. Variance decay depends on the integrand and the
+    /// pseudorandom scrambles.
     OwenDigitalNet,
     /// Direct delegation to [`QuantLibBurleySobol::try_with_family`] (C++
     /// QuantLib Burley 2020 hash-scrambled Sobol stream), also preserving
@@ -91,55 +132,13 @@ impl HierarchicalSobolStream {
         }
         let backend = match mode {
             MlqmcScrambleMode::OwenDigitalNet => {
-                let dirs =
+                let directions =
                     SobolGenerator::try_with_family(dimension, family, direction_seed)?.dir_nums;
-                Self::from_directions(Arc::new(dirs), scramble_seed)
-            }
-            MlqmcScrambleMode::QuantLibBurley => {
-                let ql = QuantLibBurleySobol::try_with_family(
-                    dimension,
-                    family,
-                    direction_seed,
-                    scramble_seed,
-                )?;
-                SobolBackend::QuantLibBurley(ql)
-            }
-        };
-        Ok(Self { dimension, backend })
-    }
-
-    /// Construct a stream reusing precomputed direction numbers across replicates
-    /// at the same level (used internally to avoid redundant direction-table builds).
-    pub(crate) fn from_shared_directions(
-        dimension: usize,
-        directions: Option<Arc<Vec<[u32; 32]>>>,
-        family: SobolFamily,
-        direction_seed: u32,
-        scramble_seed: u32,
-        mode: MlqmcScrambleMode,
-    ) -> Result<Self, MlqmcError> {
-        if scramble_seed == 0 {
-            return Err(MlqmcError::Qmc(QmcError::InvalidSeed));
-        }
-        let backend = match mode {
-            MlqmcScrambleMode::OwenDigitalNet => {
-                let dirs = match directions {
-                    Some(dirs) => {
-                        if dirs.len() != dimension {
-                            return Err(MlqmcError::DimensionMismatch {
-                                expected: dimension,
-                                actual: dirs.len(),
-                                context: "shared Sobol directions",
-                            });
-                        }
-                        dirs
-                    }
-                    None => Arc::new(
-                        SobolGenerator::try_with_family(dimension, family, direction_seed)?
-                            .dir_nums,
-                    ),
-                };
-                Self::from_directions(dirs, scramble_seed)
+                SobolBackend::OwenDigitalNet {
+                    directions: Arc::new(directions),
+                    shuffle_seed: 0,
+                    coord_seeds: Vec::with_capacity(dimension),
+                }
             }
             MlqmcScrambleMode::QuantLibBurley => {
                 SobolBackend::QuantLibBurley(QuantLibBurleySobol::try_with_family(
@@ -150,20 +149,30 @@ impl HierarchicalSobolStream {
                 )?)
             }
         };
-        Ok(Self { dimension, backend })
+        let mut stream = Self { dimension, backend };
+        if mode == MlqmcScrambleMode::OwenDigitalNet {
+            stream.reseed(scramble_seed)?;
+        }
+        Ok(stream)
     }
 
-    fn from_directions(directions: Arc<Vec<[u32; 32]>>, scramble_seed: u32) -> SobolBackend {
-        let dim = directions.len();
-        let shuffle_seed = hash_combine_u32(scramble_seed, 0x9e37_79b9);
-        let coord_seeds = (0..dim)
-            .map(|j| hash_combine_u32(scramble_seed, (j as u32).wrapping_add(1)))
-            .collect();
-        SobolBackend::OwenDigitalNet {
-            directions,
-            shuffle_seed,
-            coord_seeds,
+    fn reseed(&mut self, seed: u32) -> Result<(), MlqmcError> {
+        if seed == 0 {
+            return Err(MlqmcError::Qmc(QmcError::InvalidSeed));
         }
+        match &mut self.backend {
+            SobolBackend::OwenDigitalNet {
+                shuffle_seed,
+                coord_seeds,
+                ..
+            } => {
+                *shuffle_seed = hash_combine_u32(seed, 0x9e37_79b9);
+                coord_seeds.clear();
+                coord_seeds.extend((1..=self.dimension).map(|j| hash_combine_u32(seed, j as u32)));
+            }
+            SobolBackend::QuantLibBurley(ql) => ql.reseed(seed)?,
+        }
+        Ok(())
     }
 
     /// Number of Sobol coordinates produced per draw.
@@ -295,13 +304,12 @@ pub struct HierarchicalSobolTree {
     coarse_steps: Option<usize>,
     stream: HierarchicalSobolStream,
     level0_bridge: Option<FactorBrownianBridge>,
-    level0_sqrt_dt: f64,
+    level0_scale: f64,
     normals: Vec<f64>,
     bridge_scratch: Vec<f64>,
     level0_dw: Vec<f64>,
     buf_a: Vec<f64>,
     buf_b: Vec<f64>,
-    fine_in_b: bool,
 }
 
 impl HierarchicalSobolTree {
@@ -346,9 +354,25 @@ impl HierarchicalSobolTree {
         let fine_steps = base_steps << level;
         let coarse_steps = (level > 0).then(|| base_steps << (level - 1));
         let level0_dim = base_steps * factors;
+        // A subnormal spacing can round uniform dates to unequal or
+        // duplicate times. Build on [0,1] and restore Brownian units.
+        let unit_grid = maturity / (base_steps as f64) < f64::MIN_POSITIVE;
+        let level0_scale = if unit_grid || base_steps == 1 {
+            maturity.sqrt()
+        } else {
+            1.
+        };
         let level0_bridge = if base_steps > 1 {
+            let horizon = if unit_grid { 1. } else { maturity };
             let times: Vec<f64> = (1..=base_steps)
-                .map(|j| maturity * (j as f64) / (base_steps as f64))
+                .map(|j| {
+                    let numerator = horizon * j as f64;
+                    if numerator.is_finite() {
+                        numerator / base_steps as f64
+                    } else {
+                        horizon * (j as f64 / base_steps as f64)
+                    }
+                })
                 .collect();
             Some(FactorBrownianBridge::try_new(
                 factors,
@@ -358,7 +382,6 @@ impl HierarchicalSobolTree {
         } else {
             None
         };
-        let level0_sqrt_dt = (maturity / (base_steps as f64)).sqrt();
         let bridge_scratch_len = level0_bridge
             .as_ref()
             .map_or(0, FactorBrownianBridge::scratch_len);
@@ -371,13 +394,12 @@ impl HierarchicalSobolTree {
             coarse_steps,
             stream,
             level0_bridge,
-            level0_sqrt_dt,
+            level0_scale,
             normals: vec![0.0; dim],
             bridge_scratch: vec![0.0; bridge_scratch_len],
             level0_dw: vec![0.0; level0_dim],
             buf_a: vec![0.0; dim],
             buf_b: vec![0.0; dim],
-            fine_in_b: false,
         })
     }
 
@@ -416,27 +438,7 @@ impl HierarchicalSobolTree {
         ordinal: u32,
     ) -> Result<HierarchicalBrownianIncrements<'_>, MlqmcError> {
         self.stream.normal_point_at(ordinal, &mut self.normals)?;
-        self.transform_normals_in_place()?;
-        let fine_len = self.fine_steps * self.factors;
-        let coarse_len = self.coarse_steps.map(|s| s * self.factors);
-        let (fine_dw, coarse_dw) = if self.level == 0 {
-            (&self.buf_a[..fine_len], None)
-        } else if self.fine_in_b {
-            (
-                &self.buf_b[..fine_len],
-                Some(&self.buf_a[..coarse_len.unwrap()]),
-            )
-        } else {
-            (
-                &self.buf_a[..fine_len],
-                Some(&self.buf_b[..coarse_len.unwrap()]),
-            )
-        };
-        Ok(HierarchicalBrownianIncrements {
-            fine_dw,
-            coarse_dw,
-            level0_dw: &self.level0_dw,
-        })
+        self.transform_normals_in_place()
     }
 
     /// Transform an externally supplied slice of standard normals (`len == dimension()`)
@@ -453,30 +455,12 @@ impl HierarchicalSobolTree {
             });
         }
         self.normals.copy_from_slice(normals);
-        self.transform_normals_in_place()?;
-        let fine_len = self.fine_steps * self.factors;
-        let coarse_len = self.coarse_steps.map(|s| s * self.factors);
-        let (fine_dw, coarse_dw) = if self.level == 0 {
-            (&self.buf_a[..fine_len], None)
-        } else if self.fine_in_b {
-            (
-                &self.buf_b[..fine_len],
-                Some(&self.buf_a[..coarse_len.unwrap()]),
-            )
-        } else {
-            (
-                &self.buf_a[..fine_len],
-                Some(&self.buf_b[..coarse_len.unwrap()]),
-            )
-        };
-        Ok(HierarchicalBrownianIncrements {
-            fine_dw,
-            coarse_dw,
-            level0_dw: &self.level0_dw,
-        })
+        self.transform_normals_in_place()
     }
 
-    fn transform_normals_in_place(&mut self) -> Result<(), MlqmcError> {
+    fn transform_normals_in_place(
+        &mut self,
+    ) -> Result<HierarchicalBrownianIncrements<'_>, MlqmcError> {
         let d = self.factors;
         let m0 = self.base_steps;
         let level0_dim = m0 * d;
@@ -488,9 +472,14 @@ impl HierarchicalSobolTree {
                 &mut self.bridge_scratch,
                 BridgeUnits::Physical,
             )?;
+            if self.level0_scale != 1. {
+                for x in &mut self.buf_a[..level0_dim] {
+                    *x *= self.level0_scale;
+                }
+            }
         } else {
             for f in 0..d {
-                let dw = self.level0_sqrt_dt * self.normals[f];
+                let dw = self.level0_scale * self.normals[f];
                 if !dw.is_finite() {
                     return Err(MlqmcError::Bridge(crate::BridgeError::NonFinite));
                 }
@@ -503,8 +492,12 @@ impl HierarchicalSobolTree {
         for k in 1..=self.level {
             let prev_steps = m0 << (k - 1);
             let curr_steps = prev_steps << 1;
-            let dt_k = self.maturity / (curr_steps as f64);
-            let sigma_mid = (0.5 * dt_k).sqrt();
+            let variance = 0.5 * (self.maturity / curr_steps as f64);
+            let sigma_mid = if variance.is_normal() {
+                variance.sqrt()
+            } else {
+                self.maturity.sqrt() / ((2 * curr_steps) as f64).sqrt()
+            };
             let coord_offset = d * prev_steps;
 
             let (src, dst) = if src_is_a {
@@ -539,12 +532,21 @@ impl HierarchicalSobolTree {
         }
         // If src_is_a is false after the loop, the finest result is in buf_b
         // and the coarse (level - 1) result remains intact in buf_a (and vice versa).
-        self.fine_in_b = !src_is_a;
-        Ok(())
+        let (fine, coarse) = if src_is_a {
+            (&self.buf_a, &self.buf_b)
+        } else {
+            (&self.buf_b, &self.buf_a)
+        };
+        Ok(HierarchicalBrownianIncrements {
+            fine_dw: fine,
+            coarse_dw: self.coarse_steps.map(|steps| &coarse[..steps * d]),
+            level0_dw: &self.level0_dw,
+        })
     }
 
     /// Pack up to 8 consecutive QMC ordinals (`start_ordinal .. start_ordinal + valid_lanes`)
     /// into 8-lane [`F64x8`] increment arrays, filling inactive tail lanes with `0.0`.
+    /// Invalid batch sizes, buffers and exhausted ordinal ranges leave outputs unchanged.
     pub fn sample_increments_batch8(
         &mut self,
         start_ordinal: u32,
@@ -553,7 +555,9 @@ impl HierarchicalSobolTree {
         mut coarse_out: Option<&mut [F64x8]>,
         level0_out: &mut [F64x8],
     ) -> Result<(), MlqmcError> {
-        let lanes = valid_lanes.min(8);
+        if valid_lanes > 8 {
+            return Err(MlqmcError::InvalidInput("valid_lanes must be in 0..=8"));
+        }
         let fine_len = self.fine_steps * self.factors;
         let level0_len = self.base_steps * self.factors;
         if fine_out.len() != fine_len {
@@ -570,15 +574,19 @@ impl HierarchicalSobolTree {
                 context: "SIMD batch level0_out",
             });
         }
-        if let (Some(c_steps), Some(c_out)) = (self.coarse_steps, coarse_out.as_deref())
-            && c_out.len() != c_steps * self.factors
+        let coarse_len = self.coarse_steps.unwrap_or(0) * self.factors;
+        if let Some(c_out) = coarse_out.as_deref()
+            && c_out.len() != coarse_len
         {
             return Err(MlqmcError::DimensionMismatch {
-                expected: c_steps * self.factors,
+                expected: coarse_len,
                 actual: c_out.len(),
                 context: "SIMD batch coarse_out",
             });
         }
+        start_ordinal
+            .checked_add(valid_lanes as u32)
+            .ok_or(MlqmcError::Qmc(QmcError::Exhausted))?;
 
         fine_out.fill(F64x8::splat(0.0));
         level0_out.fill(F64x8::splat(0.0));
@@ -586,10 +594,8 @@ impl HierarchicalSobolTree {
             c_out.fill(F64x8::splat(0.0));
         }
 
-        for lane in 0..lanes {
-            let ordinal = start_ordinal
-                .checked_add(lane as u32)
-                .ok_or(MlqmcError::Qmc(QmcError::Exhausted))?;
+        for lane in 0..valid_lanes {
+            let ordinal = start_ordinal + lane as u32;
             let inc = self.sample_increments_at(ordinal)?;
             for (dst, &val) in fine_out.iter_mut().zip(inc.fine_dw.iter()) {
                 dst[lane] = val;
@@ -607,100 +613,39 @@ impl HierarchicalSobolTree {
     }
 }
 
-/// Build shared Sobol direction numbers for a level so all $R$ replicates share
-/// one direction-number table when using [`MlqmcScrambleMode::OwenDigitalNet`].
-pub(crate) fn shared_sobol_directions(
-    dimension: usize,
-    family: SobolFamily,
-    direction_seed: u32,
-    mode: MlqmcScrambleMode,
-) -> Result<Option<Arc<Vec<[u32; 32]>>>, MlqmcError> {
-    match mode {
-        MlqmcScrambleMode::OwenDigitalNet => {
-            let dirs = SobolGenerator::try_with_family(dimension, family, direction_seed)?.dir_nums;
-            Ok(Some(Arc::new(dirs)))
-        }
-        MlqmcScrambleMode::QuantLibBurley => {
-            if !(1..=crate::MAX_SOBOL_DIMENSION).contains(&dimension) {
-                return Err(MlqmcError::Qmc(QmcError::InvalidDimension));
-            }
-            Ok(None)
-        }
-    }
-}
-
-/// Shared per-level Sobol direction-number and per-replicate [`HierarchicalSobolTree`]
-/// cache used by adaptive MLQMC level evaluators.
-pub(crate) struct SobolTreeCache {
-    base_steps: usize,
-    factors: usize,
-    sobol_family: SobolFamily,
-    direction_seed: u32,
-    scramble_mode: MlqmcScrambleMode,
-    directions: Vec<Option<Arc<Vec<[u32; 32]>>>>,
-    trees: Vec<Vec<Option<HierarchicalSobolTree>>>,
+/// Random access needs no cursor per replicate. Reuse the direction
+/// numbers, bridge plan and scratch buffers of one tree per visited level.
+pub(super) struct SobolTreeCache {
+    params: SobolLevelParams,
+    trees: Vec<Option<HierarchicalSobolTree>>,
 }
 
 impl SobolTreeCache {
-    pub(crate) fn new(base_steps: usize, factors: usize, cfg: &MlqmcConfig) -> Self {
+    pub(super) fn new(base_steps: usize, factors: usize, cfg: &MlqmcConfig) -> Self {
         Self {
-            base_steps,
-            factors,
-            sobol_family: cfg.sobol_family,
-            direction_seed: cfg.direction_seed,
-            scramble_mode: cfg.scramble_mode,
-            directions: Vec::new(),
+            params: SobolLevelParams::from_cfg(base_steps, factors, cfg),
             trees: Vec::new(),
         }
     }
 
-    pub(crate) fn get_or_build(
+    pub(super) fn get_or_build(
         &mut self,
         level: usize,
-        replicate: usize,
         scramble_seed: u32,
     ) -> Result<&mut HierarchicalSobolTree, MlqmcError> {
-        let dim = MlqmcConfig::check_dimension(self.factors, self.base_steps, level)?;
-        if self.directions.len() <= level {
-            self.directions.resize_with(level + 1, || None);
-            self.trees.resize_with(level + 1, Vec::new);
+        let p = self.params;
+        if self.trees.len() <= level {
+            MlqmcConfig::check_dimension(p.factors, p.base_steps, level)?;
+            self.trees.resize_with(level + 1, || None);
         }
-        let dirs = if let Some(existing) = &self.directions[level] {
-            Some(Arc::clone(existing))
-        } else {
-            let built = shared_sobol_directions(
-                dim,
-                self.sobol_family,
-                self.direction_seed,
-                self.scramble_mode,
-            )?;
-            if let Some(arc) = &built {
-                self.directions[level] = Some(Arc::clone(arc));
+        let slot = &mut self.trees[level];
+        match slot {
+            Some(tree) => {
+                tree.stream.reseed(scramble_seed)?;
+                Ok(tree)
             }
-            built
-        };
-        if self.trees[level].len() <= replicate {
-            self.trees[level].resize_with(replicate + 1, || None);
+            None => Ok(slot.insert(p.tree(level, scramble_seed)?)),
         }
-        if self.trees[level][replicate].is_none() {
-            let stream = HierarchicalSobolStream::from_shared_directions(
-                dim,
-                dirs,
-                self.sobol_family,
-                self.direction_seed,
-                scramble_seed,
-                self.scramble_mode,
-            )?;
-            let tree = HierarchicalSobolTree::from_stream(
-                self.base_steps,
-                level,
-                self.factors,
-                1.0,
-                stream,
-            )?;
-            self.trees[level][replicate] = Some(tree);
-        }
-        Ok(self.trees[level][replicate].as_mut().unwrap())
     }
 }
 
@@ -718,6 +663,19 @@ pub(crate) struct SobolLevelParams {
 }
 
 impl SobolLevelParams {
+    fn tree(self, level: usize, seed: u32) -> Result<HierarchicalSobolTree, MlqmcError> {
+        HierarchicalSobolTree::try_new(
+            self.base_steps,
+            level,
+            self.factors,
+            1.,
+            self.sobol_family,
+            self.direction_seed,
+            seed,
+            self.scramble_mode,
+        )
+    }
+
     pub(crate) fn from_alloc(
         base_steps: usize,
         factors: usize,
@@ -754,30 +712,12 @@ pub(crate) fn for_each_replicate_tree(
     params: SobolLevelParams,
     mut f: impl FnMut(&mut HierarchicalSobolTree) -> Result<(), MlqmcError>,
 ) -> Result<(), MlqmcError> {
-    let dim = MlqmcConfig::check_dimension(params.factors, params.base_steps, level)?;
-    let dirs = shared_sobol_directions(
-        dim,
-        params.sobol_family,
-        params.direction_seed,
-        params.scramble_mode,
-    )?;
-    for r in 0..params.replicates {
-        let scramble_seed = derive_mlqmc_scramble_seed(params.seed, level, r);
-        let stream = HierarchicalSobolStream::from_shared_directions(
-            dim,
-            dirs.clone(),
-            params.sobol_family,
-            params.direction_seed,
-            scramble_seed,
-            params.scramble_mode,
-        )?;
-        let mut tree = HierarchicalSobolTree::from_stream(
-            params.base_steps,
-            level,
-            params.factors,
-            1.0,
-            stream,
-        )?;
+    MlqmcConfig::check_dimension(params.factors, params.base_steps, level)?;
+    let mut seeds = level_scrambles(params.seed, level, params.replicates, params.scramble_mode);
+    let mut tree = params.tree(level, seeds.next().expect("nonempty allocation"))?;
+    f(&mut tree)?;
+    for seed in seeds {
+        tree.stream.reseed(seed)?;
         f(&mut tree)?;
     }
     Ok(())

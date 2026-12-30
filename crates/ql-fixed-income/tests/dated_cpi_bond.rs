@@ -359,3 +359,29 @@ fn dated_cpi_bond_and_principal_floor_tape_rollback_on_err_zero_leak() {
         tape.clear();
     }
 }
+
+#[test]
+fn projected_nominal_yield_is_certified_against_the_frozen_price() {
+    let b = bond(Flat, false, CpiBondPrincipal::Full);
+    let settle = d(2024, 12, 16);
+    let projected = b
+        .project_settlement(settle, settle, &history(settle), |_| Ok::<_, E>(105.))
+        .unwrap();
+    let comp = Compounding::Compounded(Frequency::Semiannual);
+    let bracket = ((-2_f64).next_up(), 0.05);
+    let price = |y| {
+        projected
+            .price_at_nominal_yield(&InterestRate::try_new(y, Dc::Act365Fixed, comp).unwrap())
+            .unwrap()
+            .dirty_per_100
+    };
+    let solve = |p| {
+        projected.nominal_yield_from_price(DatedBondPrice::Dirty(p), Dc::Act365Fixed, comp, bracket)
+    };
+    let y = -2. + 6. * 2_f64.powi(-52);
+    assert_eq!(solve(price(y)), Ok(y));
+    assert_eq!(
+        solve(price(y).midpoint(price(y.next_up()))),
+        Err(E::UnidentifiableYield)
+    );
+}

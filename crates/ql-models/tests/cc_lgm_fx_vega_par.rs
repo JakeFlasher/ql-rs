@@ -63,6 +63,31 @@ fn cc_lgm_fx_vega_par_identity_lower_triangular_and_central_fd_vs_analytic_engin
     .unwrap();
     let conv_cam = CcLgmFxOptionVegaParConverter::from_cam(&cam, 0, &option_times).unwrap();
     assert_eq!(conv, conv_cam);
+    let mut stale = conv.clone();
+    let v = vec![1.; stale.option_times.len()];
+    stale.option_times[1] = stale.option_times[0];
+    assert!(matches!(
+        stale.convert_model_sigma_sensi_to_par_vega(&v),
+        Err(CrossAssetError::InvalidKnotTimes(_))
+    ));
+    stale.option_times[1] = conv.option_times[1];
+    stale.dpardzero[1][1] = 0.;
+    assert!(matches!(
+        stale.convert_par_vega_to_model_sigma_sensi(&v),
+        Err(CrossAssetError::CalibrationFailed { step: 1, .. })
+    ));
+    let mut broken = conv_cam;
+    broken.dzerodpar[0].clear();
+    let sens = vec![1.; option_times.len()];
+    assert!(matches!(
+        broken.convert_model_sigma_sensi_to_par_vega(&sens),
+        Err(CrossAssetError::ParameterLengthMismatch(_))
+    ));
+    broken.dpardzero.pop();
+    assert!(matches!(
+        broken.convert_par_vega_to_model_sigma_sensi(&sens),
+        Err(CrossAssetError::ParameterLengthMismatch(_))
+    ));
 
     let engine = AnalyticCcLgmFxOptionEngine::try_new(
         &ir_dom,
@@ -703,5 +728,116 @@ fn dual_dual2_tapevar_ad_through_converter_and_arena_tape_rollback() {
 
         let mut tape = guard.stop().unwrap();
         tape.clear();
+    }
+}
+
+#[test]
+fn rapid_hull_white_offset_keeps_the_fx_vega_boundary_layer() {
+    // At ρ = −1, η = σ κ and constant spot volatility σ, the total
+    // loading is σ exp(−κ(1−u)). The derivative in the FX bucket
+    // integrates exp(−κ(1−u)) with the rate loading held fixed.
+    let z = IrLgm1fParametrization::from_lgm_constant(0., 0.).unwrap();
+    let fx = FxBsComponent::constant(1., 0.25).unwrap();
+    for k in [1e4, 1e6, 1e16, 1e100, 1e200] {
+        let d = IrLgm1fParametrization::from_hull_white_constant(k, 0.25 * k).unwrap();
+        let v = CcLgmFxOptionVegaParConverter::try_new(&d, &z, &fx, 0., -1., 0., &[1.]).unwrap();
+        let expected = (2. / k).sqrt();
+        assert_close(v.dpardzero[0][0] / expected, 1., 2e-12, "fast FX vega");
+        assert_close(v.dzerodpar[0][0] * expected, 1., 2e-12, "fast inverse");
+    }
+}
+
+#[test]
+fn adjacent_fx_vega_buckets_keep_active_shifts_and_resolve_nonzero_diagonals() {
+    let c = Dual2::<1>::from_value;
+    let zr = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    let t = 1_f64.next_up();
+    for scale in [0.2, 1e-200, 1e160] {
+        let sigma = Dual2::variable(1., 0) * scale;
+        let quote = |expiry| FxOptionQuote::new(expiry, sigma);
+        let fx =
+            calibrate_cam_fx_vols(c(1.), &zr, &zr, c(0.), c(0.), c(0.), &[quote(1.), quote(t)])
+                .unwrap();
+        let conv =
+            CcLgmFxOptionVegaParConverter::try_new(&zr, &zr, &fx, c(0.), c(0.), c(0.), &[1., t])
+                .unwrap();
+        for v in [fx.vols()[0], fx.vols()[1], conv.base_implied_vols[1]] {
+            let v = v / scale;
+            assert_close(v.val, 1., 1e-13, "constant volatility");
+            assert_close(v.d1[0], 1., 1e-13, "parallel shift");
+            assert_close(v.d2[0][0], 0., 1e-13, "parallel curvature");
+        }
+        let d = conv.dpardzero[1][1];
+        assert_close(d.val * t / (t - 1.), 1., 1e-13, "narrow positive diagonal");
+        assert_close(d.d1[0] * t / (t - 1.), 0., 1e-13, "row shift");
+        assert_close(conv.dzerodpar[1][1].val * d.val, 1., 1e-13, "inverse");
+        assert!(matches!(
+            CcLgmFxOptionVegaParConverter::try_new(&zr, &zr, &fx, c(0.), c(0.), c(0.), &[1., 1.]),
+            Err(CrossAssetError::InvalidKnotTimes(_))
+        ));
+    }
+}
+
+#[test]
+fn fx_variance_and_strip_preserve_nested_quote_risk() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    let v = J::variable(Dual2::variable(0.25, 0));
+    let fx = FxBsComponent::piecewise(c(1.), vec![1.], vec![c(0.2), v]).unwrap();
+    let e = AnalyticCcLgmFxOptionEngine::try_new(&ir, &ir, &fx, c(0.), c(0.), c(0.)).unwrap();
+    let vol = e.implied_volatility(2.).unwrap();
+    let quotes = [FxOptionQuote::new(1., c(0.2)), FxOptionQuote::new(2., v)];
+    let fit = calibrate_cam_fx_vols(c(1.), &ir, &ir, c(0.), c(0.), c(0.), &quotes).unwrap();
+    for (got, reference) in [
+        (vol, ((v * v + 0.04) * 0.5).sqrt()),
+        (fit.vols()[1], (v * v * 2. - 0.04).sqrt()),
+    ] {
+        assert_close(
+            got.dv.d2[0][0],
+            reference.dv.d2[0][0],
+            1e-11,
+            "third quote derivative",
+        );
+    }
+}
+
+#[test]
+fn fx_integrated_variance_respects_the_interval_even_if_sigma_squared_is_unrepresentable() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    // The volatility can have ordinary scale while the quote seed
+    // and the interval cancel. The Hessian is 2 Δt (dσ/dq)².
+    for (dt, seed) in [(1e-200, 1e200), (1e200, 1e-200)] {
+        let sigma = c(0.25) + D::variable(0., 0) * seed;
+        let fx = FxBsComponent::constant(c(1.), sigma).unwrap();
+        let engine =
+            AnalyticCcLgmFxOptionEngine::try_new(&ir, &ir, &fx, c(0.), c(0.), c(0.)).unwrap();
+        let var = engine.implied_variance(dt).unwrap();
+        assert_close(var.val / dt, 0.0625, 1e-14, "ordinary volatility");
+        assert_close(var.d1[0], 0.5, 1e-14, "scaled variance slope");
+        assert_close(var.d2[0][0] / seed, 2., 1e-14, "scaled variance curvature");
+    }
+    for (s, t, expected) in [(1e160, 1e-40, 1e280), (1e-170, 1e40, 1e-300)] {
+        let v = D::variable(1., 0) * s;
+        for fx in [
+            FxBsComponent::constant(c(1.), v).unwrap(),
+            FxBsComponent::piecewise(c(1.), vec![t * 0.5], vec![v, v]).unwrap(),
+        ] {
+            let e =
+                AnalyticCcLgmFxOptionEngine::try_new(&ir, &ir, &fx, c(0.), c(0.), c(0.)).unwrap();
+            for var in [
+                fx.variance(t),
+                fx.variance(t * 0.5) * 2.,
+                e.implied_variance(t).unwrap(),
+                e.forward_implied_variance(t * 0.5, t).unwrap() * 2.,
+            ] {
+                let x = var / expected;
+                assert_close(x.val, 1., 1e-13, "integrated variance");
+                assert_close(x.d1[0], 2., 1e-13, "variance slope");
+                assert_close(x.d2[0][0], 2., 1e-13, "variance curvature");
+            }
+        }
     }
 }

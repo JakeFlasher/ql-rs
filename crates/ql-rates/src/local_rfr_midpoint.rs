@@ -1,6 +1,6 @@
 //! QuantLib/ORE midpoint approximation for a *one-sided* local overnight
 //! bound, not a joint daily-reset model. All values are undiscounted.
-use crate::{OptionletError, OptionletModel};
+use crate::{OptionletError, OptionletModel, rfr::overnight_amount};
 use ql_ad::Real;
 use ql_curves::{RateIndexError, YieldTermStructure, forecast_log_growth};
 use ql_instruments::{
@@ -80,7 +80,7 @@ pub fn price_local_rfr_midpoint<T: Real, C: YieldTermStructure<T> + ?Sized>(
                       covered_amount: T,
                       naked_rate: T,
                       midpoint_time| {
-            let naked_amount = naked_rate * coupon.accrual_fraction() * notional;
+            let naked_amount = overnight_amount(naked_rate, coupon.accrual_fraction(), notional);
             if ![covered_rate, covered_amount, naked_rate, naked_amount]
                 .iter()
                 .all(|v| v.all_lanes_finite())
@@ -105,7 +105,20 @@ pub fn price_local_rfr_midpoint<T: Real, C: YieldTermStructure<T> + ?Sized>(
             OvernightLocalProjection::KnownOnly,
         ) {
             Ok(v) => {
-                let naked = (v.bounded_rate - v.plain.rate).abs();
+                let mut naked = (v.bounded_rate - v.plain.rate).abs();
+                // An outside spread cancels in the standalone option. Reprice
+                // just that difference if adding the spread erased its digits.
+                if !coupon.convention().daily_spread && naked.val() < 1e-8 * spread.val().abs() {
+                    let unspread = coupon.local_bounded_value(
+                        market,
+                        1.,
+                        gearing,
+                        T::zero(),
+                        bound,
+                        OvernightLocalProjection::KnownOnly,
+                    )?;
+                    naked = (unspread.bounded_rate - unspread.plain.rate).abs();
+                }
                 return finish(v.plain, v.bounded_rate, v.bounded_amount, naked, None);
             }
             Err(OvernightCouponError::UnresolvedLocalReset(_)) => (),
@@ -281,7 +294,7 @@ pub fn price_local_rfr_midpoint<T: Real, C: YieldTermStructure<T> + ?Sized>(
         finish(
             plain,
             covered,
-            covered * coupon.accrual_fraction() * notional,
+            overnight_amount(covered, coupon.accrual_fraction(), notional),
             naked,
             Some(mid),
         )

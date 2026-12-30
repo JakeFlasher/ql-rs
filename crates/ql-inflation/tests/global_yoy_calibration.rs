@@ -1106,3 +1106,130 @@ fn multi_unfixed_selected_forward_and_invalid_step_rejections() {
     );
     assert!(matches!(late_base, Err(GlobalYoyError::UnsupportedStep)));
 }
+
+#[test]
+fn exact_projection_records_only_the_live_witness() {
+    use ql_ad::{TapeScope, TapeVar};
+    let operations = |global| {
+        let _guard = TapeScope::guard_with_hessian();
+        let at = asof();
+        let (r, cap) = TapeScope::with_active(|t| (t.input(-0.02), t.input(0.011)));
+        let t = leg::<TapeVar>(&[1.]);
+        let qs = [q(0.03, true, cap), q(0.03, false, TapeVar::from_f64(0.021))];
+        let rows = [v(&t, &qs)];
+        let history = MonthlyYoyHistory::empty(&ix());
+        let h = YoyHistory::Quoted(&history);
+        let c = FlatForwardCurve::new(at, r);
+        let ds = SwapValuationDates::at(at);
+        let o = opt(YoyRateSupport::Above(-1.), 2_000_000);
+        let m = YoyVolModel::Bachelier;
+        let before = TapeScope::with_active(|t| t.len());
+        let result = if global {
+            calibrate_global_dated_yoy(&rows, at, h, &c, &DC, ds, m, at, &DC, o)
+                .unwrap()
+                .witness
+        } else {
+            let DatedYoyCalibration::Fitted(result) =
+                calibrate_dated_yoy(&rows, at, h, &c, &DC, ds, m, at, &DC, o.calibration).unwrap()
+            else {
+                panic!()
+            };
+            result
+        };
+        let ops = TapeScope::with_active(|t| t.len()) - before;
+        let grad = TapeScope::gradient_from(result.fixings[0].forward);
+        assert!(grad.gradient(cap) > 0.);
+        (ops, grad.gradient(cap), grad.gradient(r))
+    };
+    assert_eq!(operations(false), operations(true));
+}
+
+#[test]
+fn dated_par_rates_ignore_cash_units_and_the_reporting_numeraire() {
+    type J = Dual2<2>;
+    let at = asof();
+    let history = MonthlyYoyHistory::empty(&ix());
+    let hist = YoyHistory::Quoted(&history);
+    let r = J::variable(-0.03, 0);
+    let f = J::variable(-0.017, 1);
+    let g = J::from_value(0.035);
+    let curve = FlatForwardCurve::new(at, r);
+    for npv_date in [at, d(2025, 5, 16)] {
+        let dates = SwapValuationDates {
+            npv_date,
+            ..SwapValuationDates::at(at)
+        };
+        for scale in [1e-322, 1e-200, 1., 1e150] {
+            let one = leg::<J>(&[scale]);
+            let qs = [q(0.02, true, J::zero())];
+            let mut rows = [v(&one, &qs)];
+            rows[0].selected_forward = Some(f);
+            let report = calibrate_global_dated_yoy(
+                &rows,
+                at,
+                hist,
+                &curve,
+                &DC,
+                dates,
+                YoyVolModel::Bachelier,
+                at,
+                &DC,
+                opt(YoyRateSupport::Above(-1.), 2_000_000),
+            )
+            .unwrap();
+            let par = report.witness.rows[0].par_yoy_rate.unwrap();
+            assert_eq!((par.val, par.d1, par.d2), (f.val, f.d1, f.d2));
+
+            let price = |leg: &DatedYoyCapFloor<J>| {
+                let first = leg.optionlets()[0].observation.first_month();
+                leg.price(
+                    at,
+                    hist,
+                    &curve,
+                    &DC,
+                    dates,
+                    YoyVolModel::Bachelier,
+                    at,
+                    &DC,
+                    |m| Ok(if m == first { f } else { g }),
+                    None,
+                    |_, _| Ok(J::from_value(0.01)),
+                )
+            };
+            let single = price(&one).unwrap().atm_yoy_swap_rate.unwrap();
+            assert_eq!((single.val, single.d1, single.d2), (f.val, f.d1, f.d2));
+            if scale.is_normal() {
+                let pair = leg::<J>(&[scale, 2. * scale]);
+                let p = pair.optionlets();
+                let dt = DC.year_fraction(p[0].payment_date, p[1].payment_date, None, None);
+                let ratio = (-r * dt).exp() * 2.;
+                let expected = (f + ratio * g) / (ratio + 1.);
+                let actual = price(&pair).unwrap().atm_yoy_swap_rate.unwrap();
+                near(actual.val, expected.val, 1e-15);
+                for i in 0..2 {
+                    near(actual.d1[i], expected.d1[i], 1e-14);
+                    for j in 0..2 {
+                        near(actual.d2[i][j], expected.d2[i][j], 1e-13);
+                    }
+                }
+            }
+        }
+        let huge = leg::<J>(&[f64::MAX, f64::MAX]);
+        assert!(matches!(
+            huge.price(
+                at,
+                hist,
+                &curve,
+                &DC,
+                dates,
+                YoyVolModel::Bachelier,
+                at,
+                &DC,
+                |_| Ok(f),
+                None,
+                |_, _| Ok(J::zero())
+            ),
+            Err(DatedYoyCapFloorError::InvalidValue)
+        ));
+    }
+}

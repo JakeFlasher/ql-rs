@@ -667,6 +667,93 @@ fn order(day: u8, close_orders: Vec<CbHedgeOrder>) -> CbHedgeSessionOrders {
 }
 
 #[test]
+fn hedge_partial_sale_credits_only_the_shares_delivered() {
+    let initial = CbHedgeInventoryState {
+        sellable_shares: 1.0,
+        locate_capacity_shares: 2.0,
+        ..Default::default()
+    };
+    let report = replay_cb_t0_t1_hedge_book_with_orders(
+        &initial,
+        &[bar(8, 10.0, 10.0, 0.0)],
+        &[order(8, vec![CbHedgeOrder::TradeStock { shares: -1e20 }])],
+        &no_fees(),
+    )
+    .unwrap();
+    assert_eq!(report.blocked_trade_count, 1);
+    assert_eq!(report.final_state.short_borrowed_shares, 2.0);
+    assert_eq!(report.final_state.cash, 30.0);
+    assert_eq!(report.total_net_pnl, 0.0);
+}
+
+#[test]
+fn hedge_replay_rejects_nonfinite_intermediate_pnl() {
+    let initial = CbHedgeInventoryState {
+        cb_units: 1e306,
+        short_borrowed_shares: 1e307,
+        locate_capacity_shares: 1e307,
+        ..Default::default()
+    };
+    let mut bars = [bar(8, 16.0, 0.01, 0.0), bar(9, 0.01, 16.0, 0.0)];
+    bars[0].cb_dirty_close = 160.0;
+    bars[1].cb_dirty_close = 1.0;
+    assert!(matches!(
+        replay_cb_t0_t1_hedge_book_with_orders(&initial, &bars, &[], &no_fees()),
+        Err(CbPricingError::NonFiniteResult)
+    ));
+}
+
+#[test]
+fn hedge_executable_quotes_must_round_to_a_positive_tick() {
+    let initial = CbHedgeInventoryState::default();
+    let mut session = bar(8, 10.0, 10.0, 0.0);
+    let mut config = policy_config(CbConstrainedHedgeGridConfig::default(), 0.0);
+    for price in [1e-16, 0.001] {
+        session.cb_dirty_close = price;
+        config.node_inputs[0][0].cb_dirty_price = price;
+        assert_eq!(
+            replay_cb_t0_t1_hedge_book(&initial, &[session], &no_fees()).is_ok(),
+            price == 0.001
+        );
+        assert_eq!(
+            solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).is_ok(),
+            price == 0.001
+        );
+    }
+}
+
+#[test]
+fn hedge_small_crr_jumps_preserve_both_reachable_observations() {
+    let initial = CbHedgeInventoryState {
+        cb_units: 1.0,
+        ..Default::default()
+    };
+    let mut config = policy_config(
+        CbConstrainedHedgeGridConfig {
+            horizon_sessions: 1,
+            periods_per_session: 1,
+            trading_sessions_per_year: 1,
+            annual_stock_volatility: 1e-18,
+            stock_trade_sizes: vec![0.0],
+            terminal_conversion_ratio: 0.0,
+            ..Default::default()
+        },
+        0.0,
+    );
+    config.node_inputs[1][1].cb_coupon_per_unit = 2.0;
+    let solved = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    assert_eq!(solved.constrained_expected_squared_error, 2.0);
+    for path in [0, 1] {
+        let tape = policy_tape(&config, path).0;
+        let replay =
+            replay_cb_t0_t1_optimal_policy(&solved, &tape, T0T1ReplayMode::OnGridExact).unwrap();
+        assert_eq!(replay.realized_squared_errors, [4.0 * path as f64; 3]);
+    }
+    config.grid.annual_stock_drift = 2e-18;
+    assert!(solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).is_err());
+}
+
+#[test]
 fn zero_sellable_and_zero_locate_never_invents_short_inventory() {
     let initial = CbHedgeInventoryState {
         cb_units: 1.0,
@@ -1333,6 +1420,32 @@ fn installment_redemptions_continue_with_principal_and_shareholder_cash_depletio
 }
 
 #[test]
+fn conversion_accrues_on_election_principal_in_both_governance_prices() {
+    let m = market(14., 0., 0., 0.);
+    for (day, fraction, cash, shares) in [(10, 0.5, 7., 10.), (10, 1., 7., 10.), (9, 0.5, 53.5, 5.)]
+    {
+        let mut s = spec(4);
+        s.conversion.window_start = d(9);
+        s.conversion.window_end = d(9);
+        s.conversion.accrued_interest = true;
+        s.conversion_settlement.accrued_interest_on_conversion = true;
+        s.coupons.push(w10_coupon(12, 12));
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: d(day),
+                fraction,
+                source_id: "amortization".into(),
+            });
+        let c = resolve(s);
+        let reference = price_joint_clause_reference(&c, &m, &grid()).unwrap();
+        let game = solve_cb_governance_game(&c, &m, &game_config()).unwrap();
+        close(reference.cash_bond_component, cash, 1e-10);
+        close(reference.equity_component, shares * 14., 1e-10);
+        close(game.holder_cb_value, cash + shares * 14., 1e-10);
+    }
+}
+
+#[test]
 fn amortization_preserves_only_the_remaining_conversion_entitlement() {
     let mut s = spec(4);
     s.maturity_redemption_pct = 100.0;
@@ -1388,6 +1501,44 @@ fn installments_during_call_notice_reduce_the_pending_redemption_entitlement() {
     let m = market(1.0, 0.0, 0.0, 0.0);
     // 50 paid at announcement; 25 at settlement, then 80% of the final 25.
     let expected = 50.0 + 25.0 + 20.0;
+    close(
+        price_joint_clause_reference(&c, &m, &grid())
+            .unwrap()
+            .total_price,
+        expected,
+        1e-10,
+    );
+    close(
+        solve_cb_governance_game(&c, &m, &game_config())
+            .unwrap()
+            .holder_cb_value,
+        expected,
+        1e-10,
+    );
+}
+
+#[test]
+fn installments_during_put_notice_pay_once_before_residual_exercise() {
+    let mut s = spec(4);
+    s.transfer_restrictions.restricted = true;
+    s.maturity_redemption_pct = 100.;
+    for day in [9, 10] {
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: d(day),
+                fraction: 0.5,
+                source_id: format!("payment-{day}"),
+            });
+    }
+    let mut window = put(d(9), None);
+    window.start_date = d(9);
+    window.notice_days = 1;
+    window.price = 120.;
+    s.holder_puts.push(window);
+    let c = resolve(s);
+    let m = market(1., 0., 0., 0.);
+    // At exercise, the 120% quote applies only to the 25 left outstanding.
+    let expected = 50. + 25. + 1.2 * 25.;
     close(
         price_joint_clause_reference(&c, &m, &grid())
             .unwrap()
@@ -2810,7 +2961,7 @@ fn malformed_exported_policy_returns_errors_without_indexing_invalid_nodes() {
     );
     let solved = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
     let tape = policy_tape(&config, 0).0;
-    for change in 0..3 {
+    for change in 0..4 {
         let mut bad = solved.clone();
         let key = T0T1PolicyStateKey::new(0, 0, &initial).unwrap();
         match change {
@@ -2825,7 +2976,8 @@ fn malformed_exported_policy_returns_errors_without_indexing_invalid_nodes() {
                 );
             }
             1 => bad.policy.get_mut(&key).unwrap().action_index = bad.actions.len(),
-            _ => bad.actions[0].cb_units = 1.0,
+            2 => bad.actions[0].cb_units = 1.0,
+            _ => bad.policy.get_mut(&key).unwrap().action_index = 1,
         }
         assert!(replay_cb_t0_t1_optimal_policy(&bad, &tape, T0T1ReplayMode::OnGridExact).is_err());
     }
@@ -3051,6 +3203,67 @@ fn w7_f01_turnover_floor_has_exact_rational_and_publication_cutoff_oracles() {
     assert!(cb_institutional_floor_ticks(&tape[..19], d(8), None, None, 0.0, 2).is_err());
     tape[0].volume_shares = 0;
     assert!(cb_institutional_floor_ticks(&tape, d(8), None, None, 0.0, 2).is_err());
+}
+
+#[test]
+fn w7_turnover_ceiling_uses_fen_without_oversized_intermediate_products() {
+    let c = resolve(spec(2));
+    let mut cfg = w7_institutional_config(&c, &[8.; 3]);
+    let tape = &mut cfg.initial_state.averages;
+    for o in tape.iter_mut() {
+        o.turnover_minor_units = 10u128.pow(36);
+        o.volume_shares = 10u64.pow(19);
+    }
+    for (decimals, ticks) in [(2, 10u64.pow(17)), (4, 10u64.pow(19))] {
+        assert_eq!(
+            cb_institutional_floor_ticks(tape, d(8), None, None, 0., decimals).unwrap(),
+            ticks
+        );
+        tape[0].turnover_minor_units += 1;
+        assert_eq!(
+            cb_institutional_floor_ticks(tape, d(8), None, None, 0., decimals).unwrap(),
+            ticks + 1
+        );
+        tape[0].turnover_minor_units -= 1;
+    }
+    assert!(cb_institutional_floor_ticks(tape, d(8), None, None, 0., 5).is_err());
+}
+#[test]
+fn w7_prospectus_fraction_ceilings_keep_the_quoted_tick_and_adjacent_ratios() {
+    let m = market(8., 0., 0., 0.);
+    for (ratio, ticks, approval, price) in [
+        (0.506f64.next_down(), 50_600, 1., 155.86),
+        (0.506, 50_600, 1., 155.86),
+        (0.506f64.next_up(), 50_601, 0., 106.),
+    ] {
+        let mut s = spec(2);
+        s.conversion.window_start = d(10);
+        let mut rule = reset(d(8), 5., None);
+        rule.floor_ratio = Some(ratio);
+        s.resets.push(rule);
+        let c = resolve(s);
+        let mut cfg = w7_institutional_config(&c, &[8.; 3]);
+        cfg.candidate_reset_ticks = vec![50_600];
+        cfg.board_to_meeting_dates = vec![(d(8), d(9))];
+        let report = solve_cb_institutional_governance_game(&c, &m, &cfg).unwrap();
+        assert_eq!(report.initial_legal_floor_ticks, Some(ticks));
+        assert_eq!(report.reset_approval_probability, approval);
+        // 19 shares plus the 3.86 principal remainder at 5.06.
+        close(report.holder_price_per_unit, price, 1e-12);
+        cfg.average_normalizations
+            .push(CbTradingAverageNormalization {
+                effective_date: d(8),
+                numerator: u128::MAX,
+                denominator: u128::MAX,
+            });
+        assert_eq!(
+            solve_cb_institutional_governance_game(&c, &m, &cfg).unwrap(),
+            report
+        );
+        cfg.average_normalizations[0].denominator = 3;
+        cfg.average_normalizations[0].numerator = 1;
+        assert!(solve_cb_institutional_governance_game(&c, &m, &cfg).is_err());
+    }
 }
 
 #[test]
@@ -3806,6 +4019,74 @@ fn w8_coupled(
     }
 }
 #[test]
+fn w8_institutional_default_uses_supported_recovery_before_delivery_and_resource_cap() {
+    let mut m = market(5., 0., 0., 0.);
+    m.credit_recovery = Some(0.2);
+    for dated in [false, true] {
+        for (floor, expected) in [(0., 40.), (0.75, 75.)] {
+            let mut s = spec(2);
+            s.conversion.window_start = d(10);
+            s.credit_support.secured = true;
+            s.credit_support.recovery_rate = floor;
+            s.default_terms.default_date = dated.then(|| d(9));
+            let c = resolve(s);
+            let mut cfg = w7_institutional_config(&c, &[5.; 3]);
+            cfg.market_nodes[0].interval_default_probability = if dated { 0. } else { 1. };
+            let price = |config: &CbInstitutionalGameConfig| {
+                solve_cb_institutional_governance_game(&c, &m, config)
+                    .unwrap()
+                    .holder_price_per_unit
+            };
+            close(price(&cfg), expected, 1e-12);
+            let mut coupled = w8_coupled(&c, &[1, 1], 90.);
+            coupled.institutional = cfg.clone();
+            coupled.institutional.initial_state.issue_cb_units = 2.;
+            coupled.institutional.initial_state.firm_assets = 90.;
+            let r = solve_cb_coupled_institutional_game(&c, &m, &coupled).unwrap();
+            close(r.aggregate_cb_value, 2. * expected.min(45.), 1e-12);
+            for (_, v) in r.holder_wealth_by_block {
+                close(v, expected.min(45.), 1e-12);
+            }
+            cfg.initial_state.principal_per_unit = 0.;
+            cfg.initial_state
+                .pending
+                .push(CbPendingInstitutionalClaim::Conversion {
+                    delivery: d(9),
+                    shares: 11,
+                    residual_minor_units: 1000,
+                    residual_payment: d(9),
+                });
+            close(price(&cfg), expected * 0.1, 1e-12);
+        }
+    }
+}
+#[test]
+fn w8_small_interval_default_mass_survives_rounded_unit_survival() {
+    let mut s = spec(1);
+    s.maturity_redemption_pct = 0.01;
+    let c = resolve(s);
+    let mut m = market(1e-6, 0., 0., 0.);
+    m.credit_recovery = Some(0.75);
+    let mut cfg = w7_institutional_config(&c, &[1e-6; 2]);
+    let p = 2f64.powi(-57);
+    cfg.market_nodes[0].interval_default_probability = p;
+    let expected = 0.01 + p * 75.;
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        expected
+    );
+    let mut coupled = w8_coupled(&c, &[1], 1e6);
+    coupled.institutional = cfg;
+    coupled.holder_blocks[0].conversion_choices.clear();
+    let r = solve_cb_coupled_institutional_game(&c, &m, &coupled).unwrap();
+    assert_eq!(r.aggregate_cb_value, expected);
+    assert_eq!(r.aggregate_cash_paid, expected);
+    assert_eq!(r.aggregate_holder_wealth, expected);
+}
+
+#[test]
 fn w8_k3a_dilution_and_independent_two_block_exhaustive_oracles() {
     let m = market(20.0, 0.0, 0.0, 0.0);
     for (k, holder, old) in [(10.0, 150.0, 150.0), (5.0, 200.0, 100.0)] {
@@ -4056,6 +4337,15 @@ fn w8_k3a_reset_attrition_changes_future_threshold_and_earlier_board_policy() {
         r.initial_board_decision.reset,
         CbInstitutionalBoardAction::ProposeFixedReset { .. }
     ));
+    // The same meeting gate applies to the two-block game.
+    let mut fractional = c.clone();
+    let mut quoted = cfg.clone();
+    quoted.institutional.candidate_reset_ticks = vec![50_600];
+    for (ratio, approval) in [(0.506, 1.), (0.506f64.next_up(), 0.)] {
+        fractional.spec.spec.resets[0].floor_ratio = Some(ratio);
+        let q = solve_cb_coupled_institutional_game(&fractional, &m, &quoted).unwrap();
+        assert_eq!(q.reset_approval_probability, approval);
+    }
     let mut waived = cfg.clone();
     waived.institutional.initial_state.noncall_through = Some(d(9));
     let w = solve_cb_coupled_institutional_game(&c, &m, &waived).unwrap();
@@ -5202,6 +5492,259 @@ fn w10_corporate(action: CorporateAction, day: u8) -> CbCorporateActionScheduleV
     }
 }
 #[test]
+fn lending_rejects_unrepresented_repayments_before_trading() {
+    let mut state = w9_lending_state();
+    state.active_bonds = 1;
+    for fraction in [0.25, 1.] {
+        let mut sp = spec(4);
+        sp.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: d(10),
+                fraction,
+                source_id: "amortization".into(),
+            });
+        let c = resolve(sp);
+        let mut cfg = w10_cb_config();
+        cfg.initial.issuer.issued_bonds = 1;
+        cfg.initial.holders[0].active_bonds = 1;
+        for day in [8, 10, 12] {
+            assert!(
+                advance_cb_multi_block_lending_state(
+                    &c,
+                    &cfg,
+                    &cfg.initial,
+                    &w10_cb_node(day),
+                    &[],
+                )
+                .is_err()
+            );
+            assert!(matches!(
+                advance_cb_institutional_lending_state(
+                    &c,
+                    &cfg.lending,
+                    &state,
+                    &w9_lending_node(day),
+                    &Default::default(),
+                ),
+                Err(CbPricingError::UnsupportedClause(_))
+            ));
+        }
+        cfg.corporate_actions
+            .push(w10_corporate(c.spec.spec.corporate_actions[0].clone(), 10));
+        let paid =
+            advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &w10_cb_node(10), &[])
+                .unwrap();
+        w10_zero(&paid);
+        assert_eq!(
+            paid.state.holders[0].cash.free_cash_fen,
+            if fraction == 1. { 110000 } else { 102500 }
+        );
+        assert_eq!(paid.state.holders[0].active_bonds, u64::from(fraction < 1.));
+        let settled =
+            advance_cb_multi_block_lending_state(&c, &cfg, &paid.state, &w10_cb_node(12), &[])
+                .unwrap();
+        w10_zero(&settled);
+        assert_eq!(
+            settled.state.holders[0].cash.free_cash_fen,
+            if fraction == 1. { 110000 } else { 110450 }
+        );
+    }
+}
+
+#[test]
+fn lending_exercise_cash_tracks_previously_repaid_principal() {
+    for (fraction, principal, quote, call_fen, put_fen) in [
+        (0.25, 7500, 80., 6000, 9000),
+        (0.30, 7000, 90., 6300, 8400),
+        (0.80, 2000, 80., 1600, 2400),
+    ] {
+        let mut sp = spec(4);
+        sp.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: d(9),
+                fraction,
+                source_id: "amortization".into(),
+            });
+        sp.issuer_calls
+            .push(common::issuer_call(d(11), d(11), quote, false, None));
+        sp.holder_puts
+            .push(common::holder_put(d(11), d(11), 120., false, None));
+        let c = try_roll_cb_lifecycle(&resolve(sp), 2, None)
+            .unwrap()
+            .contract;
+        let mut state = w9_lending_state();
+        state.active_bonds = 1;
+        state.cash.free_cash_fen = 0;
+        let mut node = w9_lending_node(11);
+        node.call_eligible = true;
+        node.put_eligible = true;
+        let advance = |action| {
+            advance_cb_institutional_lending_state(&c, &Default::default(), &state, &node, &action)
+                .unwrap()
+                .state
+        };
+        let maturity = advance_cb_institutional_lending_state(
+            &c,
+            &Default::default(),
+            &state,
+            &w9_lending_node(12),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(maturity.state.cash.free_cash_fen, principal * 106 / 100);
+        let call = advance(CbInstitutionalLendingAction {
+            board: CbLendingBoardAction::Call { deadline: d(12) },
+            ..Default::default()
+        });
+        let put = advance(CbInstitutionalLendingAction {
+            holder_put_bonds: 1,
+            ..Default::default()
+        });
+        assert_eq!(
+            (call.call_cash_per_bond_fen, put.cash.free_cash_fen),
+            (call_fen, put_fen)
+        );
+        let mut cfg = w10_cb_config();
+        cfg.initial.issuer.issued_bonds = 1;
+        cfg.initial.issuer.principal_per_live_bond_fen = principal;
+        cfg.initial.holders[0].active_bonds = 1;
+        cfg.initial.holders[0].cash.free_cash_fen = 0;
+        cfg.legal.call_notice_schedules.push(CbCallScheduleV10 {
+            dates: CbResolvedNoticeDates {
+                announcement: d(11),
+                last_trade: d(11),
+                last_conversion: d(11),
+                registration: d(11),
+                payment: d(12),
+            },
+            redemption_date: d(12),
+        });
+        let mut full_node = w10_cb_node(11);
+        full_node.execution = node;
+        let full = |action| {
+            advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &full_node, &[action])
+                .unwrap()
+                .state
+        };
+        let call = full(CbMultiBlockLendingAction::Board(
+            CbInstitutionalBoardAction::AnnounceCall { schedule_index: 0 },
+        ));
+        let put = full(CbMultiBlockLendingAction::Exercise {
+            block_id: "H".into(),
+            convert_bonds: 0,
+            put_bonds: 1,
+        });
+        assert_eq!(
+            (
+                call.legal.call_cash_per_bond_fen,
+                put.holders[0].cash.free_cash_fen
+            ),
+            (Some(call_fen), put_fen)
+        );
+    }
+}
+
+#[test]
+fn lending_coupon_rounding_agrees_per_account_in_both_ledgers() {
+    let mut sp = spec(4);
+    let mut coupon = w10_coupon(8, 8);
+    // At 0.6 fen per bond, one bond and two bonds each pay one fen.
+    coupon.kind = CouponKind::Fixed {
+        rate: 0.006 * 365. / 600.,
+    };
+    sp.coupons.push(coupon);
+    for default in [false, true] {
+        sp.default_terms.accrued_coupon = true;
+        sp.default_terms.default_date = default.then_some(d(8));
+        let c = resolve(sp.clone());
+        let mut node = w10_cb_node(8);
+        if default {
+            node.execution.stock_bid_fen = 0;
+            node.execution.stock_ask_fen = 0;
+        }
+        let recovery = if default { 4000 } else { 0 };
+        for outside in [1, 2] {
+            let mut cfg = w10_cb_config();
+            cfg.initial.issuer.issued_bonds = 1 + outside;
+            cfg.initial.issuer.external_bonds = outside;
+            cfg.initial.holders[0].active_bonds = 1;
+            let full =
+                advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &node, &[]).unwrap();
+            w10_zero(&full);
+            assert_eq!(full.state.holders[0].cash.free_cash_fen, 100001 + recovery);
+            assert_eq!(
+                full.state.issuer.cash_fen,
+                99998 - recovery * u128::from(1 + outside)
+            );
+            let mut state = w9_lending_state();
+            state.active_bonds = 1;
+            state.external_bonds = outside;
+            let tx = advance_cb_institutional_lending_state(
+                &c,
+                &cfg.lending,
+                &state,
+                &node.execution,
+                &Default::default(),
+            )
+            .unwrap();
+            assert_eq!(tx.state.cash, full.state.holders[0].cash);
+            assert_eq!(tx.state.issuer_cash_fen, full.state.issuer.cash_fen);
+            assert_eq!(tx.cash_conservation_residual_fen, 0);
+        }
+    }
+}
+
+#[test]
+fn lending_call_requires_a_resolved_right_even_with_an_eligible_node() {
+    let mut sp = spec(4);
+    let mut window = call(d(11), None);
+    window.hard_protection_until = Some(d(9));
+    sp.issuer_calls.push(window);
+    let c = resolve(sp);
+    for day in [9, 10] {
+        let mut cfg = w10_cb_config();
+        cfg.legal.call_notice_schedules.push(CbCallScheduleV10 {
+            dates: CbResolvedNoticeDates {
+                announcement: d(day),
+                last_trade: d(10),
+                last_conversion: d(10),
+                registration: d(10),
+                payment: d(11),
+            },
+            redemption_date: d(11),
+        });
+        let mut n = w10_cb_node(day);
+        n.execution.call_eligible = true;
+        let expected = c
+            .events_on(d(day))
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::IssuerCall { .. }));
+        assert_eq!(expected, day == 10);
+        let action = CbInstitutionalLendingAction {
+            board: CbLendingBoardAction::Call { deadline: d(11) },
+            ..Default::default()
+        };
+        let single = advance_cb_institutional_lending_state(
+            &c,
+            &cfg.lending,
+            &w9_lending_state(),
+            &n.execution,
+            &action,
+        );
+        let full = advance_cb_multi_block_lending_state(
+            &c,
+            &cfg,
+            &cfg.initial,
+            &n,
+            &[CbMultiBlockLendingAction::Board(
+                CbInstitutionalBoardAction::AnnounceCall { schedule_index: 0 },
+            )],
+        );
+        assert_eq!((single.is_ok(), full.is_ok()), (expected, expected));
+    }
+}
+
+#[test]
 fn w10_k3a_one_block_reduction_and_immutable_input() {
     let c = resolve(spec(4));
     let cfg = w10_cb_config();
@@ -5831,6 +6374,95 @@ fn w10_k3a_wave9_history_adapter_verifies_without_resolving_opponents() {
     )
     .unwrap();
     assert!(matches!(v.coverage, DeviationCoverage::Incomplete { .. }));
+}
+
+#[test]
+fn lending_locks_election_principal_and_only_links_earned_cash() {
+    // Two conversions settle after a half repayment. The third bond is put today.
+    for (strike, recorded, remainder, interest, put_cash) in [
+        (1000, false, 0, 1200, 10600),
+        (1600, false, 800, 1200, 10600),
+        (1000, true, 0, 0, 10000),
+    ] {
+        let mut s = spec(4);
+        s.conversion.initial_price = strike as f64 / 100.;
+        s.conversion.initial_ratio = 100. / s.conversion.initial_price;
+        s.conversion_settlement.accrued_interest_on_conversion = true;
+        s.coupons.push(w10_coupon(12, 12));
+        s.holder_puts
+            .push(common::holder_put(d(8), d(8), 100., true, None));
+        let repayment = CorporateAction::PartialRedemption {
+            effective_date: d(9),
+            fraction: 0.5,
+            source_id: "half".into(),
+        };
+        s.corporate_actions.push(repayment.clone());
+        let c = resolve(s);
+        let mut cfg = w10_cb_config();
+        cfg.initial.issuer.issued_bonds = 3;
+        cfg.initial.issuer.conversion_price_fen = strike;
+        cfg.initial.holders[0].active_bonds = 3;
+        cfg.initial.holders[0].cash.free_cash_fen = 0;
+        cfg.lending.conversion_settlement_lag_days = 1;
+        cfg.corporate_actions.push(w10_corporate(repayment, 9));
+        if recorded {
+            cfg.coupon_records.push(CbCouponRecordV10 {
+                coupon_index: 0,
+                record_at: w10_at(8, 0),
+            });
+        }
+        let mut node = w10_cb_node(8);
+        node.execution.put_eligible = true;
+        let actions = [CbMultiBlockLendingAction::Exercise {
+            block_id: "H".into(),
+            convert_bonds: 2,
+            put_bonds: 1,
+        }];
+        let t =
+            advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &node, &actions).unwrap();
+        w10_zero(&t);
+        assert_eq!(t.state.holders[0].cash.free_cash_fen, put_cash);
+        let cohort = &t.state.conversions[0];
+        assert_eq!(cohort.owner, "H");
+        assert_eq!(cohort.election_principal_fen, 20000);
+        assert_eq!(
+            cohort.cash_claim_ids.len(),
+            usize::from(remainder > 0) + usize::from(interest > 0)
+        );
+        for claim in &t.state.cash_claims {
+            assert_eq!(claim.owner, CbClaimOwnerV10::Holder("H".into()));
+            let amount = match claim.kind {
+                CbCashClaimKindV10::ConversionRemainder => remainder,
+                CbCashClaimKindV10::ConversionAccrued => interest,
+                CbCashClaimKindV10::Coupon { coupon_index: 0 } if recorded => {
+                    assert_eq!(claim.amount_fen, 1500);
+                    assert_eq!(claim.payment_at.date, d(12));
+                    assert!(!cohort.cash_claim_ids.contains(&claim.claim_id));
+                    continue;
+                }
+                _ => panic!("unexpected claim {claim:?}"),
+            };
+            assert_eq!(claim.amount_fen, amount);
+            assert!(cohort.cash_claim_ids.contains(&claim.claim_id));
+            assert_eq!(claim.earned_at, cohort.elected_at);
+            assert_eq!(claim.payment_at, cohort.registered_at);
+        }
+        let u =
+            advance_cb_multi_block_lending_state(&c, &cfg, &t.state, &w10_cb_node(9), &[]).unwrap();
+        w10_zero(&u);
+        assert_eq!(
+            u.state.holders[0].cash.free_cash_fen,
+            put_cash + interest + remainder
+        );
+        assert_eq!(u.state.cash_claims.len(), usize::from(recorded));
+        if recorded {
+            let v = advance_cb_multi_block_lending_state(&c, &cfg, &u.state, &w10_cb_node(12), &[])
+                .unwrap();
+            w10_zero(&v);
+            assert_eq!(v.state.holders[0].cash.free_cash_fen, put_cash + 1500);
+            assert!(v.state.cash_claims.is_empty());
+        }
+    }
 }
 
 #[test]
@@ -6898,6 +7530,18 @@ fn w11_joint_dilution_transfer_and_ltv_capacity_oracles() {
             let funded = funded.unwrap();
             assert_eq!(funded.state.actor_cash_fen[&v11_actor("L")], 6000);
             assert_eq!(funded.state.actor_cash_fen[&v11_actor("C")], 14000);
+            let mut repayment = nodes[3].clone();
+            repayment.at = w10_at(10, 0);
+            let repay = |s: &DualCbEbStateV11| {
+                advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, s, &repayment, &[])
+            };
+            assert_eq!(
+                repay(&funded.state).unwrap().state.actor_cash_fen[&v11_actor("L")],
+                20_000
+            );
+            let mut changed = funded.state;
+            changed.facilities[0].offer.lender = v11_actor("O");
+            assert!(repay(&changed).is_err());
         } else {
             assert!(funded.is_err());
         }
@@ -9305,4 +9949,906 @@ fn w16_mna_tier_quantity_allocations_validate_references_duplicates_and_totals()
             Err(CbPricingError::InvalidInput(_))
         ));
     }
+}
+
+#[test]
+fn joint_maturity_ignores_zero_probability_same_day_edges() {
+    let (cb, eb, mut cfg, mut nodes) = v11_joint_fixture(1000);
+    cfg.initial.issuer_cash_fen = 20_000;
+    cfg.initial.trust_cash_fen = 10_000;
+    nodes[2].stages.clear();
+    nodes[2].at = w10_at(12, 0);
+    nodes[3].at = w10_at(15, 0);
+    let expected = solve_dual_cb_eb_control_refinancing_game_v11(&cb, &eb, &cfg, &nodes).unwrap();
+    let mut unreachable = nodes[3].clone();
+    unreachable.at = w10_at(12, 1);
+    nodes.push(unreachable);
+    nodes[2].successors.push(ExactEdgeV11 {
+        probability: ExactRatio::integer(0),
+        ..v11_edge(4)
+    });
+    let actual = solve_dual_cb_eb_control_refinancing_game_v11(&cb, &eb, &cfg, &nodes).unwrap();
+    assert_eq!(actual.values_fen, expected.values_fen);
+    assert_eq!(actual.policy, expected.policy);
+}
+
+#[test]
+fn joint_record_cannot_substitute_for_later_recusal() {
+    let (cb, eb, mut cfg, nodes) = v11_joint_fixture(1000);
+    cfg.recusal_at = nodes[1].at.clone();
+    cfg.meeting_at = nodes[2].at.clone();
+    let mut recorded =
+        advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, &cfg.initial, &nodes[0], &[])
+            .unwrap()
+            .state;
+    let recused = advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, &recorded, &nodes[1], &[])
+        .unwrap()
+        .state;
+    recorded.vote_snapshot.as_mut().unwrap().votes_by_actor =
+        recused.vote_snapshot.unwrap().votes_by_actor;
+    assert!(
+        advance_dual_cb_eb_control_state_v11(&cb, &eb, &cfg, &recorded, &nodes[2], &[]).is_err()
+    );
+}
+
+#[test]
+fn joint_eb_remainder_cannot_replace_whole_trust_shares() {
+    let (cb, eb, mut cfg, nodes) = v11_joint_fixture(1000);
+    cfg.initial.eb_units.clear();
+    cfg.initial.trust_cash_fen = 1000;
+    cfg.initial.pending_deliveries.push(JointDeliveryV11 {
+        delivery_id: "eb:pending".into(),
+        owner: v11_actor("E"),
+        kind: JointDeliveryKindV11::EbExistingTrust,
+        shares: 10,
+        source_lots: vec![("trust20".into(), 10)],
+        elected_at: w10_at(8, 0),
+        register_at: w10_at(8, 0),
+        sale_from: d(9),
+        remainder_fen: 0,
+        bond_units: 1,
+        principal_fen: 10_000,
+    });
+    let settle = |cfg: &DualCbEbConfigV11| {
+        advance_dual_cb_eb_control_state_v11(&cb, &eb, cfg, &cfg.initial, &nodes[0], &[])
+    };
+    assert_eq!(settle(&cfg).unwrap().state.retired_eb_units, 1);
+    let p = &mut cfg.initial.pending_deliveries[0];
+    p.shares -= 1;
+    p.source_lots[0].1 -= 1;
+    p.remainder_fen = 1000;
+    assert!(settle(&cfg).is_err());
+}
+
+#[test]
+fn cliff_mandatory_buyin_covers_only_the_title_shortfall() {
+    let (c, mut cfg, mut nodes) = c12_fixture();
+    cfg.initial.loans[0].maturity_at = nodes[2].at.clone();
+    let mut held = cfg.initial.share_lots[0].clone();
+    held.lot_id = "held".into();
+    held.owner = v11_actor("H");
+    held.beneficial_owner = held.owner.clone();
+    held.shares = 60;
+    cfg.initial.share_lots[0].shares = 40;
+    cfg.initial.share_lots.push(held);
+    nodes[2].quotes[0].depth = 40;
+    let covered =
+        advance_cb_redemption_cliff_state_v12(&c, &cfg, &cfg.initial, &nodes[2], &[]).unwrap();
+    assert_eq!(covered.state.quote_filled["buyin"], 40);
+    assert_eq!(covered.state.loans[0].returned, 100);
+    assert!(covered.state.loans[0].forced_buyin);
+    assert_eq!(
+        covered.state.cash[&v11_actor("H")].free,
+        ExactRatio::integer(78_000)
+    );
+    assert_eq!(
+        covered.state.cash[&v11_actor("H")].restricted,
+        ExactRatio::integer(0)
+    );
+    assert_eq!(
+        (
+            covered.loan_residual,
+            covered.title_residual,
+            covered.cash_residual_fen.numerator
+        ),
+        (0, 0, 0)
+    );
+    nodes[2].quotes[0].depth -= 1;
+    assert!(advance_cb_redemption_cliff_state_v12(&c, &cfg, &cfg.initial, &nodes[2], &[]).is_err());
+}
+
+#[test]
+fn cliff_sale_of_a_previously_borrowed_share_only_restricts_original_short_proceeds() {
+    let (c, mut cfg, mut nodes) = c12_fixture();
+    let mut offer = cfg.initial.loans.pop().unwrap();
+    offer.lender = v11_actor("M");
+    offer.restricted_proceeds_fen = ExactRatio::integer(0);
+    cfg.loan_offers.push(offer);
+    cfg.initial.cash.insert(v11_actor("H"), c12_cash(200_000));
+    let trade = |id: &str| {
+        (
+            v11_actor("H"),
+            CbCliffActionV12::HitQuote {
+                quote_id: id.into(),
+                units: 100,
+            },
+        )
+    };
+    nodes[0].quotes = vec![c12_quote(
+        "short",
+        false,
+        false,
+        ExactRatio::integer(1300),
+        nodes[0].at.clone(),
+    )];
+    let sold = advance_cb_redemption_cliff_state_v12(
+        &c,
+        &cfg,
+        &cfg.initial,
+        &nodes[0],
+        &[
+            (
+                v11_actor("H"),
+                CbCliffActionV12::Borrow {
+                    loan_id: "loan".into(),
+                },
+            ),
+            trade("short"),
+        ],
+    )
+    .unwrap()
+    .state;
+    assert_eq!(
+        sold.loans[0].restricted_proceeds_fen,
+        ExactRatio::integer(130_000)
+    );
+    let mut untagged = sold.clone();
+    for lot in &mut untagged.share_lots {
+        lot.source = "initial".into();
+    }
+    let err =
+        advance_cb_redemption_cliff_state_v12(&c, &cfg, &untagged, &nodes[1], &[]).unwrap_err();
+    assert!(err.to_string().contains("conservation"));
+    nodes[1].quotes = vec![c12_quote(
+        "resale",
+        false,
+        true,
+        ExactRatio::integer(1300),
+        nodes[1].at.clone(),
+    )];
+    let bought =
+        advance_cb_redemption_cliff_state_v12(&c, &cfg, &sold, &nodes[1], &[trade("resale")])
+            .unwrap()
+            .state;
+    assert_eq!(
+        bought.cash[&v11_actor("M")].restricted,
+        ExactRatio::integer(0)
+    );
+    let returned = advance_cb_redemption_cliff_state_v12(
+        &c,
+        &cfg,
+        &bought,
+        &nodes[2],
+        &[(
+            v11_actor("H"),
+            CbCliffActionV12::Return {
+                loan_id: "loan".into(),
+                shares: 100,
+            },
+        )],
+    )
+    .unwrap()
+    .state;
+    assert_eq!(
+        returned.cash[&v11_actor("H")].free,
+        ExactRatio::integer(200_000)
+    );
+}
+
+#[test]
+fn cliff_loan_source_mismatches_cannot_offset_across_agreements() {
+    let (c, mut cfg, nodes) = c12_fixture();
+    cfg.initial.loans[0].shares = 50;
+    let mut other = cfg.initial.loans[0].clone();
+    other.loan_id = "other".into();
+    other.restricted_proceeds_fen = ExactRatio::integer(0);
+    cfg.initial.loans.push(other);
+    let mut lot = cfg.initial.share_lots[0].clone();
+    lot.lot_id = "other-lot".into();
+    lot.source = "loan:other".into();
+    lot.shares = 60;
+    cfg.initial.share_lots[0].source = "loan:loan".into();
+    cfg.initial.share_lots[0].shares = 40;
+    cfg.initial.share_lots.push(lot);
+    let err =
+        advance_cb_redemption_cliff_state_v12(&c, &cfg, &cfg.initial, &nodes[0], &[]).unwrap_err();
+    assert!(err.to_string().contains("conservation"));
+    cfg.initial.share_lots[0].shares = 50;
+    cfg.initial.share_lots[1].shares = 50;
+    let mut stripped = cfg.initial.clone();
+    stripped.share_lots[1].source = "initial".into();
+    let err =
+        advance_cb_redemption_cliff_state_v12(&c, &cfg, &stripped, &nodes[0], &[]).unwrap_err();
+    assert!(err.to_string().contains("conservation"));
+}
+
+#[test]
+fn cliff_cash_conservation_compares_large_unsigned_ledgers_before_signed_conversion() {
+    let (c, mut cfg, nodes) = c12_fixture();
+    cfg.initial
+        .cash
+        .insert(v11_actor("issuer"), c12_cash(1u128 << 127));
+    let t = advance_cb_redemption_cliff_state_v12(&c, &cfg, &cfg.initial, &nodes[0], &[]).unwrap();
+    assert_eq!(t.cash_residual_fen, ExactValueV11::new(0, 1).unwrap());
+}
+
+fn mna_tender(units: u64) -> (ActorIdV11, MnaCbActionV13) {
+    (
+        v11_actor("vendor"),
+        MnaCbActionV13::TenderLots {
+            batch_id: "v:audit".into(),
+            lots: vec![("eligible".into(), units)],
+        },
+    )
+}
+
+fn mna_decision(approve: bool) -> [(ActorIdV11, MnaCbActionV13); 2] {
+    [
+        (
+            v11_actor("decision"),
+            MnaCbActionV13::Vote {
+                batch_id: "v:audit".into(),
+                approve,
+            },
+        ),
+        (
+            v11_actor("decision"),
+            MnaCbActionV13::ExecuteBatch {
+                batch_id: "v:audit".into(),
+                mode: if approve {
+                    MnaCbCompensationModeV13::RepurchaseAndCancel
+                } else {
+                    MnaCbCompensationModeV13::GratisEligibleShareTransfer
+                },
+            },
+        ),
+    ]
+}
+
+#[test]
+fn mna_gift_remainders_use_the_exact_common_denominator() {
+    let mut c = mna_fixture(MnaCbAssetKindV13::Share, 1, true, false);
+    for (actor, w) in &mut c.roles.eligible_gift_weights {
+        *w = if actor.0 == "b" {
+            u64::MAX
+        } else {
+            u64::MAX - 1
+        };
+    }
+    let initial = initialize_mna_cb_compensation_state_v13(&c).unwrap();
+    let node = mna_node(c.audits[0].effective_at.clone(), true);
+    let [vote, execute] = mna_decision(false);
+    let t =
+        advance_mna_cb_compensation_state_v13(&c, &initial, &node, &[mna_tender(1), vote, execute])
+            .unwrap();
+    let gift = t
+        .state
+        .lots
+        .iter()
+        .find(|l| l.lot_id.starts_with("gift:"))
+        .unwrap();
+    assert_eq!(gift.beneficial_owner, v11_actor("b"));
+}
+
+#[test]
+fn mna_compensation_authority_is_consumed_once_across_installments() {
+    let (c, s, _) = mna_quantity_tier_fixture();
+    let at = c.audits[0].effective_at.clone();
+    let authority = MnaCbCompensationAuthorityV16 {
+        batch_id: "v:audit".into(),
+        lot_id: "eligible".into(),
+        maximum_units: 3,
+        from: at.clone(),
+        through: mna_at(Date::from_ymd(2025, 12, 31).unwrap()),
+        authority_source: "limited release".into(),
+    };
+    let context =
+        initialize_mna_cb_context_v16(&c, &s, vec![authority], BTreeMap::from([("v".into(), 0)]))
+            .unwrap();
+    let [vote, execute] = mna_decision(true);
+    let (first, context) = advance_mna_cb_with_context_v16(
+        &c,
+        &s,
+        &context,
+        &mna_node(at, true),
+        &[mna_tender(2), vote, execute.clone()],
+    )
+    .unwrap();
+    let next = mna_node(mna_at(Date::from_ymd(2025, 1, 3).unwrap()), false);
+    assert!(
+        advance_mna_cb_with_context_v16(
+            &c,
+            &first.state,
+            &context,
+            &next,
+            &[mna_tender(2), execute.clone()]
+        )
+        .is_err()
+    );
+    let (second, _) = advance_mna_cb_with_context_v16(
+        &c,
+        &first.state,
+        &context,
+        &next,
+        &[mna_tender(1), execute],
+    )
+    .unwrap();
+    assert_eq!(second.state.cancelled_shares, 3);
+}
+
+#[test]
+fn mna_compensation_cannot_reserve_future_title_or_double_count_reserved_credit() {
+    let mut c = mna_fixture(MnaCbAssetKindV13::Share, 2, true, false);
+    let node = mna_node(c.audits[0].effective_at.clone(), true);
+    let initial = initialize_mna_cb_compensation_state_v13(&c).unwrap();
+    let cash = (
+        v11_actor("vendor"),
+        MnaCbActionV13::TenderCash {
+            batch_id: "v:audit".into(),
+            amount_fen: 2,
+        },
+    );
+    assert!(
+        advance_mna_cb_compensation_state_v13(&c, &initial, &node, &[mna_tender(2), cash]).is_err()
+    );
+    c.opening_lots[0].registered_at = mna_at(Date::from_ymd(2024, 1, 3).unwrap());
+    let initial = initialize_mna_cb_compensation_state_v13(&c).unwrap();
+    assert!(advance_mna_cb_compensation_state_v13(&c, &initial, &node, &[mna_tender(2)]).is_err());
+}
+
+#[test]
+fn mna_treasury_conversion_requires_available_registered_stock() {
+    let mut c = mna_fixture(MnaCbAssetKindV13::Bond, 1, false, false);
+    c.opening_lots[1].registered_at = mna_at(Date::from_ymd(2024, 7, 3).unwrap());
+    let initial = initialize_mna_cb_compensation_state_v13(&c).unwrap();
+    let convert = [(
+        v11_actor("vendor"),
+        MnaCbActionV13::ConvertFromTreasury {
+            lot_id: "eligible".into(),
+            units: 1,
+            new_lot_id: "delivered".into(),
+            treasury_lot_id: "treasury".into(),
+        },
+    )];
+    for (day, valid) in [(2, false), (3, true)] {
+        let node = mna_node(mna_at(Date::from_ymd(2024, 7, day).unwrap()), false);
+        assert_eq!(
+            advance_mna_cb_compensation_state_v13(&c, &initial, &node, &convert).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
+fn cliff_settled_loan_cannot_be_extended_or_recalled() {
+    let (c, mut cfg, nodes) = c12_fixture();
+    cfg.initial.loans[0].returned = 100;
+    cfg.initial.loans[0].restricted_proceeds_fen = ExactRatio::integer(0);
+    cfg.initial.cash.insert(v11_actor("H"), c12_cash(135_000));
+    let advance = |action| {
+        advance_cb_redemption_cliff_state_v12(
+            &c,
+            &cfg,
+            &cfg.initial,
+            &nodes[1],
+            &[(v11_actor("L"), action)],
+        )
+    };
+    assert!(advance(CbCliffActionV12::Wait).is_ok());
+    assert!(
+        advance(CbCliffActionV12::Extend {
+            loan_id: "loan".into()
+        })
+        .is_err()
+    );
+    assert!(
+        advance(CbCliffActionV12::Recall {
+            loan_id: "loan".into()
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn cliff_credit_checkpoint_respects_the_funded_line() {
+    let (c, mut cfg, nodes) = c12_fixture();
+    let holder = v11_actor("H");
+    cfg.credit_lines
+        .insert(holder.clone(), (v11_actor("M"), ExactRatio::integer(100)));
+    let mut drawn = advance_cb_redemption_cliff_state_v12(
+        &c,
+        &cfg,
+        &cfg.initial,
+        &nodes[0],
+        &[(
+            holder.clone(),
+            CbCliffActionV12::DrawCredit {
+                amount_fen: ExactRatio::integer(100),
+            },
+        )],
+    )
+    .unwrap()
+    .state;
+    assert!(advance_cb_redemption_cliff_state_v12(&c, &cfg, &drawn, &nodes[1], &[]).is_ok());
+    drawn.cash.get_mut(&holder).unwrap().credit_principal = ExactRatio::integer(101);
+    assert!(advance_cb_redemption_cliff_state_v12(&c, &cfg, &drawn, &nodes[1], &[]).is_err());
+    cfg.credit_lines.clear();
+    assert!(advance_cb_redemption_cliff_state_v12(&c, &cfg, &drawn, &nodes[1], &[]).is_err());
+}
+
+#[test]
+fn hedge_equal_price_children_with_the_same_action_retain_reachable_paths() {
+    let initial = CbHedgeInventoryState {
+        cb_units: 1.0,
+        ..Default::default()
+    };
+    let mut config = policy_config(
+        CbConstrainedHedgeGridConfig {
+            horizon_sessions: 2,
+            periods_per_session: 1,
+            trading_sessions_per_year: 1,
+            annual_stock_volatility: 1e-18,
+            stock_trade_sizes: vec![0.0],
+            terminal_conversion_ratio: 0.0,
+            ..Default::default()
+        },
+        0.0,
+    );
+    config.node_inputs[2][2].cb_coupon_per_unit = 2.0;
+    let solved = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    assert_eq!(solved.constrained_expected_squared_error, 1.0);
+    for path in 0..4 {
+        let tape = policy_tape(&config, path).0;
+        let replay =
+            replay_cb_t0_t1_optimal_policy(&solved, &tape, T0T1ReplayMode::OnGridExact).unwrap();
+        assert_eq!(
+            replay.realized_squared_errors,
+            [if path == 3 { 4.0 } else { 0.0 }; 3]
+        );
+    }
+
+    let initial = CbHedgeInventoryState::default();
+    config.grid.target_cash = 1.5;
+    config.cb_trade_sizes.push(1.0);
+    let ambiguous = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    // Only the up parent can profitably buy the bond to collect the terminal coupon.
+    let key = |node| T0T1PolicyStateKey::new(1, node, &initial).unwrap();
+    assert_ne!(
+        ambiguous.policy[&key(-1)].action_index,
+        ambiguous.policy[&key(1)].action_index
+    );
+    assert!(matches!(
+        replay_cb_t0_t1_optimal_policy(
+            &ambiguous,
+            &policy_tape(&config, 3).0,
+            T0T1ReplayMode::OnGridExact
+        ),
+        Err(CbPricingError::UnsupportedClause(_))
+    ));
+}
+
+#[test]
+fn w10_sale_after_record_does_not_duplicate_a_coupon_on_default() {
+    let mut sp = spec(4);
+    sp.default_terms.accrued_coupon = true;
+    sp.coupons = vec![w10_coupon(9, 9)];
+    let c = resolve(sp);
+    let mut cfg = w10_cb_config();
+    cfg.initial.issuer.issued_bonds = 1;
+    cfg.initial.holders[0].active_bonds = 1;
+    cfg.coupon_records = vec![CbCouponRecordV10 {
+        coupon_index: 0,
+        record_at: w10_at(8, 0),
+    }];
+    let trade = w10_trade(
+        "H",
+        CbInstitutionalLendingAction {
+            sell_cb_bonds: 1,
+            ..Default::default()
+        },
+    );
+    let sold =
+        advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &w10_cb_node(8), &[trade])
+            .unwrap();
+    w10_zero(&sold);
+    assert_eq!(sold.state.cash_claims[0].amount_fen, 700);
+    let mut n = w10_cb_node(9);
+    n.execution.issuer_default = true;
+    let t = advance_cb_multi_block_lending_state(&c, &cfg, &sold.state, &n, &[]).unwrap();
+    w10_zero(&t);
+    assert_eq!(t.state.holders[0].cash.free_cash_fen, 110700);
+    // The seller keeps 700 fen. The buyer receives only 40% of par.
+    assert_eq!(t.state.issuer.cash_fen, 100000 - 700 - 4000);
+}
+
+#[test]
+fn w10_claim_text_cannot_exempt_a_cash_payment_from_recovery() {
+    let c = resolve(spec(4));
+    let mut cfg = w10_cb_config();
+    let mut n = w10_cb_node(8);
+    n.execution.issuer_default = true;
+    for id in ["old", "default:old"] {
+        cfg.initial.cash_claims = vec![CbDatedCashClaimV10 {
+            claim_id: id.into(),
+            owner: CbClaimOwnerV10::Holder("H".into()),
+            payer: InstitutionalCashParty::Actor(InstitutionalActor::CbIssuer),
+            kind: CbCashClaimKindV10::Put,
+            earned_at: w10_at(5, 0),
+            payment_at: w10_at(9, 0),
+            amount_fen: 100,
+            default_recovery_applies: true,
+        }];
+        let t = advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &n, &[]).unwrap();
+        w10_zero(&t);
+        assert!(t.state.cash_claims.is_empty());
+        assert_eq!(t.state.issuer.cash_fen, 99960);
+        assert_eq!(t.state.holders[0].cash.free_cash_fen, 100040);
+        assert!(
+            advance_cb_multi_block_lending_state(&c, &cfg, &t.state, &w10_cb_node(9), &[])
+                .unwrap()
+                .cash_transfers
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn w10_opening_state_skips_historical_coupons() {
+    let mut sp = spec(4);
+    sp.coupons = vec![w10_coupon(5, 5)];
+    let c = resolve(sp);
+    let mut cfg = w10_cb_config();
+    cfg.initial.issuer.issued_bonds = 1;
+    cfg.initial.holders[0].active_bonds = 1;
+    let t =
+        advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &w10_cb_node(8), &[]).unwrap();
+    w10_zero(&t);
+    assert!(t.cash_transfers.is_empty());
+    assert_eq!(t.state.issuer.cash_fen, 100000);
+}
+
+#[test]
+fn w10_cash_growth_requires_only_the_settled_amount_to_fit() {
+    let c = resolve(spec(4));
+    let mut cfg = w10_cb_config();
+    let mut n = w10_cb_node(8);
+    n.cash_account_gross_growth = w10_ratio(3, 5);
+    n.issuer_noncash_asset_gross_growth = w10_ratio(3, 5);
+    let big = (1u128 << 127) + 1;
+    let grown = big / 5 * 3 + big % 5 * 3 / 5;
+    for (cash, asset, owner) in [(big, big, 0), (0, big, 0), (0, 0, big)] {
+        cfg.initial.issuer.cash_fen = cash;
+        cfg.initial.issuer.assets_including_cash_fen = asset;
+        cfg.initial.holders[0].cash.free_cash_fen = owner;
+        let t = advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &n, &[]).unwrap();
+        w10_zero(&t);
+        assert_eq!(t.state.issuer.cash_fen, if cash > 0 { grown } else { 0 });
+        assert_eq!(
+            t.state.issuer.assets_including_cash_fen,
+            if asset > 0 { grown } else { 0 }
+        );
+        assert_eq!(
+            t.state.holders[0].cash.free_cash_fen,
+            if owner > 0 { grown } else { 0 }
+        );
+    }
+}
+
+#[test]
+fn w10_maturity_repayment_rounds_after_scaling_large_principal() {
+    let c = resolve(spec(4));
+    let mut cfg = w10_cb_config();
+    let big = (1u128 << 127) + 1;
+    cfg.initial.issuer.issued_bonds = 1;
+    cfg.initial.holders[0].active_bonds = 1;
+    cfg.initial.issuer.cash_fen = big;
+    cfg.initial.issuer.assets_including_cash_fen = big;
+    cfg.initial.issuer.principal_per_live_bond_fen = big;
+    cfg.initial.holders[0].cash.free_cash_fen = 0;
+    cfg.corporate_actions = vec![w10_corporate(
+        CorporateAction::PartialRedemption {
+            effective_date: d(8),
+            fraction: 0.9,
+            source_id: "partial".into(),
+        },
+        8,
+    )];
+    let t =
+        advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &w10_cb_node(8), &[]).unwrap();
+    w10_zero(&t);
+    let paid = big / 10 * 9 + big % 10 * 9 / 10;
+    assert_eq!(t.state.issuer.principal_per_live_bond_fen, big - paid);
+    assert_eq!(t.state.holders[0].cash.free_cash_fen, paid);
+}
+
+#[test]
+fn w10_coupon_schedule_rejects_duplicate_unknown_and_late_record_dates() {
+    let mut sp = spec(4);
+    sp.coupons = vec![w10_coupon(9, 9)];
+    let c = resolve(sp);
+    let mut cfg = w10_cb_config();
+    cfg.initial.issuer.issued_bonds = 1;
+    cfg.initial.holders[0].active_bonds = 1;
+    let record = |coupon_index, date| CbCouponRecordV10 {
+        coupon_index,
+        record_at: w10_at(date, 0),
+    };
+    for rows in [
+        vec![record(0, 8), record(0, 9)],
+        vec![record(1, 8)],
+        vec![record(0, 10)],
+    ] {
+        cfg.coupon_records = rows;
+        assert!(
+            advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &w10_cb_node(8), &[])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn w10_default_allocates_available_cash_if_claims_exceed_fen() {
+    let c = resolve(spec(4));
+    let mut cfg = w10_cb_config();
+    cfg.initial.issuer.cash_fen = 3;
+    cfg.initial.issuer.assets_including_cash_fen = 3;
+    cfg.initial.holders[0].cash.free_cash_fen = 0;
+    cfg.initial.cash_claims = [
+        ("z", CbClaimOwnerV10::PassiveOutside),
+        ("a", CbClaimOwnerV10::Holder("H".into())),
+    ]
+    .map(|(id, owner)| CbDatedCashClaimV10 {
+        claim_id: id.into(),
+        owner,
+        payer: InstitutionalCashParty::Actor(InstitutionalActor::CbIssuer),
+        kind: CbCashClaimKindV10::Put,
+        earned_at: w10_at(5, 0),
+        payment_at: w10_at(8, 0),
+        amount_fen: u128::MAX,
+        default_recovery_applies: false,
+    })
+    .to_vec();
+    let mut n = w10_cb_node(8);
+    n.execution.issuer_default = true;
+    let t = advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &n, &[]).unwrap();
+    w10_zero(&t);
+    assert_eq!(
+        (
+            t.state.issuer.cash_fen,
+            t.state.holders[0].cash.free_cash_fen
+        ),
+        (0, 2)
+    );
+    assert!(t.state.cash_claims.is_empty());
+}
+
+#[test]
+fn w10_claim_marked_paid_cannot_reenter_the_ledger() {
+    let c = resolve(spec(4));
+    let mut cfg = w10_cb_config();
+    cfg.initial.cash_claims = vec![CbDatedCashClaimV10 {
+        claim_id: "cash-1".into(),
+        owner: CbClaimOwnerV10::Holder("H".into()),
+        payer: InstitutionalCashParty::Actor(InstitutionalActor::CbIssuer),
+        kind: CbCashClaimKindV10::ConversionRemainder,
+        earned_at: w10_at(5, 0),
+        payment_at: w10_at(8, 0),
+        amount_fen: 100,
+        default_recovery_applies: true,
+    }];
+    cfg.initial
+        .legal
+        .processed_event_ids
+        .push("paid:cash-1".into());
+    assert!(
+        advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &w10_cb_node(8), &[]).is_err()
+    );
+}
+
+#[test]
+fn w10_transfer_after_coupon_record_uses_ex_coupon_exercise_cash() {
+    let mut sp = spec(4);
+    sp.coupons = vec![w10_coupon(10, 10)];
+    sp.holder_puts
+        .push(common::holder_put(d(9), d(9), 100., true, None));
+    let c = resolve(sp);
+    let mut cfg = w10_cb_config();
+    cfg.initial.issuer.issued_bonds = 1;
+    cfg.initial.issuer.external_bonds = 1;
+    cfg.coupon_records = vec![CbCouponRecordV10 {
+        coupon_index: 0,
+        record_at: w10_at(8, 0),
+    }];
+    let trade = w10_trade(
+        "H",
+        CbInstitutionalLendingAction {
+            buy_cb_bonds: 1,
+            ..Default::default()
+        },
+    );
+    let bought =
+        advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &w10_cb_node(8), &[trade])
+            .unwrap();
+    w10_zero(&bought);
+    assert_eq!(bought.state.cash_claims[0].amount_fen, 800);
+    let mut n = w10_cb_node(9);
+    n.execution.put_eligible = true;
+    let put = CbMultiBlockLendingAction::Exercise {
+        block_id: "H".into(),
+        convert_bonds: 0,
+        put_bonds: 1,
+    };
+    let t = advance_cb_multi_block_lending_state(&c, &cfg, &bought.state, &n, &[put]).unwrap();
+    w10_zero(&t);
+    assert_eq!(t.state.holders[0].cash.free_cash_fen, 100000);
+    let final_state =
+        advance_cb_multi_block_lending_state(&c, &cfg, &t.state, &w10_cb_node(10), &[]).unwrap();
+    w10_zero(&final_state);
+    assert_eq!(final_state.state.issuer.cash_fen, 100000 - 10000 - 800);
+}
+
+#[test]
+fn w10_large_principal_clean_put_rebases_accrued_without_overflow() {
+    let mut sp = spec(4);
+    sp.coupons = vec![w10_coupon(10, 10)];
+    sp.holder_puts
+        .push(common::holder_put(d(8), d(8), 100., true, None));
+    let c = resolve(sp);
+    let mut cfg = w10_cb_config();
+    let big = (1u128 << 127) + 1;
+    let accrued = big / 100 * 6 + big % 100 * 6 / 100;
+    cfg.initial.issuer.issued_bonds = 1;
+    cfg.initial.holders[0].active_bonds = 1;
+    cfg.initial.holders[0].cash.free_cash_fen = 0;
+    cfg.initial.issuer.principal_per_live_bond_fen = big;
+    cfg.initial.issuer.cash_fen = big + accrued;
+    cfg.initial.issuer.assets_including_cash_fen = big + accrued;
+    let mut n = w10_cb_node(8);
+    n.execution.put_eligible = true;
+    let put = CbMultiBlockLendingAction::Exercise {
+        block_id: "H".into(),
+        convert_bonds: 0,
+        put_bonds: 1,
+    };
+    let t = advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &n, &[put]).unwrap();
+    w10_zero(&t);
+    assert_eq!(t.state.holders[0].cash.free_cash_fen, big + accrued);
+    assert_eq!(t.state.issuer.cash_fen, 0);
+}
+
+fn w10_seeded_coupon() -> (ResolvedConvertibleBond, CbMultiBlockLendingGameConfig) {
+    let mut sp = spec(4);
+    sp.default_terms.accrued_coupon = true;
+    sp.coupons = vec![w10_coupon(10, 10)];
+    sp.holder_puts
+        .push(common::holder_put(d(9), d(9), 100., true, None));
+    let mut cfg = w10_cb_config();
+    cfg.initial.issuer.issued_bonds = 1;
+    cfg.initial.holders[0].active_bonds = 1;
+    cfg.initial.cash_claims.push(CbDatedCashClaimV10 {
+        claim_id: "seed".into(),
+        owner: CbClaimOwnerV10::Holder("H".into()),
+        payer: InstitutionalCashParty::Actor(InstitutionalActor::CbIssuer),
+        kind: CbCashClaimKindV10::Coupon { coupon_index: 0 },
+        earned_at: w10_at(8, 3),
+        payment_at: w10_at(10, 0),
+        amount_fen: 800,
+        default_recovery_applies: true,
+    });
+    (resolve(sp), cfg)
+}
+
+#[test]
+fn w10_seeded_coupon_fixes_entitlement_once_even_without_an_event_marker() {
+    let (c, mut cfg) = w10_seeded_coupon();
+    for explicit_record in [false, true] {
+        if explicit_record {
+            cfg.coupon_records.push(CbCouponRecordV10 {
+                coupon_index: 0,
+                record_at: w10_at(8, 3),
+            });
+        }
+        for (defaulted, cash) in [(true, 4800), (false, 800)] {
+            let mut n = w10_cb_node(10);
+            n.execution.issuer_default = defaulted;
+            let t = advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &n, &[]).unwrap();
+            w10_zero(&t);
+            assert_eq!(t.state.holders[0].cash.free_cash_fen, 100000 + cash);
+            assert_eq!(t.state.issuer.cash_fen, 100000 - cash);
+            assert!(t.state.cash_claims.is_empty());
+        }
+    }
+}
+
+#[test]
+fn w10_seeded_coupon_excludes_clean_put_accrual_before_payment() {
+    let (c, mut cfg) = w10_seeded_coupon();
+    let mut n = w10_cb_node(9);
+    n.execution.put_eligible = true;
+    let put = CbMultiBlockLendingAction::Exercise {
+        block_id: "H".into(),
+        convert_bonds: 0,
+        put_bonds: 1,
+    };
+    for owner in [
+        CbClaimOwnerV10::Holder("H".into()),
+        CbClaimOwnerV10::PassiveOutside,
+    ] {
+        cfg.initial.cash_claims[0].owner = owner;
+        let t = advance_cb_multi_block_lending_state(
+            &c,
+            &cfg,
+            &cfg.initial,
+            &n,
+            std::slice::from_ref(&put),
+        )
+        .unwrap();
+        w10_zero(&t);
+        assert_eq!(t.state.holders[0].cash.free_cash_fen, 110000);
+        assert_eq!(t.state.cash_claims[0].amount_fen, 800);
+    }
+    cfg.initial.cash_claims.clear();
+    cfg.initial
+        .legal
+        .processed_event_ids
+        .push("coupon-record:0".into());
+    let t = advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &n, &[put]).unwrap();
+    w10_zero(&t);
+    assert_eq!(t.state.holders[0].cash.free_cash_fen, 110000);
+}
+
+#[test]
+fn w10_rejects_malformed_seeded_coupon_records_before_exercise() {
+    let (c, mut cfg) = w10_seeded_coupon();
+    let seed = cfg.initial.cash_claims[0].clone();
+    for bad in [
+        CbDatedCashClaimV10 {
+            kind: CbCashClaimKindV10::Coupon { coupon_index: 1 },
+            ..seed.clone()
+        },
+        CbDatedCashClaimV10 {
+            payment_at: w10_at(11, 0),
+            ..seed.clone()
+        },
+        CbDatedCashClaimV10 {
+            earned_at: w10_at(9, 3),
+            ..seed.clone()
+        },
+    ] {
+        cfg.initial.cash_claims[0] = bad;
+        assert!(matches!(
+            advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &w10_cb_node(9), &[]),
+            Err(CbPricingError::InvalidRequest(_))
+        ));
+    }
+    cfg.initial.cash_claims[0] = seed;
+    cfg.initial
+        .legal
+        .processed_event_ids
+        .push("paid:seed".into());
+    assert!(matches!(
+        advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &w10_cb_node(9), &[]),
+        Err(CbPricingError::InvalidRequest(_))
+    ));
+}
+
+#[test]
+fn w10_external_coupon_cannot_suppress_an_issuer_payment() {
+    let (c, mut cfg) = w10_seeded_coupon();
+    cfg.initial.cash_claims[0].payer = InstitutionalCashParty::External("lender".into());
+    let t = advance_cb_multi_block_lending_state(&c, &cfg, &cfg.initial, &w10_cb_node(10), &[])
+        .unwrap();
+    w10_zero(&t);
+    assert_eq!(t.state.holders[0].cash.free_cash_fen, 101600);
+    assert_eq!(t.state.issuer.cash_fen, 99200);
 }

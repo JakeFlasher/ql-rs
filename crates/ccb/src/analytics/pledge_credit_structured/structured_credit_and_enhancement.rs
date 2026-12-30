@@ -61,6 +61,19 @@ pub struct CbCreditEnhancementGuaranteeReport {
     pub bond_floor_uplift_100: f64,
 }
 
+// Fréchet bounds apply to a Gaussian copula as well as a proposed
+// correlation between Bernoulli default indicators.
+fn joint_default(p: f64, q: f64, joint: f64) -> f64 {
+    joint.clamp((p + q - 1.).max(0.), p.min(q))
+}
+
+// Collateral secures up to par. Unsecured recovery applies to the deficiency.
+fn secured_lgd(collateral: f64, recovery: f64) -> f64 {
+    (1. - collateral.min(1.)) * (1. - recovery)
+}
+
+/// Annual Gaussian asset copula and constant risky yield. The final
+/// coupon is included in the supplied maturity redemption price.
 pub fn evaluate_cb_credit_enhancement_and_double_default_recovery(
     spec: &CbCreditEnhancementGuaranteeSpec,
 ) -> Result<CbCreditEnhancementGuaranteeReport, crate::errors::CcbError> {
@@ -105,39 +118,59 @@ pub fn evaluate_cb_credit_enhancement_and_double_default_recovery(
     let stressed_collateral_recovery_rate = (gross_collateral_coverage_ratio
         * (1.0 - spec.collateral_liquidation_haircut_fraction))
         .clamp(0.0, 1.0);
-    let effective_combined_recovery_rate = (stressed_collateral_recovery_rate
-        + (1.0 - stressed_collateral_recovery_rate) * spec.standalone_unsecured_recovery_rate)
-        .clamp(0.0, 0.98);
-    let z_issuer = ql_math::inv_norm_cdf(spec.issuer_standalone_annual_default_prob);
-    let z_guarantor = ql_math::inv_norm_cdf(spec.guarantor_annual_default_prob);
-    let joint_double_default_annual_prob = ql_math::bivariate_normal_cdf(
-        z_issuer,
-        z_guarantor,
-        spec.issuer_guarantor_asset_correlation,
-    )
-    .clamp(1e-8, spec.issuer_standalone_annual_default_prob);
-    let standalone_hazard = -(1.0 - spec.issuer_standalone_annual_default_prob).ln();
-    let enhanced_hazard = -(1.0 - joint_double_default_annual_prob).ln();
+    let lgd = secured_lgd(
+        stressed_collateral_recovery_rate,
+        spec.standalone_unsecured_recovery_rate,
+    );
+    let effective_combined_recovery_rate = stressed_collateral_recovery_rate
+        + (1. - stressed_collateral_recovery_rate) * spec.standalone_unsecured_recovery_rate;
+    let p = spec.issuer_standalone_annual_default_prob;
+    let q = spec.guarantor_annual_default_prob;
+    let rho = spec.issuer_guarantor_asset_correlation;
+    // A surviving guarantor can be far rarer than issuer default. Price
+    // that event directly when its conditional probability at the issuer
+    // threshold is below one half. Only one bivariate CDF is needed.
+    let (joint_double_default_annual_prob, protected) = if rho == 0. {
+        (p * q, p * (1. - q))
+    } else {
+        let a = ql_math::inv_norm_cdf(p);
+        let b = ql_math::inv_norm_cdf(q);
+        if b > rho * a {
+            let paid = ql_math::bivariate_normal_cdf(a, -b, -rho).clamp(0., p);
+            (joint_default(p, q, p - paid), paid)
+        } else {
+            let joint = joint_default(p, q, ql_math::bivariate_normal_cdf(a, b, rho));
+            (joint, p - joint)
+        }
+    };
+    let standalone_hazard = -(-p).ln_1p();
+    let enhanced_hazard = -(-joint_double_default_annual_prob).ln_1p();
     let standalone_credit_spread =
         standalone_hazard * (1.0 - spec.standalone_unsecured_recovery_rate);
-    let enhanced_credit_spread = enhanced_hazard * (1.0 - effective_combined_recovery_rate);
+    let enhanced_credit_spread = enhanced_hazard * lgd;
     let standalone_credit_spread_bps = 10_000.0 * standalone_credit_spread;
     let enhanced_credit_spread_bps = 10_000.0 * enhanced_credit_spread;
-    let credit_spread_compression_bps = standalone_credit_spread_bps - enhanced_credit_spread_bps;
-    let bond_pv = |discount_yield: f64| {
-        let n_years = spec.maturity_years.ceil() as usize;
-        let mut pv = 0.0;
-        for k in 1..n_years {
-            let t_k = spec.maturity_years - (n_years - k) as f64;
-            if t_k > 0.0 {
-                pv += (100.0 * spec.annual_coupon_rate) * (-discount_yield * t_k).exp();
-            }
-        }
-        pv + spec.maturity_redemption_price_100 * (-discount_yield * spec.maturity_years).exp()
-    };
-    let pure_bond_floor_standalone_100 = bond_pv(spec.risk_free_rate + standalone_credit_spread);
-    let pure_bond_floor_enhanced_100 = bond_pv(spec.risk_free_rate + enhanced_credit_spread);
-    let bond_floor_uplift_100 = pure_bond_floor_enhanced_100 - pure_bond_floor_standalone_100;
+    let hazard_reduction = (protected / (1. - p)).ln_1p();
+    let compression = (hazard_reduction + enhanced_hazard * stressed_collateral_recovery_rate)
+        * (1. - spec.standalone_unsecured_recovery_rate);
+    let credit_spread_compression_bps = compression * 10_000.;
+    let mut pure_bond_floor_standalone_100 = 0.;
+    let mut pure_bond_floor_enhanced_100 = 0.;
+    let mut bond_floor_uplift_100 = 0.;
+    let periods = spec.maturity_years.ceil() as usize;
+    for left in (0..periods).rev() {
+        let t = spec.maturity_years - left as f64;
+        let cash = if left == 0 {
+            spec.maturity_redemption_price_100
+        } else {
+            100. * spec.annual_coupon_rate
+        };
+        let pv = cash * (-(spec.risk_free_rate + standalone_credit_spread) * t).exp();
+        pure_bond_floor_standalone_100 += pv;
+        pure_bond_floor_enhanced_100 +=
+            cash * (-(spec.risk_free_rate + enhanced_credit_spread) * t).exp();
+        bond_floor_uplift_100 += pv * (compression * t).exp_m1();
+    }
     let report = CbCreditEnhancementGuaranteeReport {
         gross_collateral_coverage_ratio,
         stressed_collateral_recovery_rate,
@@ -266,13 +299,13 @@ pub fn evaluate_cb_guarantee_and_pledge_credit_enhancement(
         .max(0.0);
     let is_collateral_top_up_triggered =
         pledged_collateral_coverage_ratio < spec.contractual_maintenance_coverage_ratio;
-    let effective_enhanced_credit_spread_bps = (spec.standalone_issuer_credit_spread_bps
-        * (1.0
-            - spec.guarantor_credit_substitution_weight
-                * (1.0 - spec.guarantor_default_correlation)))
-        .max(spec.guarantor_credit_spread_bps);
-    let credit_enhancement_spread_compression_bps =
-        (spec.standalone_issuer_credit_spread_bps - effective_enhanced_credit_spread_bps).max(0.0);
+    let standalone = spec.standalone_issuer_credit_spread_bps;
+    let credit_enhancement_spread_compression_bps = (standalone
+        * spec.guarantor_credit_substitution_weight
+        * (1. - spec.guarantor_default_correlation))
+        .min(standalone - spec.guarantor_credit_spread_bps);
+    let effective_enhanced_credit_spread_bps =
+        standalone - credit_enhancement_spread_compression_bps;
     let pure_bond_floor_uplift_yuan = spec.unenhanced_pure_bond_floor_yuan
         * (credit_enhancement_spread_compression_bps / 10_000.0)
         * spec.effective_bond_floor_duration_years;
@@ -401,8 +434,16 @@ fn cb_crmw_synthetic_asset_swap_inputs_valid(spec: &CbCrmwSyntheticAssetSwapSpec
         && (0.0..=1.0).contains(&spec.unhedged_default_recovery_rate)
 }
 
-/// Evaluate CRMW protection cost, repo leverage, and default jump-to-par
-/// economics for a synthetic convertible asset swap.
+/// Fees in basis points apply to the insured share of 100 par. Supply
+/// the total upfront fee after any contractual day-count adjustment and
+/// an annual running spread. The cost rate amortizes the upfront fee
+/// linearly and expresses total annual fees per unit of dirty price.
+///
+/// Only the bond is financed in repo. Equity funds the haircut and upfront
+/// fee. Surplus uses simple funded carry over the term plus the supplied
+/// option value. The basis indicator requires positive funded carry and
+/// nonnegative immediate default P&L after upfront. This screen assumes
+/// timely protection and ignores execution and counterparty risk.
 pub fn evaluate_cb_crmw_synthetic_asset_swap(
     spec: &CbCrmwSyntheticAssetSwapSpec,
 ) -> Result<CbCrmwSyntheticAssetSwapReport, crate::errors::CcbError> {
@@ -411,29 +452,29 @@ pub fn evaluate_cb_crmw_synthetic_asset_swap(
             "CRMW synthetic asset-swap input is invalid".into(),
         ));
     }
-    let annualized_crmw_protection_cost_rate =
-        (spec.crmw_upfront_fee_bps / spec.remaining_maturity_years + spec.crmw_running_spread_bps)
-            * 1e-4
-            * spec.crmw_protection_notional_ratio;
-    let unlevered_credit_hedged_net_carry_rate =
-        spec.cb_promised_ytm_annual - annualized_crmw_protection_cost_rate;
-    let repo_borrowed_cash_per_100 =
-        spec.cb_dirty_price_per_100 * (1.0 - spec.csdc_repo_pledge_haircut_ratio);
-    let self_funded_equity_margin_per_100 =
-        spec.cb_dirty_price_per_100 * spec.csdc_repo_pledge_haircut_ratio;
-    let levered_credit_hedged_carry_roe = (spec.cb_dirty_price_per_100
-        * unlevered_credit_hedged_net_carry_rate
-        - repo_borrowed_cash_per_100 * spec.repo_funding_rate_annual)
-        / self_funded_equity_margin_per_100;
-    let default_event_net_payout_per_100 = 100.0
-        * (spec.crmw_protection_notional_ratio
-            + (1.0 - spec.crmw_protection_notional_ratio) * spec.unhedged_default_recovery_rate);
-    let default_jump_to_par_windfall_per_100 =
-        default_event_net_payout_per_100 - spec.cb_dirty_price_per_100;
-    let synthetic_package_economic_surplus_per_100 = spec.embedded_equity_call_value_per_100
-        + spec.cb_dirty_price_per_100
-            * unlevered_credit_hedged_net_carry_rate
-            * spec.remaining_maturity_years;
+    // Keep cash and term separate until annualization. A short term can
+    // overflow a raw bps-per-year intermediate even for a tiny hedge.
+    let wide = ql_ad::ScaledJetCoeff::from_f64;
+    let insured_per_bp = wide(spec.crmw_protection_notional_ratio) / 100.;
+    let upfront = insured_per_bp * spec.crmw_upfront_fee_bps;
+    let t = spec.remaining_maturity_years;
+    let annual_fees = upfront / t + insured_per_bp * spec.crmw_running_spread_bps;
+    let price = wide(spec.cb_dirty_price_per_100);
+    let margin = price * spec.csdc_repo_pledge_haircut_ratio;
+    let repo_interest = (price - margin) * spec.repo_funding_rate_annual;
+    let net = price * spec.cb_promised_ytm_annual - annual_fees;
+    let funded = net - repo_interest;
+    let equity = margin + upfront;
+    let annualized_crmw_protection_cost_rate = (annual_fees / price).to_f64();
+    let unlevered_credit_hedged_net_carry_rate = (net / price).to_f64();
+    let self_funded_equity_margin_per_100 = equity.to_f64();
+    let levered_credit_hedged_carry_roe = (funded / equity).to_f64();
+    let covered = wide(100.) * spec.crmw_protection_notional_ratio;
+    let payout = covered + (wide(100.) - covered) * spec.unhedged_default_recovery_rate;
+    let default_event_net_payout_per_100 = payout.to_f64();
+    let default_jump_to_par_windfall_per_100 = (payout - price - upfront).to_f64();
+    let synthetic_package_economic_surplus_per_100 =
+        (wide(spec.embedded_equity_call_value_per_100) + funded * t).to_f64();
     let report = CbCrmwSyntheticAssetSwapReport {
         annualized_crmw_protection_cost_rate,
         unlevered_credit_hedged_net_carry_rate,
@@ -442,7 +483,7 @@ pub fn evaluate_cb_crmw_synthetic_asset_swap(
         default_event_net_payout_per_100,
         default_jump_to_par_windfall_per_100,
         synthetic_package_economic_surplus_per_100,
-        is_negative_basis_arbitrage_locked: unlevered_credit_hedged_net_carry_rate > 0.0
+        is_negative_basis_arbitrage_locked: levered_credit_hedged_carry_roe > 0.0
             && default_jump_to_par_windfall_per_100 >= 0.0,
     };
     let numeric_fields = [
@@ -562,19 +603,19 @@ pub fn evaluate_cb_credit_enhancement_guarantee_and_pledge_uplift(
     let p_i = spec.issuer_standalone_default_prob_annual;
     let p_g = spec.guarantor_default_prob_annual;
     let rho = spec.issuer_guarantor_default_correlation;
+    let covariance = rho * (p_i * (1. - p_i)).sqrt() * (p_g * (1. - p_g)).sqrt();
     let joint_issuer_guarantor_default_prob_annual =
-        (p_i * p_g + rho * (p_i * (1.0 - p_i) * p_g * (1.0 - p_g)).sqrt()).clamp(0.0, p_i);
+        joint_default(p_i, p_g, p_i * p_g + covariance);
     let default_probability_reduction_factor =
-        1.0 - joint_issuer_guarantor_default_prob_annual / p_i;
+        (p_i - joint_issuer_guarantor_default_prob_annual) / p_i;
     let distressed_collateral_coverage_ratio = (spec.pledged_collateral_market_value_million_yuan
         * (1.0 - spec.collateral_distressed_liquidation_haircut))
         / spec.outstanding_cb_par_million_yuan;
-    let total_recovery = (distressed_collateral_coverage_ratio
-        + (1.0 - distressed_collateral_coverage_ratio.min(1.0))
-            * spec.issuer_unsecured_recovery_rate)
-        .min(1.0);
     let unenhanced_lgd = 1.0 - spec.issuer_unsecured_recovery_rate;
-    let enhanced_loss_given_default_rate = 1.0 - total_recovery;
+    let enhanced_loss_given_default_rate = secured_lgd(
+        distressed_collateral_coverage_ratio,
+        spec.issuer_unsecured_recovery_rate,
+    );
     let annual_credit_spread_compression_bps = (p_i * unenhanced_lgd
         - joint_issuer_guarantor_default_prob_annual * enhanced_loss_given_default_rate)
         * 10_000.0;
@@ -732,7 +773,11 @@ pub fn evaluate_cb_nafmii_crmw_credit_protection_and_synthetic_convertible_floor
     Ok(report)
 }
 
-/// Senior/junior trust coverage and diversion diagnostics for a supplied CB portfolio.
+/// Senior/junior trust coverage diagnostics. The gross income proxy
+/// includes projected gains. Diversion is the paydown required to restore
+/// OC at current NAV, before checking cash availability. IC alone flags a
+/// breach. Junior ROE measures signed portfolio P&L on initial capital.
+/// The leverage denominator has a floor of one yuan.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbSpecialPurposeTrustCboSeniorJuniorTrancheWaterfallAndDefaultTriggerSpec {
     pub cb_portfolio_par_million_cny: f64,

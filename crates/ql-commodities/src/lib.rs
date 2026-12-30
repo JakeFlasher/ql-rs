@@ -22,6 +22,7 @@ pub use fd_kluge_spread::*;
 pub use power_spike_processes::*;
 pub use vpp_engine::*;
 
+mod apo_moments;
 pub mod apo_spread_and_swaption;
 pub use apo_spread_and_swaption::*;
 

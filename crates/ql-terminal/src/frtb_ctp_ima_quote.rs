@@ -1,5 +1,5 @@
 //! Owned proposal snapshot for unified Basel `MAR21.58–61` / `MAR22.36–45` `FRTB-CTP`,
-//! `MAR30–MAR33` `FRTB-IMA / SA` desk election, `MAR31.12` / `MAR33.16–17` `NMRF` vendor
+//! `MAR30–MAR33` `FRTB-IMA / SA` desk election, `MAR31.13` / `MAR33.16–17` `NMRF` vendor
 //! data-feed subscription, single-reverse-pass `(date, trade)` DAG Euler attribution, and
 //! `CRE54` `QCCP` central-clearing capital.
 //!
@@ -9,14 +9,14 @@
 use crate::frtb_quote_common::{
     QccpRouteCheck, context_quote_ids, define_frtb_quote_surface, near, same_jet, scalar_qccp,
     smoothness_label, validate_enclosures, validate_jet, validate_jets, validate_qccp_cre54_route,
-    validate_qccp_frtb_context, validate_sec_sbm_scenarios,
+    validate_sec_sbm_scenarios,
 };
 use crate::{MarketSnapshot, ScenarioKind};
 use ql_ad::Dual2;
 use ql_portfolio::{
     FRTB_CTP_IMA_PROOF_SCOPE, FrtbCtpImaBnbReport, FrtbCtpImaBound, FrtbCtpImaDecision,
     FrtbImaDeskEulerAttribution, PreparedFrtbCtpImaBnb, QccpClearingFrtbCapStatus,
-    QccpClearingFrtbContext, QccpClearingFrtbSearchStatus,
+    QccpClearingFrtbContext,
 };
 use ql_xva::{
     FrtbCtpBucketReport, FrtbCtpDrcReport, FrtbCtpPositionReport, FrtbSecSbmReport,
@@ -68,6 +68,9 @@ define_frtb_quote_surface! {
     context = QccpClearingFrtbContext;
     decision = FrtbCtpImaDecision;
     bound = FrtbCtpImaBound;
+    source = (PreparedFrtbCtpImaBnb, FrtbCtpImaBnbReport, FrtbCtpImaWinner);
+    replay = (evaluate_frtb_ctp_ima_decision, compare_frtb_ctp_ima_reports);
+    proof = (FRTB_CTP_IMA_PROOF_SCOPE, "FRTB-CTP-IMA/QCCP");
 }
 
 /// Owned `'static` regulatory quote snapshot for `FRTB-CTP + IMA/SA + NMRF + QCCP`.
@@ -194,68 +197,13 @@ impl FrtbCtpImaQuoteSnapshot {
         scenario: ScenarioKind,
         parameter_version: &str,
     ) -> Result<Self, FrtbCtpImaQuoteSnapshotError> {
-        let status_ok = report.status == QccpClearingFrtbSearchStatus::GlobalGridOptimum
-            && report.full_cardinality != 0
-            && report.visited_leaves.checked_add(report.pruned_leaves)
-                == Some(report.full_cardinality)
-            && report.pruned_by_cap.checked_add(report.pruned_by_bound)
-                == Some(report.pruned_leaves);
-        validate_qccp_frtb_context::<Q>(
-            (
-                prepared.topology_digest(),
-                prepared.cardinality(),
-                prepared.context(),
-            ),
-            (
-                report.topology_digest,
-                report.full_cardinality,
-                &report.context,
-                report.proof_scope,
-                status_ok,
-            ),
-            FRTB_CTP_IMA_PROOF_SCOPE,
+        let w = Self::checked_winner(
+            prepared,
+            report,
             &market_binding,
             scenario,
             parameter_version,
         )?;
-
-        let w = report
-            .winner
-            .as_ref()
-            .ok_or("FRTB-CTP-IMA/QCCP proposal has no feasible winner")?;
-        if !w.financial_bits_equal
-            || w.decision.rank >= report.full_cardinality
-            || w.decision.ctp_hedge_index >= prepared.axes().ctp_hedge_lots.len()
-            || w.decision.ctp_hedge_lots.len() != prepared.ctp_hedges().len()
-            || w.decision.ctp_hedge_lots
-                != prepared.axes().ctp_hedge_lots[w.decision.ctp_hedge_index]
-            || w.decision.ctp_hedge_lots.iter().any(|x| !x.is_finite())
-            || w.decision.quote_hedge_coordinates.len() != Q
-            || w.decision
-                .quote_hedge_coordinates
-                .iter()
-                .any(|x| !x.is_finite())
-            || !prepared.axes().routes.contains(&w.decision.route)
-            || !prepared
-                .axes()
-                .desk_ima_masks
-                .contains(&w.decision.desk_ima_mask)
-            || !prepared
-                .axes()
-                .nmrf_subscription_masks
-                .contains(&w.decision.nmrf_subscription_mask)
-            || !prepared
-                .axes()
-                .client_account_routes
-                .contains(&w.decision.client_account_route)
-            || !prepared
-                .axes()
-                .default_fund_routes
-                .contains(&w.decision.default_fund_route)
-        {
-            return Err("FRTB-CTP-IMA/QCCP winner parity or decision metadata invalid");
-        }
-
         validate_jets(&[
             &w.objective,
             &w.total_regulatory_capital,
@@ -385,8 +333,7 @@ impl FrtbCtpImaQuoteSnapshot {
         ]
         .into_iter()
         .all(f64::is_finite)
-            || dag.euler_conservation_residual < 0.0
-            || dag.euler_conservation_residual > 1e-8
+            || !w.has_valid_euler_residual()
             || dag.trade_acr_attributions.is_empty()
             || dag.trade_acr_attributions.iter().any(|x| !x.is_finite())
             || dag
@@ -407,7 +354,8 @@ impl FrtbCtpImaQuoteSnapshot {
         if w.desk_euler_attributions.len() != prepared.desks().len() {
             return Err("FRTB-CTP-IMA/QCCP desk Euler attribution length mismatch");
         }
-        let mut desk_euler_sum = 0.0;
+        // Each rounded desk allocation is a sum of its own trades. The
+        // portfolio Euler test above accounts for cancellation and history.
         for (d_idx, (desk_spec, (desk_id, zone, elected_ima, euler_acr))) in prepared
             .desks()
             .iter()
@@ -415,31 +363,29 @@ impl FrtbCtpImaQuoteSnapshot {
             .enumerate()
         {
             let expected_elected = ((w.decision.desk_ima_mask >> d_idx) & 1) == 1;
+            let mut allocation = ql_math::sample_moments::OrderedSum::default();
+            for &trade in &desk_spec.trade_indices {
+                allocation.add(
+                    *dag.trade_acr_attributions
+                        .get(trade)
+                        .ok_or("FRTB-CTP-IMA/QCCP missing trade attribution")?,
+                );
+            }
             if desk_id != &desk_spec.desk_id
                 || *zone != desk_spec.plat_zone
                 || *elected_ima != expected_elected
                 || (!zone.is_ima_eligible() && *elected_ima)
                 || !euler_acr.is_finite()
+                || allocation.value() != *euler_acr
             {
                 return Err("FRTB-CTP-IMA/QCCP desk PLAT/election/Euler metadata mismatch");
             }
-            desk_euler_sum += *euler_acr;
         }
-        let trade_euler_sum: f64 = dag.trade_acr_attributions.iter().sum();
         if !near(dag.acr_total, w.ima_acr_capital.val)
             || !near(dag.c_a, w.ima_c_a.val)
             || !near(dag.amber_plat_surcharge_h, w.amber_plat_surcharge_h.val)
             || !near(dag.drc_ima, w.drc_ima_capital.val)
             || !near(dag.sa_fallback, w.sa_fallback_capital.val)
-            || !near(
-                trade_euler_sum + dag.frozen_prior_history_acr,
-                dag.euler_reconstruction_sum,
-            )
-            || !near(dag.euler_reconstruction_sum, w.ima_acr_capital.val)
-            || !near(
-                desk_euler_sum + dag.frozen_prior_history_acr,
-                w.ima_acr_capital.val,
-            )
         {
             return Err("FRTB-CTP-IMA/QCCP IMA DAG Euler conservation identity failed");
         }
@@ -471,11 +417,9 @@ impl FrtbCtpImaQuoteSnapshot {
         {
             return Err("FRTB-CTP-IMA/QCCP total capital or objective aggregation identity failed");
         }
-        if let Some(cap) = prepared.capital_cap()
-            && w.total_regulatory_capital.val.next_down() > cap
-        {
-            return Err("FRTB-CTP-IMA/QCCP winner violates hard regulatory capital_cap");
-        }
+        prepared
+            .validate_report_cap(report)
+            .map_err(|_| "FRTB-CTP-IMA/QCCP winner violates hard regulatory capital_cap")?;
 
         validate_enclosures(
             report.incumbent_enclosure.map(|b| (b.lo(), b.hi())),
@@ -509,29 +453,29 @@ impl FrtbCtpImaQuoteSnapshot {
         let branch_local_smooth = !w.qccp.as_ref().is_some_and(|q| q.non_differentiable);
         let param_ver: Arc<str> = Arc::from(parameter_version);
 
-        let raw_jets: [Dual2<Q>; 22] = [
+        let raw_jets: [&Dual2<Q>; 22] = [
             sbm_delta,
             sbm_vega,
             sbm_curvature,
-            w.ctp_sbm.low.total,
-            w.ctp_sbm.medium.total,
-            w.ctp_sbm.high.total,
-            w.ctp_sbm_capital,
-            w.ctp_drc.total_long_jtd,
-            w.ctp_drc.total_abs_short_jtd,
-            w.ctp_drc_capital,
-            w.ctp_drc.total_rwa,
-            w.ima_c_a,
-            w.amber_plat_surcharge_h,
-            w.nmrf_ses_capital,
-            w.drc_ima_capital,
-            w.sa_fallback_capital,
-            w.ima_acr_capital,
-            w.market_risk_capital,
+            &w.ctp_sbm.low.total,
+            &w.ctp_sbm.medium.total,
+            &w.ctp_sbm.high.total,
+            &w.ctp_sbm_capital,
+            &w.ctp_drc.total_long_jtd,
+            &w.ctp_drc.total_abs_short_jtd,
+            &w.ctp_drc_capital,
+            &w.ctp_drc.total_rwa,
+            &w.ima_c_a,
+            &w.amber_plat_surcharge_h,
+            &w.nmrf_ses_capital,
+            &w.drc_ima_capital,
+            &w.sa_fallback_capital,
+            &w.ima_acr_capital,
+            &w.market_risk_capital,
             qccp_cap_jet,
-            w.total_regulatory_capital,
-            w.execution_and_vendor_cost,
-            w.objective,
+            &w.total_regulatory_capital,
+            &w.execution_and_vendor_cost,
+            &w.objective,
         ];
         let ccy = &report.context.reporting_currency;
         let outputs = FrtbCtpImaOutputJet::build_all(

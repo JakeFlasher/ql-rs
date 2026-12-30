@@ -253,6 +253,33 @@ fn do_not_reconstruct_an_old_unbooked_purchase_or_fetch_unowned_marks() {
     assert!(Forward::try_new(d(10), d(30), Some(d(20))).is_err());
 }
 #[test]
+fn nested_repo_round_trip_keeps_the_retained_coupon_on_its_payment_date() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let y = J::variable(Dual2::variable(0.06, 0));
+    let f = Forward::try_new(d(0), d(365), None).unwrap();
+    let mut source = asset(vec![
+        (coupon(182, None), Some(c(2.))),
+        (principal(731, 140.), None),
+    ]);
+    let spot = (-y).exp() * 100. + (-y * (182. / 365.)).exp() * 2.;
+    let quote = f
+        .implied_repo_rate(
+            &mut source,
+            Q::BookedCash(spot),
+            Q::BookedCash(c(100.)),
+            DayCounter::Act365Fixed,
+            Compounding::Continuous,
+        )
+        .unwrap();
+    assert_eq!(source.reads, [0]);
+    near(quote.val(), y.val(), 1e-14);
+    near(quote.dv.val, 1., 1e-13);
+    near(quote.dv.d1[0], 0., 1e-13);
+    near(quote.dv.d2[0][0], 0., 1e-12);
+}
+
+#[test]
 fn both_repo_inverses_keep_projected_income_and_quote_risk_on_their_own_clocks() {
     type J = Dual2<2>;
     let c = J::from_value;
@@ -581,4 +608,77 @@ fn projected_bond_forward_tape_rollback_on_err_zero_leak() {
     if let Some(mut tape) = guard.stop() {
         tape.clear();
     }
+}
+
+#[test]
+fn retained_cash_cancels_the_same_cash_in_a_curve_priced_purchase() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let curve = FlatForwardCurve::new(d(0), c(0.));
+    let dc = DayCounter::Act365Fixed;
+    let contract = Forward::try_new(d(0), d(30), None).unwrap();
+    for (retained, delivered) in [(0.01, 1e18), (1e18, 0.01)] {
+        let mut source = asset(vec![
+            (coupon(35, Some(30)), Some(J::variable(retained, 0))),
+            (principal(40, 200.), Some(c(delivered))),
+        ]);
+        let price = contract
+            .price_multi_curve(
+                &mut source,
+                BondForwardSide::Long,
+                Q::BookedCash(c(delivered)),
+                &curve,
+                &dc,
+                &curve,
+                &dc,
+                &curve,
+                &dc,
+                None,
+            )
+            .unwrap();
+        assert_eq!(source.reads, [0, 1]);
+        assert_eq!(price.spot_income.val, retained);
+        assert_eq!(price.forward_value.val, delivered);
+        assert_eq!(price.npv.val, 0.);
+        assert_eq!(price.npv.d1, [0.]);
+    }
+}
+
+#[test]
+fn quoted_forward_rejects_missing_retained_income_before_reading_delivery_marks() {
+    let f = Forward::try_new(d(10), d(30), None).unwrap();
+    let mut source = asset(vec![(coupon(20, None), None)]);
+    let curve = FlatForwardCurve::new(d(0), 0.);
+    let dc = DayCounter::Act365Fixed;
+    let spot = Q::Nominal(Clean(100.));
+    let strike = Q::Real(Clean(100.));
+    assert_eq!(
+        f.price_from_spot_quote(
+            &mut source,
+            BondForwardSide::Long,
+            strike,
+            spot,
+            &curve,
+            &dc,
+            &curve,
+            &dc,
+            None
+        ),
+        Err(PError::Source("missing cash"))
+    );
+    assert_eq!(source.reads, [0]);
+    assert_eq!(source.accrued, [d(10)]);
+    assert!(source.ratios.is_empty());
+    source.reads.clear();
+    assert_eq!(
+        f.implied_repo_rate(
+            &mut source,
+            spot,
+            Q::BookedCash(0.),
+            dc,
+            Compounding::Simple
+        ),
+        Err(PError::Forward(Error::InvalidRepoTarget))
+    );
+    assert!(source.reads.is_empty());
 }

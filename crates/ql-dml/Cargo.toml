@@ -6,13 +6,16 @@ repository.workspace = true
 description = "Differential PCA, polynomial surrogates, and correlation AAD"
 keywords = ["finance", "machine-learning"]
 categories = ["finance", "mathematics"]
+
 [dependencies]
 thiserror.workspace = true
 ql-ad.workspace = true
 ql-math.workspace = true
 ql-mc.workspace = true
+ql-vol.workspace = true
 nalgebra.workspace = true
 
 [lib]
+bench = false
 test = false
 doctest = false

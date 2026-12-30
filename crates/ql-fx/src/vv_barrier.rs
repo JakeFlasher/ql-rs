@@ -61,10 +61,16 @@ impl<T: Real> BarrierJet<T> {
         }
     }
     #[inline]
-    fn recip(self) -> Self {
-        let r = T::one() / self.v;
-        let r2 = r * r;
-        self.unary(r, -r2, r2 * r * 2.0)
+    fn log_jet(self, value: T, level: T) -> Self {
+        let ds = self.ds / level;
+        let dv = self.dv / level;
+        Self {
+            v: value,
+            ds,
+            dv,
+            dsv: self.dsv / level - ds * dv,
+            dvv: self.dvv / level - dv * dv,
+        }
     }
 }
 
@@ -129,9 +135,19 @@ impl<T: Real> Mul for BarrierJet<T> {
 impl<T: Real> Div for BarrierJet<T> {
     type Output = Self;
     fn div(self, r: Self) -> Self {
-        let mut out = self * r.recip();
-        out.v = self.v / r.v;
-        out
+        // Differentiate q * r = self to avoid inverse powers of currency levels.
+        let v = self.v / r.v;
+        let ds = (self.ds - v * r.ds) / r.v;
+        let dv = (self.dv - v * r.dv) / r.v;
+        let dsv = (self.dsv - ds * r.dv - dv * r.ds - v * r.dsv) / r.v;
+        let dvv = (self.dvv - dv * r.dv * 2.0 - v * r.dvv) / r.v;
+        Self {
+            v,
+            ds,
+            dv,
+            dsv,
+            dvv,
+        }
     }
 }
 impl<T: Real> Add<f64> for BarrierJet<T> {
@@ -198,6 +214,11 @@ impl<T: Real> DivAssign for BarrierJet<T> {
 }
 
 impl<T: Real> Real for BarrierJet<T> {
+    // A VV hedge differentiates its own spot and volatility sensitivities.
+    // Generic second-order local expansions omit these higher mixed terms.
+    fn has_nested_derivatives() -> bool {
+        true
+    }
     fn from_f64(v: f64) -> Self {
         Self::constant(T::from_f64(v))
     }
@@ -241,12 +262,10 @@ impl<T: Real> Real for BarrierJet<T> {
         self.unary(e0, e1, e1)
     }
     fn ln(self) -> Self {
-        let inv = T::one() / self.v;
-        self.unary(self.v.ln(), inv, -inv * inv)
+        self.log_jet(self.v.ln(), self.v)
     }
     fn ln_1p(self) -> Self {
-        let inv = T::one() / (T::one() + self.v);
-        self.unary(self.v.ln_1p(), inv, -inv * inv)
+        self.log_jet(self.v.ln_1p(), T::one() + self.v)
     }
     fn sin(self) -> Self {
         let (s, c) = (self.v.sin(), self.v.cos());
@@ -415,19 +434,46 @@ fn log_mills<T: Real>(x: T) -> T {
     -den.ln()
 }
 
+fn unit_integral<T: Real>(
+    panels: usize,
+    f: impl Fn(T) -> Result<T, FxVvBarrierError>,
+) -> Result<T, FxVvBarrierError> {
+    let node = |i| T::from_f64(i as f64 / panels as f64);
+    let integrand = |x| -> Result<_, FxVvBarrierError> { Ok([f(x)?, T::zero()]) };
+    let mut area = T::zero();
+    for i in 0..panels {
+        area += crate::fx_double_barrier::gauss(&integrand, node(i), node(i + 1))?[0];
+    }
+    Ok(area)
+}
+
+pub(super) fn log_image<T: Real>(z: T, zi: T, exponent: T) -> T {
+    exponent + log_mills(-zi) - z * z * 0.5 - 0.5 * std::f64::consts::TAU.ln()
+}
+
 // Cumulative probability below x<=h of a Gaussian with drift m, killed
 // on crossing upper log barrier h. The second Gaussian is the reflected image.
-fn killed<T: Real>(x: T, h: T, m: T, sd: T) -> Result<T, FxVvBarrierError> {
+pub(super) fn killed<T: Real>(x: T, h: T, m: T, sd: T) -> Result<T, FxVvBarrierError> {
     let z = (x - m) / sd;
     let zh = h / sd;
     let zi = z - zh * 2.;
+    if zh.val() < 1e-4 && z.val().abs() < 40. && (zh.val() * (m.val() / sd.val())).abs() < 0.125 {
+        // The image and direct CDFs can round to the same value as
+        // spot approaches the barrier. Integrate their interval first.
+        let w = zh * 2.;
+        let area = unit_integral(1, |u: T| Ok((z - w * u).norm_pdf()))?;
+        let p = w * area - (w * (m / sd)).exp_m1() * zi.norm_cdf();
+        if (0.0..=1.0).contains(&p.val()) {
+            return finite(p);
+        }
+    }
     let cdf = z.norm_cdf();
     let log_ratio = if zi.val() < -8. {
         let e = zh * ((x - h) / sd) * 2.;
         if z.val() < -8. {
             e + log_mills(-zi) - log_mills(-z)
         } else {
-            e + log_mills(-zi) - z * z * 0.5 - 0.5 * std::f64::consts::TAU.ln() - cdf.ln()
+            log_image(z, zi, e) - cdf.ln()
         }
     } else {
         zh * (m / sd) * 2. + zi.norm_cdf().ln() - cdf.ln()
@@ -444,12 +490,114 @@ fn killed<T: Real>(x: T, h: T, m: T, sd: T) -> Result<T, FxVvBarrierError> {
     }
 }
 
+// CDF of the reflected Gaussian. Combine the image power and the
+// normal tail in logs when their separate values lose range.
+fn image_mass<T: Real>(x: T, h: T, m: T, sd: T) -> T {
+    let z = (x - m) / sd;
+    let zh = h / sd;
+    let zi = z - zh * 2.;
+    if zi.val() < -8. {
+        log_image(z, zi, zh * ((x - h) / sd) * 2.).exp()
+    } else {
+        (zh * (m / sd) * 2.).exp() * zi.norm_cdf()
+    }
+}
+
+// Mass between strike and wall. In the upper tail subtract the two
+// complementary probabilities before either CDF rounds to one.
+fn killed_interval<T: Real>(x: T, h: T, m: T, sd: T, at_h: T) -> Result<T, FxVvBarrierError> {
+    if x.val() - m.val() <= 2. * sd.val() || h.val() < 1e-4 * sd.val() {
+        return Ok(at_h - killed(x, h, m, sd)?);
+    }
+    let tail = |u: T| ((m - u) / sd).norm_cdf() + image_mass(u, h, m, sd);
+    finite(tail(x) - tail(h))
+}
+
 pub(super) fn touched<T: Real>(s: T, h: T, up: bool) -> bool {
     if up {
         s.val() >= h.val()
     } else {
         s.val() <= h.val()
     }
+}
+
+// On a short panel next to the wall, integrate the bridge survival with
+// the cash or option payoff. Their leading orders are quadratic and cubic.
+fn wall_panel<T: Real>(
+    gap: T,
+    h: T,
+    sd: T,
+    offset: T,
+    scale: T,
+    cash: bool,
+) -> Result<Option<T>, FxVvBarrierError> {
+    let width = gap / sd;
+    let distance = h.val() / sd.val();
+    let panels = if gap.val() <= 0.125 && width.val() <= 0.125 && distance * width.val() <= 1. {
+        1
+    } else if (gap.val() <= 1e-5 || distance <= 1e-4)
+        && width.val() <= 12.
+        && distance * width.val() <= 128.
+    {
+        // A tiny cash gap can still be several standard deviations wide.
+        (width.val() * distance.max(4.)).ceil().max(1.) as usize
+    } else {
+        return Ok(None);
+    };
+    let start = offset / sd;
+    let rate = h / sd * width * 2.;
+    let integral = unit_integral(panels, |x: T| {
+        let payoff = if cash { T::one() } else { -(-gap * x).exp_m1() };
+        let live = -(-rate * (T::one() - x)).exp_m1();
+        Ok((start + width * x).norm_pdf() * payoff * live)
+    })?;
+    finite(scale * width * integral).map(Some)
+}
+
+// A narrow capped payoff is the integral of the surviving cash digital
+// over the strike interval. Keep the offset separate even if k+cap == k.
+pub(super) fn narrow_call_spread<T: Real>(
+    spot: T,
+    k: T,
+    cap: T,
+    growth: T,
+    sd: T,
+    upper: Option<T>,
+) -> Result<(T, T), FxVvBarrierError> {
+    let Some(upper) = upper else {
+        let f = spot * growth.exp();
+        let gap = ql_math::scaled_math::forward_gap(spot, k, growth, f);
+        let digital = unit_integral(1, |u: T| {
+            let offset = cap * u;
+            Ok(ql_vol::black76_digital_with_difference(
+                f,
+                k + offset,
+                gap - offset,
+                sd,
+                T::one(),
+                true,
+            ))
+        })?;
+        return Ok((cap * digital, T::one()));
+    };
+    let m = growth - sd * sd * 0.5;
+    let h = log_ratio(upper, spot);
+    let survival = killed(h, h, m, sd)?;
+    let log_k = log_ratio(k, spot);
+    // At most forty deviations, using four panels per deviation.
+    let panels = (4. * (cap.val() / k.val()) / sd.val())
+        .ceil()
+        .clamp(1., 160.) as usize;
+    let integral = unit_integral(panels, |u: T| {
+        let offset = cap * u;
+        let x = log_k + (offset / k).ln_1p();
+        let width = (((upper - k) - offset) / (k + offset)).ln_1p();
+        match wall_panel(width, h, sd, x - m, T::one(), true)? {
+            Some(p) => Ok(p),
+            None => killed_interval(x, h, m, sd, survival),
+        }
+    })?;
+    Ok((cap * integral, survival))
 }
 
 #[derive(Clone, Copy)]
@@ -498,7 +646,7 @@ impl<T: Real> FlatOut<T> {
         let k = log_ratio(self.k, s) * eta;
         let mass = |mu: T, at_h: T| -> Result<T, FxVvBarrierError> {
             if self.call == self.up {
-                Ok(at_h - killed(k, h, mu, sd)?)
+                killed_interval(k, h, mu, sd, at_h)
             } else if k.val() >= h.val() {
                 Ok(at_h)
             } else {
@@ -506,23 +654,10 @@ impl<T: Real> FlatOut<T> {
             }
         };
         if self.call == self.up {
-            // Near the wall the payout is cubic in the gap. Integrate the
-            // payoff and bridge survival directly to avoid subtracting CDFs.
             let gap = log_ratio(self.h, self.k) * eta;
-            let width = gap / sd;
-            // A narrow panel and a bridge exponent at most two keep the rule smooth.
-            if gap.val() <= 0.125 && width.val() <= 0.125 && h.val() * width.val() <= sd.val() {
-                let (mu, scale) = if self.call { (m1, stock) } else { (m, bond) };
-                let start = (k - mu) / sd;
-                let rate = h / sd * width * 2.;
-                let integrand = |x: T| {
-                    let payoff = -(-gap * x).exp_m1();
-                    let live = -(-rate * (T::one() - x)).exp_m1();
-                    Ok([(start + width * x).norm_pdf() * payoff * live, T::zero()])
-                };
-                let integral = crate::fx_double_barrier::gauss(&integrand, T::zero(), T::one())
-                    .map_err(|_| FxVvBarrierError::Numerical)?;
-                return Ok((finite(scale * width * integral[0])?, survival));
+            let (mu, scale) = if self.call { (m1, stock) } else { (m, bond) };
+            if let Some(pv) = wall_panel(gap, h, sd, k - mu, scale, false)? {
+                return Ok((pv, survival));
             }
         }
         let p0 = mass(m, survival)?;
@@ -535,6 +670,32 @@ impl<T: Real> FlatOut<T> {
             return Ok((T::zero(), survival));
         }
         Ok((pv, survival))
+    }
+
+    // Split a hit into endpoints beyond the wall and the reflected
+    // mass back inside it. Work under both the cash and share measures.
+    fn hit_and_probability(self, s: T, vol: T) -> (T, T) {
+        let eta = if self.up { 1. } else { -1. };
+        let sd = vol * self.t.sqrt();
+        let k = log_ratio(self.k, s) * eta;
+        let h = log_ratio(self.h, s) * eta;
+        let mean = (log_ratio(self.df, self.dd) - sd * sd * 0.5) * eta;
+        let hit = |m: T| {
+            let tail = |x: T| ((m - x) / sd).norm_cdf();
+            let touch = tail(h) + image_mass(h, h, m, sd);
+            let payoff = if self.call == self.up {
+                touch - image_mass(k, h, m, sd)
+            } else if k.val() >= h.val() {
+                touch - tail(k)
+            } else {
+                image_mass(k, h, m, sd)
+            };
+            (payoff, touch)
+        };
+        let (cash, prob) = hit(mean);
+        let (asset, _) = hit(mean + sd * sd * eta);
+        let pv = (s * self.df).mul_add(asset, -(self.k * self.dd) * cash);
+        (if self.call { pv } else { -pv }, prob)
     }
 
     // Condition on log spot at the end of monitoring. Orient the log return
@@ -691,7 +852,7 @@ pub fn price_fx_vv_barrier<T: Real>(
         } else {
             FxBarrierState::Live
         };
-        let result = |out: T, survival, hedge| -> Result<_, FxVvBarrierError> {
+        let result = |out: T, hit: T, survival, hedge| -> Result<_, FxVvBarrierError> {
             Ok(FxVvBarrierValue {
                 state,
                 forward: a.forward(),
@@ -699,12 +860,12 @@ pub fn price_fx_vv_barrier<T: Real>(
                 parity_target: target,
                 survival_probability: survival,
                 knock_out: finite(out * o.foreign_notional)?,
-                knock_in: finite((target - out) * o.foreign_notional)?,
+                knock_in: finite(hit * o.foreign_notional)?,
                 hedge,
             })
         };
         if state != FxBarrierState::Live {
-            return result(T::zero(), T::zero(), None);
+            return result(T::zero(), target, T::zero(), None);
         }
         let flat_jet = FlatOut {
             dd: BarrierJet::constant(dd),
@@ -722,18 +883,16 @@ pub fn price_fx_vv_barrier<T: Real>(
         let greeks = [price_jet.dv, price_jet.dsv, price_jet.dvv];
         let unreachable = flat.unreachable();
         let (weights, costs, adjust) = vv_pillar_hedge(a, greeks, unreachable)?;
-        let raw = finite(surv.mul_add(adjust + (target - smile), base))?;
-        let (out, bound) = if unreachable {
-            (T::zero(), FxBarrierBound::Unreachable)
-        } else if raw.val() < 0. {
-            (T::zero(), FxBarrierBound::Zero)
-        } else if raw.val() > target.val() {
-            (target, FxBarrierBound::Vanilla)
-        } else {
-            (raw, FxBarrierBound::None)
-        };
+        let (out, hit, raw, bound) =
+            damped_pair(base, surv, smile, target, adjust, unreachable, || {
+                let (hit, touch) = flat.hit_and_probability(s, v);
+                let vanilla = black76_price(a.forward(), o.strike, v, T::from_f64(t), dd, call);
+                (vanilla, hit, touch)
+            })
+            .ok_or(FxVvBarrierError::Numerical)?;
         result(
             out,
+            hit,
             surv,
             Some(FxBarrierHedge {
                 flat_out: base,
@@ -745,6 +904,46 @@ pub fn price_fx_vv_barrier<T: Real>(
                 bound,
             }),
         )
+    })
+}
+
+// Evaluate the smaller claim directly. If survival rounds to one,
+// the touch term still carries the external-target sensitivity.
+pub(crate) fn damped_pair<T: Real>(
+    base: T,
+    survival: T,
+    smile: T,
+    target: T,
+    adjust: T,
+    unreachable: bool,
+    complement: impl FnOnce() -> (T, T, T),
+) -> Option<(T, T, T, FxBarrierBound)> {
+    let correction = adjust + (target - smile);
+    let raw = survival.mul_add(correction, base);
+    if !raw.all_lanes_finite() {
+        return None;
+    }
+    if unreachable {
+        return Some((T::zero(), target, raw, FxBarrierBound::Unreachable));
+    }
+    if raw.val() <= target.val() * 0.5 {
+        return Some(if raw.val() < 0. {
+            (T::zero(), target, raw, FxBarrierBound::Zero)
+        } else {
+            (raw, target - raw, raw, FxBarrierBound::None)
+        });
+    }
+    let (flat, flat_in, touch) = complement();
+    let hit = touch.mul_add(correction, flat_in + ((smile - flat) - adjust));
+    if !hit.all_lanes_finite() {
+        return None;
+    }
+    Some(if hit.val() < 0. {
+        (target, T::zero(), raw, FxBarrierBound::Vanilla)
+    } else if hit.val() > target.val() {
+        (T::zero(), target, raw, FxBarrierBound::Zero)
+    } else {
+        (target - hit, hit, raw, FxBarrierBound::None)
     })
 }
 

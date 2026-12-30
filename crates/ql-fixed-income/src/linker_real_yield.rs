@@ -1,9 +1,9 @@
 //! Unrounded conventional real prices per 100 par. No projected CPI, nominal
 //! bond yield, floor premium or settlement-invoice rounding enters these quotes.
 use crate::CpiBondQuote;
-use ql_ad::{Dual2, Real, try_ift_lift_1d};
-use ql_instruments::DatedBondPrice;
-use ql_math::brent_solve;
+use ql_ad::{Dual2, Real};
+use ql_instruments::{DatedBondPrice, try_lift_cashflow_rate};
+use ql_math::{ou_moments::annuity, try_brent_solve};
 use ql_time::{BitsetCalendar, BusinessDayConvention, Date, Period, TimeError, days_in_month};
 use thiserror::Error;
 
@@ -55,21 +55,23 @@ impl<T: Real> LinkerRealPrice<T> {
     /// Multiply by the supplied settlement index ratio. This does not round
     /// statutory reference CPI, auction price, accrued interest or invoice cash.
     pub fn to_indexed(&self, ratio: T) -> Result<CpiBondQuote<T>, LinkerRealYieldError> {
-        if !ratio.all_lanes_finite() || ratio.val() <= 0. {
-            return Err(LinkerRealYieldError::InvalidValue);
-        }
-        let (dirty, clean, accrued) = (
-            self.dirty_per_100 * ratio,
-            self.clean_per_100 * ratio,
-            self.accrued_per_100 * ratio,
-        );
-        if ![dirty, clean, accrued].iter().all(|v| v.all_lanes_finite()) {
-            return Err(LinkerRealYieldError::InvalidValue);
-        }
-        Ok(CpiBondQuote {
-            dirty_per_100: dirty,
-            clean_per_100: clean,
-            accrued_per_100: accrued,
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !ratio.all_lanes_finite() || ratio.val() <= 0. {
+                return Err(LinkerRealYieldError::InvalidValue);
+            }
+            let (dirty, clean, accrued) = (
+                self.dirty_per_100 * ratio,
+                self.clean_per_100 * ratio,
+                self.accrued_per_100 * ratio,
+            );
+            if ![dirty, clean, accrued].iter().all(|v| v.all_lanes_finite()) {
+                return Err(LinkerRealYieldError::InvalidValue);
+            }
+            Ok(CpiBondQuote {
+                dirty_per_100: dirty,
+                clean_per_100: clean,
+                accrued_per_100: accrued,
+            })
         })
     }
 }
@@ -88,6 +90,40 @@ pub struct LinkerRealYield {
 }
 fn month(d: Date) -> i32 {
     d.year() * 12 + i32::from(d.month()) - 1
+}
+
+// Both real and frozen nominal quotes require a decreasing price and
+// a representable yield in the supplied bracket.
+pub(crate) fn solve_linker_yield<E>(
+    target: f64,
+    (lo, hi): (f64, f64),
+    price: impl Fn(f64) -> Result<f64, E>,
+    unavailable: impl Fn() -> E,
+) -> Result<f64, E> {
+    if !target.is_finite() || target <= 0. || !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Err(unavailable());
+    }
+    let residual = |y| price(y).map(|p| p - target);
+    let (a, b) = (residual(lo)?, residual(hi)?);
+    if a <= b || a < 0. || b > 0. {
+        return Err(unavailable());
+    }
+    let root = try_brent_solve(residual, lo, hi, 0., 160, |_| unavailable())?;
+    // At a pole even a single ULP in yield can change the price materially.
+    // Check neighboring rates within Brent's final interval tolerance.
+    let mut y = root;
+    while (lo..=hi).contains(&y) && (y - root).abs() <= 4. * f64::EPSILON * root.abs() {
+        let err = residual(y)?;
+        if err.abs() <= 1e-11 * target {
+            return Ok(y);
+        }
+        let next = if err > 0. { y.next_up() } else { y.next_down() };
+        if (next - root).abs() <= (y - root).abs() {
+            break;
+        }
+        y = next;
+    }
+    Err(unavailable())
 }
 
 impl LinkerRealYield {
@@ -184,28 +220,18 @@ impl LinkerRealYield {
                 return Err(LinkerRealYieldError::InvalidValue);
             }
             let half = real_yield * 0.5;
-            let v = T::one() / (T::one() + half);
-            let first_df = if self.simple_first {
-                T::one() / (T::one() + half * self.fraction_to_next)
+            let full = half.ln_1p();
+            let first = if self.simple_first {
+                (half * self.fraction_to_next).ln_1p()
             } else {
-                (-half.ln_1p() * self.fraction_to_next).exp()
+                full * self.fraction_to_next
             };
-            // Accumulate v^n and v+...+v^n without division by yield at par.
-            let (mut power, mut sum) = (T::one(), T::zero());
-            let (mut block, mut coupons) = (v, v);
-            let mut n = self.later_count;
-            while n > 0 {
-                if n & 1 != 0 {
-                    sum += power * coupons;
-                    power *= block;
-                }
-                n >>= 1;
-                if n != 0 {
-                    coupons *= T::one() + block;
-                    block *= block;
-                }
-            }
-            let dirty = (sum * self.regular_coupon + power * 100. + self.next_coupon) * first_df;
+            // Accumulate the log discount before rounding a semiannual
+            // factor to one. The annuity includes only later coupons.
+            let n = self.later_count;
+            let coupons = annuity(half, n as usize) * self.regular_coupon + self.next_coupon;
+            let principal = (-(first + full * f64::from(n))).exp() * 100.;
+            let dirty = coupons * (-first).exp() + principal;
             let clean = dirty - self.accrued;
             if !dirty.all_lanes_finite() || dirty.val() <= 0. || !clean.all_lanes_finite() {
                 return Err(LinkerRealYieldError::InvalidValue);
@@ -230,46 +256,27 @@ impl LinkerRealYield {
                 DatedBondPrice::Clean(x) => x + self.accrued,
                 DatedBondPrice::Dirty(x) => x,
             };
-            let (a, b) = bracket;
-            if !target.all_lanes_finite()
-                || target.val() <= 0.
-                || !a.is_finite()
-                || !b.is_finite()
-                || a >= b
-                || a <= -2.
-            {
+            if !target.all_lanes_finite() || bracket.0 <= -2. {
                 return Err(NoYield);
             }
-            let fa = self.price(a)?.dirty_per_100;
-            let fb = self.price(b)?.dirty_per_100;
-            if fa <= fb || target.val() > fa || target.val() < fb {
-                return Err(NoYield);
-            }
-            let y = brent_solve(
-                |v| {
-                    self.price(v)
-                        .map_or(f64::NAN, |p| p.dirty_per_100 - target.val())
-                },
-                a,
-                b,
-                1e-14,
-                160,
-            )
-            .map_err(|_| NoYield)?;
+            let y = solve_linker_yield(
+                target.val(),
+                bracket,
+                |v| self.price(v).map(|p| p.dirty_per_100),
+                || NoYield,
+            )?;
             let jet = self.price(Dual2::<1>::variable(y, 0))?.dirty_per_100;
             if jet.d1[0] >= 0. {
                 return Err(NoYield);
             }
-            try_ift_lift_1d(
+            try_lift_cashflow_rate(
                 y,
-                |v: T| {
-                    self.price(v)
-                        .map_or(T::from_f64(f64::NAN), |p| p.dirty_per_100 - target)
-                },
+                || T::from_f64(target.val()) - target,
                 T::from_f64(jet.d1[0]),
                 jet.d2[0][0],
+                |r| Ok(self.price(r)?.dirty_per_100 - target),
+                |_| NoYield,
             )
-            .map_err(|_| NoYield)
         })
     }
 }

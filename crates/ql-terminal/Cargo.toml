@@ -32,10 +32,12 @@ ql-fixed-income.workspace = true
 ccb.workspace = true
 
 [lib]
+bench = false
 test = false
 doctest = false
 
 [[bin]]
 name = "ql-terminal"
 path = "src/main.rs"
+bench = false
 test = false

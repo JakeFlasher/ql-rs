@@ -2,6 +2,7 @@
 //! Values are propagated in units of the terminal discount bond, under its forward measure.
 mod grid;
 use crate::dated_hw_swaption::events::{ExerciseEvents, ResolvedExerciseSet};
+use crate::g2::OuPair;
 use crate::{DatedBermudanSwaption, DatedHwSwaptionError, G2PlusPlus, HwSwaptionGrid};
 use grid::Plane;
 use ql_curves::YieldTermStructure;
@@ -106,26 +107,38 @@ impl DatedBermudanSwaption<f64> {
     }
 }
 type V = [f64; 2];
-type Cov = [f64; 3];
-fn unit_cov(m: &G2PlusPlus<f64>, t: f64) -> Cov {
-    [
-        G2PlusPlus::b_fn(2. * m.a, t),
-        m.rho * G2PlusPlus::b_fn(m.a + m.b, t),
-        G2PlusPlus::b_fn(2. * m.b, t),
-    ]
+// Coordinates are X and Y - rho X. Keep the small residual without
+// subtracting almost equal variances or reconstructing Y on the grid.
+fn unit_cov(m: &G2PlusPlus<f64>, t: f64) -> OuPair<f64> {
+    OuPair::new(m.b, m.a, m.rho, t)
 }
-fn covariance(c: Cov, u: V, v: V) -> f64 {
-    u[0].mul_add(
-        c[0] * v[0] + c[1] * v[1],
-        u[1] * (c[1] * v[0] + c[2] * v[1]),
-    )
+fn covariance(c: OuPair<f64>, u: V, v: V) -> f64 {
+    let project = |x: V| [c.y * c.shift.mul_add(x[1], x[0]), c.x * x[1]];
+    dot(project(u), project(v))
 }
 fn load(m: &G2PlusPlus<f64>, t: f64, end: f64, terminal: f64) -> V {
-    // B(t,H)-B(t,end) = exp(-a(end-t))*B(end,H), including the a=0 limit.
-    [
-        m.sigma * (-m.a * (end - t)).exp() * G2PlusPlus::b_fn(m.a, terminal - end),
-        m.eta * (-m.b * (end - t)).exp() * G2PlusPlus::b_fn(m.b, terminal - end),
-    ]
+    let delay = end - t;
+    let tau = terminal - end;
+    let ax = (-m.a * delay).exp();
+    let by = (-m.b * delay).exp();
+    if ((m.b - m.a) * delay).abs() > 0.25 {
+        let y = by * m.eta * G2PlusPlus::b_fn(m.b, tau);
+        return [
+            m.rho.mul_add(y, ax * m.sigma * G2PlusPlus::b_fn(m.a, tau)),
+            y,
+        ];
+    }
+    let (y, common) = OuPair::centered_loadings(m.b, m.a, m.eta, m.sigma, m.rho, tau);
+    // exp(-b d) - exp(-a d) without losing the reversion gap.
+    let gap = decay_gap(m, delay, ax, by);
+    [gap.mul_add(m.rho * y, ax * common) * tau, by * y * tau]
+}
+fn decay_gap(m: &G2PlusPlus<f64>, dt: f64, ax: f64, by: f64) -> f64 {
+    if m.a <= m.b {
+        ax * ((m.a - m.b) * dt).exp_m1()
+    } else {
+        -by * ((m.b - m.a) * dt).exp_m1()
+    }
 }
 fn dot(h: V, z: V) -> f64 {
     h[0].mul_add(z[0], h[1] * z[1])

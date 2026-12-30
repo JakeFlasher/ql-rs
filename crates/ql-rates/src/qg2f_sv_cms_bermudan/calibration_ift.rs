@@ -6,11 +6,9 @@ use super::{
     price_qg2f_sv_cms_spread_riccati, price_qg2f_sv_european_swaption_strip,
     validate_swap_schedule,
 };
-use nalgebra::{DMatrix, DVector};
+use crate::smile_calibration::{Calibration, PriceJet, bachelier_cash};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, TapeScope};
 use ql_curves::YieldTermStructure;
-use ql_math::levenberg_marquardt;
-use ql_vol::bachelier_price;
 
 // ---------------------------------------------------------------------------
 // 3. Equilibrated LM + 1-/2-Pass SVD-Guarded IFT Joint Calibration
@@ -90,17 +88,10 @@ impl<T: Real> Qg2fSvCalibrationQuote<T> {
                     a0 += legs.p0_d[k] * legs.annuity_weights[k];
                 }
             }
-            let s0 = n0 / a0;
-            let market_price = notional
-                * a0
-                * bachelier_price(
-                    s0,
-                    strike,
-                    normal_vol,
-                    T::from_f64(expiry),
-                    T::one(),
-                    is_payer,
-                );
+            let market_price =
+                bachelier_cash(notional, n0, a0, strike, normal_vol, expiry, is_payer).ok_or_else(
+                    || Qg2fSvError::NumericalFailure("invalid Bachelier swaption quote".into()),
+                )?;
             Ok(Self {
                 notional,
                 instrument: Qg2fSvCalibrationInstrument::EuropeanSwaption {
@@ -534,15 +525,7 @@ fn group_calibration_quotes<T: Real>(
                             swap_times: gs,
                             is_payer: gp,
                             ..
-                        } => {
-                            *gp == *is_payer
-                                && (*ge - *expiry).abs() <= 1e-13
-                                && gs.len() == swap_times.len()
-                                && gs
-                                    .iter()
-                                    .zip(swap_times)
-                                    .all(|(a, b)| (*a - *b).abs() <= 1e-13)
-                        }
+                        } => gp == is_payer && ge == expiry && gs == swap_times,
                         _ => false,
                     })
                 {
@@ -588,15 +571,16 @@ struct QuoteScalarParams<S: Real> {
     margin: S,
 }
 
-fn extract_primal_quote_params<S: Real, T: Real>(
+fn quote_params<S: Real, T: Real>(
     quotes: &[Qg2fSvCalibrationQuote<T>],
+    map: impl Fn(T) -> S,
 ) -> Vec<QuoteScalarParams<S>> {
     quotes
         .iter()
         .map(|q| match &q.instrument {
             Qg2fSvCalibrationInstrument::EuropeanSwaption { strike, .. } => QuoteScalarParams {
-                notional: S::from_f64(q.notional.val()),
-                strike: S::from_f64(strike.val()),
+                notional: map(q.notional),
+                strike: map(*strike),
                 gearing_1: S::one(),
                 gearing_2: S::zero(),
                 margin: S::zero(),
@@ -608,11 +592,11 @@ fn extract_primal_quote_params<S: Real, T: Real>(
                 strike,
                 ..
             } => QuoteScalarParams {
-                notional: S::from_f64(q.notional.val()),
-                strike: S::from_f64(strike.val()),
-                gearing_1: S::from_f64(gearing_1.val()),
-                gearing_2: S::from_f64(gearing_2.val()),
-                margin: S::from_f64(margin.val()),
+                notional: map(q.notional),
+                strike: map(*strike),
+                gearing_1: map(*gearing_1),
+                gearing_2: map(*gearing_2),
+                margin: map(*margin),
             },
         })
         .collect()
@@ -684,12 +668,6 @@ fn eval_grouped_calibration_prices<
         }
     }
     Ok(out)
-}
-
-/// Equilibrated SVD-guarded matrix inverse returning `(A^{-1}, cond_number)`.
-fn svd_guarded_inverse(mat: &DMatrix<f64>) -> Result<(DMatrix<f64>, f64), Qg2fSvError> {
-    crate::sv_cheyette_swaption_cms::svd_guarded_inverse(mat)
-        .map_err(|e| Qg2fSvError::CalibrationFailed(e.to_string()))
 }
 
 /// Jointly calibrates [`Qg2fSvModel`] to short/long European swaption smiles and
@@ -783,6 +761,7 @@ pub fn calibrate_qg2f_sv<
             if !q.notional.all_lanes_finite()
                 || q.notional.val() <= 0.0
                 || !q.market_price.all_lanes_finite()
+                || q.market_price.val() < 0.
                 || !q.weight.is_finite()
                 || q.weight <= 0.0
             {
@@ -849,74 +828,34 @@ pub fn calibrate_qg2f_sv<
         let k2_0 = cfg.kappa_2.val();
         let th_0 = cfg.theta_v.val();
         let v0_0 = cfg.v0.val();
-        let prices0: Vec<f64> = quotes.iter().map(|q| q.market_price.val()).collect();
-        let weights: Vec<f64> = quotes.iter().map(|q| q.weight).collect();
+        let calibration = Calibration::new(
+            quotes.iter().map(|q| (q.market_price, q.weight)),
+            Qg2fSvError::CalibrationFailed,
+        );
+        let qp_d8 = quote_params(quotes, |v| Dual::from_value(v.val()));
+        let eval_d8 = |theta: &[Dual<8>]| {
+            let mdl = layout.build_model_phys(
+                cfg,
+                Dual::from_value(k1_0),
+                Dual::from_value(k2_0),
+                Dual::from_value(th_0),
+                Dual::from_value(v0_0),
+                theta,
+            );
+            eval_grouped_calibration_prices(&mdl, &primal_disc, &primal_fwd, &groups, &qp_d8)
+        };
 
-        let qp_d8 = extract_primal_quote_params::<Dual<8>, _>(quotes);
-        let qp_d2 = extract_primal_quote_params::<Dual2<2>, _>(quotes);
-
-        // 2. Safeguarded unconstrained LM in strictly-PSD correlation-elliptope coordinates.
-        let init_phys = layout.initial_phys(cfg);
-        let init_u = layout.phys_to_u(cfg, &init_phys);
-        let sol_u = levenberg_marquardt(
-            DVector::from_vec(init_u),
-            |u_vec| {
-                let mut r_vec = DVector::zeros(m_quotes);
-                let mut j_mat = DMatrix::zeros(m_quotes, p_dim);
-                for chunk_start in (0..p_dim).step_by(8) {
-                    let chunk_len = (p_dim - chunk_start).min(8);
-                    let u_d8: Vec<Dual<8>> = (0..p_dim)
-                        .map(|idx| {
-                            if idx >= chunk_start && idx < chunk_start + chunk_len {
-                                Dual::<8>::variable(u_vec[idx], idx - chunk_start)
-                            } else {
-                                Dual::<8>::from_value(u_vec[idx])
-                            }
-                        })
-                        .collect();
-                    let phys_d8 = layout.u_to_phys(cfg, &u_d8);
-                    let mdl = layout.build_model_phys(
-                        cfg,
-                        Dual::from_value(k1_0),
-                        Dual::from_value(k2_0),
-                        Dual::from_value(th_0),
-                        Dual::from_value(v0_0),
-                        &phys_d8,
-                    );
-                    match eval_grouped_calibration_prices(
-                        &mdl,
-                        &primal_disc,
-                        &primal_fwd,
-                        &groups,
-                        &qp_d8,
-                    ) {
-                        Ok(pvs) => {
-                            for i in 0..m_quotes {
-                                if chunk_start == 0 {
-                                    r_vec[i] = weights[i] * (pvs[i].val - prices0[i]);
-                                }
-                                for c in 0..chunk_len {
-                                    j_mat[(i, chunk_start + c)] = weights[i] * pvs[i].d[c];
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            r_vec.fill(f64::NAN);
-                            break;
-                        }
-                    }
-                }
-                (r_vec, j_mat)
-            },
-            cfg.tol,
-            cfg.max_iter,
-        )
-        .map_err(|e| Qg2fSvError::CalibrationFailed(format!("LM solver failed: {e}")))?;
-
-        let sol_u_slice: Vec<f64> = sol_u.iter().copied().collect();
-        let mut theta_star: Vec<f64> = layout.u_to_phys(cfg, &sol_u_slice);
-
-        // 3. Physical-coordinate equilibrated Gauss-Newton polish.
+        // Fit in strictly positive-definite correlation coordinates.
+        let init_u = layout.phys_to_u(cfg, &layout.initial_phys(cfg));
+        let sol_u = calibration
+            .solve(
+                init_u,
+                |u| eval_d8(&layout.u_to_phys(cfg, u)),
+                cfg.tol,
+                cfg.max_iter,
+            )
+            .map_err(|e| Qg2fSvError::CalibrationFailed(format!("LM solver failed: {e}")))?;
+        let theta = layout.u_to_phys(cfg, sol_u.as_slice());
         let is_feasible_phys = |th: &[f64]| -> bool {
             if !th.iter().all(|v| v.is_finite()) {
                 return false;
@@ -929,324 +868,23 @@ pub fn calibrate_qg2f_sv<
                 && mdl.rho_2v.abs() < 0.998
         };
 
-        let eval_phys_primal_and_jac =
-            |th: &[f64]| -> Result<(Vec<f64>, DMatrix<f64>), Qg2fSvError> {
-                let mut r = vec![0.0; m_quotes];
-                let mut jac = DMatrix::zeros(m_quotes, p_dim);
-                for chunk_start in (0..p_dim).step_by(8) {
-                    let chunk_len = (p_dim - chunk_start).min(8);
-                    let params: Vec<Dual<8>> = (0..p_dim)
-                        .map(|idx| {
-                            if idx >= chunk_start && idx < chunk_start + chunk_len {
-                                Dual::<8>::variable(th[idx], idx - chunk_start)
-                            } else {
-                                Dual::<8>::from_value(th[idx])
-                            }
-                        })
-                        .collect();
-                    let mdl = layout.build_model_phys(
-                        cfg,
-                        Dual::from_value(k1_0),
-                        Dual::from_value(k2_0),
-                        Dual::from_value(th_0),
-                        Dual::from_value(v0_0),
-                        &params,
-                    );
-                    let pvs = eval_grouped_calibration_prices(
-                        &mdl,
-                        &primal_disc,
-                        &primal_fwd,
-                        &groups,
-                        &qp_d8,
-                    )?;
-                    for i in 0..m_quotes {
-                        if chunk_start == 0 {
-                            r[i] = weights[i] * (pvs[i].val - prices0[i]);
-                        }
-                        for c in 0..chunk_len {
-                            jac[(i, chunk_start + c)] = weights[i] * pvs[i].d[c];
-                        }
-                    }
-                }
-                Ok((r, jac))
-            };
-
-        let equilibrated_grad_norm = |jac: &DMatrix<f64>, r: &[f64]| -> f64 {
-            let jt_r = jac.transpose() * DVector::from_column_slice(r);
-            let mut acc = 0.0;
-            for a in 0..p_dim {
-                let col_n = jac.column(a).norm().max(1e-30);
-                let g = jt_r[a] / col_n;
-                acc += g * g;
-            }
-            acc.sqrt()
-        };
-
-        for _ in 0..12 {
-            let (r_cur, jac_cur) = eval_phys_primal_and_jac(&theta_star)?;
-            let cost_cur: f64 = r_cur.iter().map(|v| v * v).sum();
-            let g_cur = equilibrated_grad_norm(&jac_cur, &r_cur);
-            if g_cur <= 1e-14 * (1.0 + cost_cur.sqrt()) {
-                break;
-            }
-            let jt_r = jac_cur.transpose() * DVector::from_column_slice(&r_cur);
-            let jtj = jac_cur.transpose() * &jac_cur;
-            if let Ok((inv_jtj, _)) = svd_guarded_inverse(&jtj) {
-                let step = -inv_jtj * jt_r;
-                if step.norm() <= 1e-15 * (1.0 + DVector::from_column_slice(&theta_star).norm()) {
-                    break;
-                }
-                let mut accepted = false;
-                let mut alpha_ls = 1.0;
-                for _ in 0..6 {
-                    let cand: Vec<f64> = theta_star
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, &v)| v + alpha_ls * step[idx])
-                        .collect();
-                    if is_feasible_phys(&cand)
-                        && let Ok((r_cand, jac_cand)) = eval_phys_primal_and_jac(&cand)
-                    {
-                        let cost_cand: f64 = r_cand.iter().map(|v| v * v).sum();
-                        let g_cand = equilibrated_grad_norm(&jac_cand, &r_cand);
-                        if cost_cand < cost_cur
-                            || (cost_cand <= cost_cur * (1.0 + 1e-10) + 1e-28 && g_cand < g_cur)
-                        {
-                            theta_star = cand;
-                            accepted = true;
-                            break;
-                        }
-                    }
-                    alpha_ls *= 0.5;
-                }
-                if !accepted {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-
-        // 4. Exact second-order physical optimality Hessian H_opt & full-Newton polish.
-        struct SecondOrderEval {
-            res: Vec<f64>,
-            jac: Vec<f64>,
-            h_opt: Vec<f64>,
-            j_q: Vec<f64>,
-        }
-        let eval_second_order_at = |th: &[f64]| -> Result<SecondOrderEval, Qg2fSvError> {
-            let eval_pair = |a_idx: usize, b_idx: usize| -> Result<Vec<Dual2<2>>, Qg2fSvError> {
-                let params: Vec<Dual2<2>> = (0..p_dim)
-                    .map(|idx| {
-                        if idx == a_idx {
-                            Dual2::<2>::variable(th[idx], 0)
-                        } else if idx == b_idx {
-                            Dual2::<2>::variable(th[idx], 1)
-                        } else {
-                            Dual2::<2>::from_value(th[idx])
-                        }
-                    })
-                    .collect();
-                let mdl = layout.build_model_phys(
-                    cfg,
-                    Dual2::from_value(k1_0),
-                    Dual2::from_value(k2_0),
-                    Dual2::from_value(th_0),
-                    Dual2::from_value(v0_0),
-                    &params,
-                );
-                eval_grouped_calibration_prices(&mdl, &primal_disc, &primal_fwd, &groups, &qp_d2)
-            };
-
-            let mut res_p = vec![0.0; m_quotes];
-            let mut j_p = vec![0.0; m_quotes * p_dim];
-            let mut d2_p = vec![0.0; m_quotes * p_dim * p_dim];
-            for a in 0..p_dim {
-                let diag_pvs = eval_pair(a, a)?;
-                for i in 0..m_quotes {
-                    if a == 0 {
-                        res_p[i] = weights[i] * (diag_pvs[i].val - prices0[i]);
-                    }
-                    j_p[i * p_dim + a] = weights[i] * diag_pvs[i].d1[0];
-                    d2_p[(i * p_dim + a) * p_dim + a] = weights[i] * diag_pvs[i].d2[0][0];
-                }
-                for b in (a + 1)..p_dim {
-                    let pair_pvs = eval_pair(a, b)?;
-                    for i in 0..m_quotes {
-                        let h_ab = weights[i] * pair_pvs[i].d2[0][1];
-                        d2_p[(i * p_dim + a) * p_dim + b] = h_ab;
-                        d2_p[(i * p_dim + b) * p_dim + a] = h_ab;
-                    }
-                }
-            }
-            let mut h_opt_s = vec![0.0; p_dim * p_dim];
-            let mut j_q_s = vec![0.0; p_dim * m_quotes];
-            for a in 0..p_dim {
-                for i in 0..m_quotes {
-                    j_q_s[a * m_quotes + i] = -weights[i] * j_p[i * p_dim + a];
-                }
-                for b in 0..p_dim {
-                    let mut acc = 0.0;
-                    for i in 0..m_quotes {
-                        acc += j_p[i * p_dim + a] * j_p[i * p_dim + b]
-                            + res_p[i] * d2_p[(i * p_dim + a) * p_dim + b];
-                    }
-                    h_opt_s[a * p_dim + b] = acc;
-                }
-            }
-            Ok(SecondOrderEval {
-                res: res_p,
-                jac: j_p,
-                h_opt: h_opt_s,
-                j_q: j_q_s,
-            })
-        };
-
-        let mut so = eval_second_order_at(&theta_star)?;
-        for _ in 0..6 {
-            let jac_mat = DMatrix::from_row_slice(m_quotes, p_dim, &so.jac);
-            let g_norm = equilibrated_grad_norm(&jac_mat, &so.res);
-            let cost_cur: f64 = so.res.iter().map(|v| v * v).sum();
-            let h_mat = DMatrix::from_row_slice(p_dim, p_dim, &so.h_opt);
-            let jt_r = jac_mat.transpose() * DVector::from_column_slice(&so.res);
-            if let Ok((inv_h, _)) = svd_guarded_inverse(&h_mat) {
-                let step = -inv_h * jt_r;
-                if step.norm() <= 1e-14 * (1.0 + DVector::from_column_slice(&theta_star).norm()) {
-                    break;
-                }
-                let mut accepted = false;
-                let mut alpha_ls = 1.0;
-                for _ in 0..4 {
-                    let cand: Vec<f64> = theta_star
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, &v)| v + alpha_ls * step[idx])
-                        .collect();
-                    if is_feasible_phys(&cand)
-                        && let Ok(next_so) = eval_second_order_at(&cand)
-                    {
-                        let jac_next = DMatrix::from_row_slice(m_quotes, p_dim, &next_so.jac);
-                        let g_next = equilibrated_grad_norm(&jac_next, &next_so.res);
-                        let cost_next: f64 = next_so.res.iter().map(|v| v * v).sum();
-                        if g_next < g_norm && cost_next <= cost_cur * (1.0 + 1e-8) + 1e-24 {
-                            theta_star = cand;
-                            so = next_so;
-                            accepted = true;
-                            break;
-                        }
-                    }
-                    alpha_ls *= 0.5;
-                }
-                if accepted {
-                    continue;
-                }
-            }
-            break;
-        }
-
-        let res_primal = so.res;
-        let j_phys = so.jac;
-        let h_opt_slice = so.h_opt;
-        let j_q_slice = so.j_q;
-        let h_opt_mat = DMatrix::from_row_slice(p_dim, p_dim, &h_opt_slice);
-        let (inv_h_opt, cond_h) = svd_guarded_inverse(&h_opt_mat)?;
-
-        let r_norm = res_primal.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let mkt_norm = (0..m_quotes)
-            .map(|i| (weights[i] * prices0[i]).powi(2))
-            .sum::<f64>()
-            .sqrt()
-            .max(1e-12);
-        let stat_tol = (cfg.tol * 1e4).clamp(1e-6, 1e-4);
-        if r_norm > 1e-9 * mkt_norm {
-            for a in 0..p_dim {
-                let mut col_sq = 0.0;
-                let mut grad = 0.0;
-                for i in 0..m_quotes {
-                    let j_ia = j_phys[i * p_dim + a];
-                    col_sq += j_ia * j_ia;
-                    grad += j_ia * res_primal[i];
-                }
-                let col_norm = col_sq.sqrt();
-                if !col_norm.is_finite() || col_norm <= 1e-30 {
-                    return Err(Qg2fSvError::CalibrationFailed(
-                        "unidentifiable parameter in 2F-SV calibration".into(),
-                    ));
-                }
-                let rel_grad = grad.abs() / (col_norm * r_norm);
-                if !rel_grad.is_finite() || rel_grad > stat_tol {
-                    return Err(Qg2fSvError::CalibrationFailed(
-                        "2F-SV calibration did not reach a physical stationary point".into(),
-                    ));
-                }
-            }
-        }
-
-        // Row-equilibrate (H_opt, J_q) for IftSystemSensitivity.
-        let mut h_opt_eq = h_opt_slice.clone();
-        let mut j_q_eq = j_q_slice.clone();
-        for a in 0..p_dim {
-            let scale_a = h_opt_slice[a * p_dim + a].abs().sqrt().max(1e-30);
-            for b in 0..p_dim {
-                h_opt_eq[a * p_dim + b] /= scale_a;
-            }
-            for i in 0..m_quotes {
-                j_q_eq[a * m_quotes + i] /= scale_a;
-            }
-        }
-        let sensitivity =
-            IftSystemSensitivity::from_matrices(&h_opt_eq, p_dim, p_dim, &j_q_eq, m_quotes);
-
-        let sq_sum: f64 = res_primal.iter().map(|r| r * r).sum();
-        let rmse = (sq_sum / m_quotes as f64).sqrt();
-        let max_abs_error = res_primal.iter().map(|r| r.abs()).fold(0.0_f64, f64::max);
-
-        // 5. Generic <T: Real> 1-/2-pass IFT lift onto converged theta_star.
-        let qp_t: Vec<QuoteScalarParams<T>> = quotes
-            .iter()
-            .map(|q| match &q.instrument {
-                Qg2fSvCalibrationInstrument::EuropeanSwaption { strike, .. } => QuoteScalarParams {
-                    notional: q.notional,
-                    strike: *strike,
-                    gearing_1: T::one(),
-                    gearing_2: T::zero(),
-                    margin: T::zero(),
-                },
-                Qg2fSvCalibrationInstrument::CmsSpreadOption {
-                    gearing_1,
-                    gearing_2,
-                    margin,
-                    strike,
-                    ..
-                } => QuoteScalarParams {
-                    notional: q.notional,
-                    strike: *strike,
-                    gearing_1: *gearing_1,
-                    gearing_2: *gearing_2,
-                    margin: *margin,
-                },
-            })
-            .collect();
-
-        let any_curve_deriv = groups.iter().any(|g| match g {
-            GroupedInstrument::SwaptionStrip { swap_times, .. } => swap_times.iter().any(|&ts| {
-                discount_curve
-                    .discount_factor(ts)
-                    .has_nonzero_derivative_lanes()
-                    || forward_curve
-                        .discount_factor(ts)
-                        .has_nonzero_derivative_lanes()
-            }),
-            GroupedInstrument::CmsSpread {
-                payment_time,
-                swap_times_1,
-                swap_times_2,
-                ..
-            } => {
-                discount_curve
-                    .discount_factor(*payment_time)
-                    .has_nonzero_derivative_lanes()
-                    || swap_times_1.iter().chain(swap_times_2.iter()).any(|&ts| {
+        let qp_d2 = quote_params(quotes, |v| Dual2::from_value(v.val()));
+        let fit = calibration.polish::<2>(theta, cfg.tol, is_feasible_phys, eval_d8, |theta| {
+            let mdl = layout.build_model_phys(
+                cfg,
+                Dual2::from_value(k1_0),
+                Dual2::from_value(k2_0),
+                Dual2::from_value(th_0),
+                Dual2::from_value(v0_0),
+                theta,
+            );
+            eval_grouped_calibration_prices(&mdl, &primal_disc, &primal_fwd, &groups, &qp_d2)
+        })?;
+        let qp_t = quote_params(quotes, std::convert::identity);
+        let any_curve_deriv = TapeScope::probe(|| {
+            groups.iter().any(|g| match g {
+                GroupedInstrument::SwaptionStrip { swap_times, .. } => {
+                    swap_times.iter().any(|&ts| {
                         discount_curve
                             .discount_factor(ts)
                             .has_nonzero_derivative_lanes()
@@ -1254,134 +892,83 @@ pub fn calibrate_qg2f_sv<
                                 .discount_factor(ts)
                                 .has_nonzero_derivative_lanes()
                     })
-            }
+                }
+                GroupedInstrument::CmsSpread {
+                    payment_time,
+                    swap_times_1,
+                    swap_times_2,
+                    ..
+                } => {
+                    discount_curve
+                        .discount_factor(*payment_time)
+                        .has_nonzero_derivative_lanes()
+                        || swap_times_1.iter().chain(swap_times_2.iter()).any(|&ts| {
+                            discount_curve
+                                .discount_factor(ts)
+                                .has_nonzero_derivative_lanes()
+                                || forward_curve
+                                    .discount_factor(ts)
+                                    .has_nonzero_derivative_lanes()
+                        })
+                }
+            })
         });
-        let any_input_deriv = cfg.kappa_1.has_nonzero_derivative_lanes()
+        let live_non_market_inputs = cfg.kappa_1.has_nonzero_derivative_lanes()
             || cfg.kappa_2.has_nonzero_derivative_lanes()
             || cfg.theta_v.has_nonzero_derivative_lanes()
             || cfg.v0.has_nonzero_derivative_lanes()
             || any_curve_deriv
-            || quotes.iter().enumerate().any(|(i, q)| {
-                q.market_price.has_nonzero_derivative_lanes()
-                    || qp_t[i].notional.has_nonzero_derivative_lanes()
-                    || qp_t[i].strike.has_nonzero_derivative_lanes()
-                    || qp_t[i].gearing_1.has_nonzero_derivative_lanes()
-                    || qp_t[i].gearing_2.has_nonzero_derivative_lanes()
-                    || qp_t[i].margin.has_nonzero_derivative_lanes()
+            || qp_t.iter().any(|q| {
+                q.notional.has_nonzero_derivative_lanes()
+                    || q.strike.has_nonzero_derivative_lanes()
+                    || q.gearing_1.has_nonzero_derivative_lanes()
+                    || q.gearing_2.has_nonzero_derivative_lanes()
+                    || q.margin.has_nonzero_derivative_lanes()
             });
 
-        let mut theta_t: Vec<T> = theta_star.iter().map(|&v| T::from_f64(v)).collect();
-        if any_input_deriv {
-            let n_passes = if T::needs_second_order() { 2 } else { 1 };
-            let use_square_exact = m_quotes == p_dim
-                && max_abs_error
-                    <= 1e-7 * (1.0 + prices0.iter().map(|v| v.abs()).fold(0.0_f64, f64::max));
-
-            if use_square_exact {
-                let j_sq = DMatrix::from_row_slice(p_dim, p_dim, &j_phys);
-                let (inv_j_sq, _) = svd_guarded_inverse(&j_sq)?;
-                for _ in 0..n_passes {
-                    let mdl_t = layout.build_model_phys(
-                        cfg,
-                        cfg.kappa_1,
-                        cfg.kappa_2,
-                        cfg.theta_v,
-                        cfg.v0,
-                        &theta_t,
-                    );
-                    let pvs_t = eval_grouped_calibration_prices(
-                        &mdl_t,
-                        discount_curve,
-                        forward_curve,
-                        &groups,
-                        &qp_t,
-                    )?;
-                    let r_t: Vec<T> = (0..m_quotes)
-                        .map(|i| (pvs_t[i] - quotes[i].market_price) * weights[i])
-                        .collect();
-                    for a in 0..p_dim {
-                        let mut corr = T::zero();
-                        for i in 0..p_dim {
-                            let c = inv_j_sq[(a, i)];
-                            if c != 0.0 {
-                                corr += (r_t[i] - r_t[i].val()) * c;
-                            }
-                        }
-                        theta_t[a] -= corr;
-                    }
-                }
-            } else {
-                let disc_j1 = JetCurve {
-                    inner: discount_curve,
-                    _marker: std::marker::PhantomData,
-                };
-                let fwd_j1 = JetCurve {
-                    inner: forward_curve,
-                    _marker: std::marker::PhantomData,
-                };
-                let k1_j1 = Jet1::constant(cfg.kappa_1);
-                let k2_j1 = Jet1::constant(cfg.kappa_2);
-                let th_j1 = Jet1::constant(cfg.theta_v);
-                let v0_j1 = Jet1::constant(cfg.v0);
-                let qp_j1: Vec<QuoteScalarParams<Jet1<T>>> = qp_t
-                    .iter()
-                    .map(|p| QuoteScalarParams {
-                        notional: Jet1::constant(p.notional),
-                        strike: Jet1::constant(p.strike),
-                        gearing_1: Jet1::constant(p.gearing_1),
-                        gearing_2: Jet1::constant(p.gearing_2),
-                        margin: Jet1::constant(p.margin),
-                    })
-                    .collect();
-                for _ in 0..n_passes {
-                    let mut g_t = Vec::with_capacity(p_dim);
-                    for a in 0..p_dim {
-                        let theta_j1: Vec<Jet1<T>> = theta_t
-                            .iter()
-                            .enumerate()
-                            .map(|(b, &v)| {
-                                if b == a {
-                                    Jet1::variable(v)
-                                } else {
-                                    Jet1::constant(v)
-                                }
-                            })
-                            .collect();
-                        let mdl_j1 =
-                            layout.build_model_phys(cfg, k1_j1, k2_j1, th_j1, v0_j1, &theta_j1);
-                        let pvs_j1 = eval_grouped_calibration_prices(
-                            &mdl_j1, &disc_j1, &fwd_j1, &groups, &qp_j1,
-                        )?;
-                        let mut acc = T::zero();
-                        for i in 0..m_quotes {
-                            let r_i = (pvs_j1[i].v - quotes[i].market_price) * weights[i];
-                            let dr_ia = pvs_j1[i].dv * weights[i];
-                            acc += dr_ia * r_i;
-                        }
-                        g_t.push(acc);
-                    }
-                    for a in 0..p_dim {
-                        let mut corr = T::zero();
-                        for b in 0..p_dim {
-                            let c = inv_h_opt[(a, b)];
-                            if c != 0.0 {
-                                corr += (g_t[b] - g_t[b].val()) * c;
-                            }
-                        }
-                        theta_t[a] -= corr;
-                    }
-                }
-            }
-        }
-
-        if theta_t.iter().any(|v| !v.all_lanes_finite()) {
-            return Err(Qg2fSvError::CalibrationFailed(
-                "non-finite lifted parameter in 2F-SV IFT calibration".into(),
-            ));
-        }
-
-        let final_model =
-            layout.build_model_phys(cfg, cfg.kappa_1, cfg.kappa_2, cfg.theta_v, cfg.v0, &theta_t);
+        let disc_j1 = JetCurve {
+            inner: discount_curve,
+            _marker: std::marker::PhantomData,
+        };
+        let fwd_j1 = JetCurve {
+            inner: forward_curve,
+            _marker: std::marker::PhantomData,
+        };
+        let qp_j1 = quote_params(quotes, Jet1::constant);
+        let build_live = |params: &[T]| {
+            layout.build_model_phys(cfg, cfg.kappa_1, cfg.kappa_2, cfg.theta_v, cfg.v0, params)
+        };
+        let theta = calibration.lift(
+            &fit,
+            live_non_market_inputs,
+            |params| {
+                eval_grouped_calibration_prices(
+                    &build_live(params),
+                    discount_curve,
+                    forward_curve,
+                    &groups,
+                    &qp_t,
+                )
+            },
+            |params| {
+                let mdl = layout.build_model_phys(
+                    cfg,
+                    Jet1::constant(cfg.kappa_1),
+                    Jet1::constant(cfg.kappa_2),
+                    Jet1::constant(cfg.theta_v),
+                    Jet1::constant(cfg.v0),
+                    params,
+                );
+                eval_grouped_calibration_prices(&mdl, &disc_j1, &fwd_j1, &groups, &qp_j1)
+            },
+            |params| {
+                let v = PriceJet::from_f64;
+                let mdl = layout.build_model_phys(cfg, v(k1_0), v(k2_0), v(th_0), v(v0_0), params);
+                let qp = quote_params(quotes, |x| v(x.val()));
+                eval_grouped_calibration_prices(&mdl, &primal_disc, &primal_fwd, &groups, &qp)
+            },
+        )?;
+        let final_model = build_live(&theta);
         let final_pvs = eval_grouped_calibration_prices(
             &final_model,
             discount_curve,
@@ -1389,17 +976,14 @@ pub fn calibrate_qg2f_sv<
             &groups,
             &qp_t,
         )?;
-        let residuals: Vec<T> = (0..m_quotes)
-            .map(|i| (final_pvs[i] - quotes[i].market_price) * weights[i])
-            .collect();
-
+        let (residuals, rmse, max_abs_error) = calibration.diagnostics(&final_pvs)?;
         Ok(Qg2fSvCalibrationResult {
             model: final_model,
             rmse,
             max_abs_error,
             residuals,
-            sensitivity,
-            condition_number: cond_h,
+            sensitivity: fit.sensitivity,
+            condition_number: fit.condition_number,
         })
     })
 }

@@ -144,7 +144,7 @@ fn ecb_known_dates_codes_and_schedule_overrides() {
         prev = dt;
         h_ecb = (h_ecb ^ u64::from(dt.days() as u32)).wrapping_mul(1099511628211);
     }
-    assert_eq!(h_ecb, 6034110429134158492);
+    assert_eq!(h_ecb, 11842191170890616105);
     assert_eq!(
         next_ecb_date(*known.last().unwrap()),
         Err(TimeError::OutOfRange)
@@ -229,4 +229,98 @@ fn ecb_known_dates_codes_and_schedule_overrides() {
     assert!(!sched.is_ecb_date(first));
     sched.add_date(first);
     assert!(sched.is_ecb_date(first));
+}
+
+#[test]
+fn ecb_2018_uses_the_reported_maintenance_starts() {
+    // ECB Economic Bulletins 4, 6, 8 of 2018 and 2 of 2019 confirm the start column.
+    // https://www.ecb.europa.eu/press/pr/date/2016/html/pr160914.en.html
+    let mut previous = d(2017, 12, 20);
+    for (meeting, start, code) in [
+        ((1, 25), (1, 31), "JAN18"),
+        ((3, 8), (3, 14), "MAR18"),
+        ((4, 26), (5, 3), "MAY18"),
+        ((6, 14), (6, 20), "JUN18"),
+        ((7, 26), (8, 1), "AUG18"),
+        ((9, 13), (9, 19), "SEP18"),
+        ((10, 25), (10, 31), "OCT18"),
+        ((12, 13), (12, 19), "DEC18"),
+    ] {
+        let meeting = d(2018, meeting.0, meeting.1);
+        let start = d(2018, start.0, start.1);
+        assert!(!is_ecb_date(meeting));
+        assert_eq!(next_ecb_date(previous), Ok(start));
+        assert_eq!(next_ecb_date(meeting), Ok(start));
+        assert_eq!(ecb_code(start).unwrap(), code);
+        assert_eq!(ecb_date(code, previous), Ok(start));
+        previous = start;
+    }
+    // Month codes step one calendar month. Actual starts can skip months.
+    assert_eq!(next_ecb_code_from_code("MAR18").unwrap(), "APR18");
+    for (code, start) in [("APR18", d(2018, 5, 3)), ("JUL18", d(2018, 8, 1))] {
+        assert_eq!(ecb_date(code, previous), Ok(start));
+    }
+    assert_eq!(ecb_date("JAN00", Date(i32::MIN)), Ok(ecb_known_dates()[0]));
+    assert_eq!(ecb_date("JAN29", previous), Err(TimeError::OutOfRange));
+    assert_eq!(ecb_date_ym(2018, 0), Err(TimeError::InvalidMonth(0)));
+}
+
+#[test]
+fn cycles_skip_unrepresentable_expired_months_and_keep_the_final_asx_date() {
+    let first = Date::from_days(i32::MIN);
+    let year = -5_877_641;
+    assert_eq!(first.ymd(), (year, 6, 23));
+    for day in 23..=30 {
+        let date = d(year, 6, day);
+        assert_eq!(next_imm_date(date, false), Ok(d(year, 7, 15)));
+        assert_eq!(next_asx_date(date, false), Ok(d(year, 7, 10)));
+        assert_eq!(next_imm_date(date, true), Ok(d(year, 9, 16)));
+        assert_eq!(next_asx_date(date, true), Ok(d(year, 9, 11)));
+    }
+    assert_eq!(imm_date_from_code("F0", first), Ok(d(year + 1, 1, 20)));
+    assert_eq!(asx::asx_date("F0", first), Ok(d(year + 1, 1, 8)));
+    assert_eq!(imm_date_from_code("M9", first), Ok(d(year + 10, 6, 18)));
+    assert_eq!(asx::asx_date("M9", first), Ok(d(year + 10, 6, 13)));
+    assert_eq!(imm_date(year, 6), Err(TimeError::OutOfRange));
+    assert_eq!(asx::asx_date("N0", Date::MAX), Ok(Date::MAX));
+    assert_eq!(next_asx_date(Date::MAX.add_days(-1), false), Ok(Date::MAX));
+    assert_eq!(next_asx_date(Date::MAX, false), Err(TimeError::OutOfRange));
+    assert_eq!(
+        imm_date_from_code("N0", Date::MAX),
+        Err(TimeError::OutOfRange)
+    );
+    assert_eq!(next_imm_date(Date::MAX, true), Err(TimeError::OutOfRange));
+}
+
+#[test]
+fn cycle_decoding_is_inclusive_and_advancing_is_strict_across_centuries() {
+    for (year, wed, fri) in [(2000, 15, 10), (2100, 17, 12)] {
+        let feb_end = d(year, 2, 1).end_of_month();
+        let imm = d(year, 3, wed);
+        let asx = d(year, 3, fri);
+        assert_eq!(next_imm_date(feb_end, true), Ok(imm));
+        assert_eq!(next_asx_date(feb_end, true), Ok(asx));
+        assert_eq!(imm_date_from_code("H0", imm), Ok(imm));
+        assert_eq!(asx::asx_date("h0", asx), Ok(asx));
+        assert_eq!(
+            imm_date_from_code("h0", imm.add_days(1)),
+            imm_date(year + 10, 3)
+        );
+        assert_eq!(
+            asx::asx_date("H0", asx.add_days(1)),
+            asx::asx_date_ym(year + 10, 3)
+        );
+    }
+    // Good Friday is still the unadjusted ASX cycle date.
+    assert_eq!(asx::asx_date("J0", d(2019, 12, 31)), Ok(d(2020, 4, 10)));
+    for code in ["", "H", "H01", "é", "M!", "红1", " h"] {
+        assert!(matches!(
+            imm_date_from_code(code, Date::MAX),
+            Err(TimeError::InvalidCode(_))
+        ));
+        assert!(matches!(
+            asx::asx_date(code, Date::MAX),
+            Err(TimeError::InvalidCode(_))
+        ));
+    }
 }

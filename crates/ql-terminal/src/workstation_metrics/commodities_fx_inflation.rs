@@ -184,9 +184,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let (inflation, r) = inflation_adjusted_ois_rate(m, credit_bump);
-        let spot = clamped_spot(m, 50.0);
-        let vol = m.eq_vol.max(0.15);
+        let (inflation, r, spot, vol) = inflation_adjusted_quotes(m, credit_bump);
 
         let xccy = ql_curves::evaluate_brigo_xccy_mtm_collateralized_basis_curve(
             &ql_curves::BrigoXccyMtmBasisCurveSpec {
@@ -341,9 +339,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let (inflation, r) = inflation_adjusted_ois_rate(m, credit_bump);
-        let spot = clamped_spot(m, 50.0);
-        let vol = m.eq_vol.max(0.15);
+        let (inflation, r, spot, vol) = inflation_adjusted_quotes(m, credit_bump);
 
         let ois = ql_curves::evaluate_brigo_ois_compounded_in_arrears_and_fallback(
             &ql_curves::BrigoOisInArrearsFallbackSpec {
@@ -507,9 +503,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let (inflation, r) = inflation_adjusted_ois_rate(m, credit_bump);
-        let spot = clamped_spot(m, 50.0);
-        let vol = m.eq_vol.max(0.15);
+        let (inflation, r, spot, vol) = inflation_adjusted_quotes(m, credit_bump);
 
         let tb = ql_curves::evaluate_henrard_tenor_basis_multiplicative_spread(
             &ql_curves::HenrardTenorBasisMultiplicativeSpreadSpec {
@@ -683,9 +677,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let (inflation, r) = inflation_adjusted_ois_rate(m, credit_bump);
-        let spot = clamped_spot(m, 50.0);
-        let vol = m.eq_vol.max(0.15);
+        let (inflation, r, spot, vol) = inflation_adjusted_quotes(m, credit_bump);
 
         let lm_cap = ql_curves::evaluate_lyashenko_mercurio_fmm_in_arrears_caplet_convexity(
             &ql_curves::LyashenkoMercurioFmmInArrearsCapletSpec {
@@ -847,9 +839,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let (inflation, r) = inflation_adjusted_ois_rate(m, credit_bump);
-        let spot = clamped_spot(m, 50.0);
-        let vol = m.eq_vol.max(0.15);
+        let (inflation, r, spot, vol) = inflation_adjusted_quotes(m, credit_bump);
 
         let bian_q = ql_curves::evaluate_bianchetti_two_curve_forward_measure_quanto_convexity(
             &ql_curves::BianchettiTwoCurveForwardQuantoSpec {
@@ -1030,9 +1020,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let (inflation, r) = inflation_adjusted_ois_rate(m, credit_bump);
-        let spot = clamped_spot(m, 50.0);
-        let vol = m.eq_vol.max(0.15);
+        let (inflation, r, spot, vol) = inflation_adjusted_quotes(m, credit_bump);
 
         let ab_tb = ql_curves::evaluate_ametrano_bianchetti_dual_curve_tenor_basis_swap_bootstrap(
             &ql_curves::AmetranoBianchettiTenorBasisSpec {
@@ -1198,9 +1186,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let (inflation, r) = inflation_adjusted_ois_rate(m, credit_bump);
-        let spot = clamped_spot(m, 50.0);
-        let vol = m.eq_vol.max(0.15);
+        let (inflation, r, spot, vol) = inflation_adjusted_quotes(m, credit_bump);
 
         let mr_basis = ql_curves::evaluate_mercurio_russo_ibor_ois_credit_liquidity_basis(
             &ql_curves::MercurioRussoIborOisCreditLiquiditySpec {
@@ -1356,9 +1342,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let (inflation, r) = inflation_adjusted_ois_rate(m, credit_bump);
-        let spot = clamped_spot(m, 50.0);
-        let vol = m.eq_vol.max(0.15);
+        let (inflation, r, spot, vol) = inflation_adjusted_quotes(m, credit_bump);
 
         let cp_cycle = ql_curves::evaluate_cieslak_povala_trend_inflation_bond_cycle(
             &ql_curves::CieslakPovalaTrendInflationCycleSpec {
@@ -1512,7 +1496,7 @@ impl DeskWorkstation {
             + ww_cliq.cliquet_forward_skew_fair_value * 0.1
             + lw_nl.nonlinear_shrunk_eigenvalue * 10.0
             + ab_covar.system_covar_in_distress * 100.0
-            + btz_vrp.predicted_annualized_excess_return * 10.0
+            + btz_vrp.variance_risk_premium_vrp * 10.0
             + cv_beta.icapm_two_beta_required_risk_premium * 100.0
     }
 
@@ -1520,9 +1504,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let (inflation, r) = inflation_adjusted_ois_rate(m, credit_bump);
-        let spot = clamped_spot(m, 50.0);
-        let vol = m.eq_vol.max(0.15);
+        let (inflation, r, spot, vol) = inflation_adjusted_quotes(m, credit_bump);
 
         let bm_fra = ql_curves::evaluate_bianchetti_mercurio_multi_curve_fra_quanto_convexity(
             &ql_curves::BianchettiMercurioMultiCurveFraQuantoSpec {
@@ -1653,18 +1635,18 @@ impl DeskWorkstation {
                 cross_sectional_return_dispersion_s2: 0.0085,
             },
         );
-        let dss_dep = ql_models::evaluate_drechsler_savov_schnabl_deposit_channel_liquidity_premium(
-            &ql_models::DrechslerSavovSchnablDepositChannelSpec {
-                fed_funds_policy_rate_f: r + 0.015,
-                bank_branch_herfindahl_hhi: 0.24,
-                household_cash_substitution_elasticity_eps: 0.55,
-                bank_liquidity_management_cost_c: 0.0045,
-                wholesale_funding_sensitivity_delta: 0.35,
-                loan_illiquidity_spread_alpha: 1.80,
-                aggregate_liquidity_demand_kappa: 1.25,
-                policy_rate_hike_shock_df: 0.010 + credit_bump,
-            },
-        );
+        let liquidity_price = ql_models::DrechslerSavovSchnablDepositChannelSpec {
+            fed_funds_policy_rate_f: r + 0.015,
+            bank_branch_herfindahl_hhi: 0.24,
+            household_cash_substitution_elasticity_eps: 2.0,
+            bank_liquidity_management_cost_c: 0.0,
+            wholesale_funding_sensitivity_delta: 0.35,
+            loan_illiquidity_spread_alpha: 0.0,
+            aggregate_liquidity_demand_kappa: 1.0,
+            policy_rate_hike_shock_df: 0.010,
+        }
+        .try_with_household_preferences(0.25, 1.10, 1.)
+        .map_or(f64::NAN, |r| r.equilibrium_liquidity_premium_wedge);
 
         bm_fra.multi_curve_payer_fra_pv * 1000.0
             + aab_liq.stress_adjusted_corporate_bond_spread * 100.0
@@ -1677,16 +1659,14 @@ impl DeskWorkstation {
             + ky_dem.equilibrium_log_price_impact * 100.0
             + ko_inv.invariance_total_dollar_execution_cost * 1e-3
             + gkx_r2.out_of_sample_predictive_r2 * 10.0
-            + dss_dep.equilibrium_liquidity_premium_wedge * 100.0
+            + liquidity_price * 100.0
     }
 
     pub fn hanson_stein_greenwood_vayanos_duration_supply_fleckenstein_longstaff_lustig_tips_puzzle_collin_dufresne_goldstein_yang_super_senior_cdo_todorov_option_spot_volatility_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let (inflation, r) = inflation_adjusted_ois_rate(m, credit_bump);
-        let spot = clamped_spot(m, 50.0);
-        let vol = m.eq_vol.max(0.15);
+        let (inflation, r, spot, vol) = inflation_adjusted_quotes(m, credit_bump);
 
         let hs_dur = ql_curves::evaluate_hanson_stein_greenwood_vayanos_duration_term_premium(
             &ql_curves::HansonSteinGreenwoodVayanosDurationSupplySpec {
@@ -1738,7 +1718,7 @@ impl DeskWorkstation {
         let acc_kva = ql_xva::evaluate_albanese_caenazzo_crepey_bilateral_kva_mva(
             &ql_xva::AlbaneseCaenazzoCrepeyBilateralKvaMvaSpec {
                 regulatory_capital_ead: 120.0 + credit_bump * 200.0,
-                counterparty_risk_weight_rw: 0.08 + credit_bump,
+                counterparty_risk_weight_rw: 1.0 + 12.5 * credit_bump,
                 cva_capital_charge_k_cva: 3.5,
                 shareholder_hurdle_rate_h: 0.105,
                 initial_margin_posted_im0: 45.0,
@@ -1817,15 +1797,19 @@ impl DeskWorkstation {
                 forecast_horizon_days_h: 5.0,
             },
         );
+        let disaster_p = 0.036 + 0.05 * credit_bump;
+        let disaster_kernel = 0.66_f64.powi(-4);
+        let home = disaster_p * (disaster_kernel * 0.902 - 1.);
+        let foreign = disaster_p * (disaster_kernel * 1.098 - 1.);
         let fg_uip = ql_models::evaluate_farhi_gabaix_rare_disaster_exchange_rate_uip(
             &ql_models::FarhiGabaixRareDisasterExchangeRatePuzzleSpec {
-                global_disaster_probability_p: 0.036 + credit_bump,
-                world_disaster_recovery_b_star: 2.40,
-                home_country_resilience_h: 0.15 - credit_bump,
-                foreign_country_resilience_h_star: 0.45,
+                global_disaster_probability_p: disaster_p,
+                world_disaster_recovery_b_star: disaster_kernel,
+                home_country_resilience_h: home,
+                foreign_country_resilience_h_star: foreign,
                 resilience_mean_reversion_phi_h: 0.18,
-                domestic_productivity_growth_g: 0.018,
-                real_discount_rate_r_bar: r,
+                domestic_productivity_growth_g: 0.,
+                real_discount_rate_r_bar: 0.159,
             },
         );
 
@@ -1847,9 +1831,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let (inflation, r) = inflation_adjusted_ois_rate(m, credit_bump);
-        let spot = clamped_spot(m, 50.0);
-        let vol = m.eq_vol.max(0.15);
+        let (inflation, r, spot, vol) = inflation_adjusted_quotes(m, credit_bump);
 
         let w_tp = ql_curves::evaluate_wright_inflation_uncertainty_term_premium(
             &ql_curves::WrightInflationUncertaintyTermPremiumSpec {
@@ -1976,8 +1958,8 @@ impl DeskWorkstation {
                 intertemporal_elasticity_psi: 1.5,
                 growth_news_persistence_rho_x: 0.975,
                 volatility_persistence_nu_sigma: 0.985,
-                spot_macro_variance_sigma2: 0.000064 + credit_bump * 0.001,
-                volatility_of_variance_sigma_w: 0.00025,
+                spot_macro_variance_sigma2: 0.0072_f64.powi(2) + credit_bump * 0.001,
+                volatility_of_variance_sigma_w: 2.8e-6,
                 dividend_leverage_phi_d: 3.2,
             },
         );
@@ -1990,7 +1972,7 @@ impl DeskWorkstation {
             + bp_fin.financialized_futures_price * 0.05
             + mtsv_fx.total_fomc_announcement_fx_premium_bps * 0.05
             + kw_bar.first_passage_laplace_transform * 5.0
-            + alz_max.expected_out_of_sample_sharpe_ratio * 5.0
+            + alz_max.maxser_synthetic_response_rc * 5.0
             + menk_hft.net_hft_market_making_profit * 0.2
             + ps_semi.shar_realized_variance_forecast * 2_000.0
             + bksy_lrr.total_bksy_equity_risk_premium * 10.0
@@ -2144,8 +2126,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let rate = bumped_ois_or(m, credit_bump, 0.03);
-        let vol = credit_scaled_vol(m, credit_bump, 0.12);
+        let (rate, vol) = credit_adjusted_rate_vol(m, credit_bump);
         let aacmy =
             ql_curves::evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition(
                 &ql_curves::AbrahamsAdrianCrumpMoenchYuRealNominalConfig {
@@ -2282,15 +2263,14 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let rate = bumped_ois_or(m, credit_bump, 0.03);
-        let vol = credit_scaled_vol(m, credit_bump, 0.12);
+        let (rate, vol) = credit_adjusted_rate_vol(m, credit_bump);
         let bs = ql_curves::evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia(
             &ql_curves::BansalShaliastovichBondUncertaintyConfig {
-                real_growth_uncertainty_vol: 0.013 + credit_bump * 0.2,
-                inflation_uncertainty_vol: 0.017 + rate * 0.05,
-                inflation_real_growth_loading: 0.42,
-                relative_risk_aversion: 8.0,
-                elasticity_of_intertemporal_substitution: 1.45,
+                real_growth_uncertainty_vol: 0.00109 + credit_bump * 0.002,
+                inflation_uncertainty_vol: 0.00111 + rate * 0.0005,
+                inflation_real_growth_loading: 0.047,
+                relative_risk_aversion: 20.90,
+                elasticity_of_intertemporal_substitution: 1.81,
             },
         );
         let kp = ql_fixed_income::evaluate_kang_pflueger_corporate_bond_inflation_risk(
@@ -2396,15 +2376,15 @@ impl DeskWorkstation {
                 aggregate_productivity_risk_price: 0.052,
             },
         );
-        (bs.ten_year_nominal_bond_risk_premium + bs.inflation_uncertainty_premium_share)
+        bs.ten_year_nominal_bond_risk_premium * 100.0
             + kp.equilibrium_nominal_credit_spread_bps * 0.01
             + oz.total_net_cds_to_debt_pct * 0.1
-            + gpp.equilibrium_atm_implied_volatility
+            + gpp.twenty_five_delta_put_call_skew
             + bc.wrong_way_stochastic_vol_cva_bps * 0.01
             + gn.augmented_one_year_inflation_forecast * 10.0
             + lsv.short_minus_long_carry_slope * 10.0
             + gy.double_barrier_knockout_call_price * 0.1
-            + stamb.bayesian_posterior_equity_weight
+            + stamb.bias_corrected_predictive_slope
             + nps.asymmetric_robust_var
             + afx.qmle_synchronized_correlation
             + (ep_org.high_org_capital_expected_return + ep_org.omk_organization_capital_spread)
@@ -2414,8 +2394,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let rate = bumped_ois_or(m, credit_bump, 0.03);
-        let vol = credit_scaled_vol(m, credit_bump, 0.12);
+        let (rate, vol) = credit_adjusted_rate_vol(m, credit_bump);
         let bs_xccy = ql_curves::evaluate_boenkost_schmidt_cross_currency_basis_discounting(
             &ql_curves::BoenkostSchmidtCrossCurrencyBasisConfig {
                 domestic_ois_rate: rate + 0.012,
@@ -2511,26 +2490,27 @@ impl DeskWorkstation {
         );
         let tt = ql_dml::evaluate_todorov_tauchen_activity_signature_jump_diffusion(
             &ql_dml::TodorovTauchenActivitySignatureConfig {
-                diffusive_volatility: 0.17 + credit_bump,
+                diffusive_volatility: 0.,
                 jump_activity_scale: 0.042,
-                true_blumenthal_getoor_index: 1.42,
-                two_scale_mesh_ratio: 2.0,
-                evaluation_power_p: 1.45,
+                true_blumenthal_getoor_index: 1.42 + credit_bump,
+                two_scale_mesh_ratio: 2.,
+                evaluation_power_p: 1.,
             },
         );
-        let lpy = ql_models::evaluate_lin_palazzo_yang_old_capital_mortality_sdf(
-            &ql_models::LinPalazzoYangOldCapitalAgeSdfConfig {
-                firm_capital_age_years: 11.0,
-                frontier_tech_volatility: 0.15 + credit_bump,
-                adoption_fixed_cost: 0.26,
-                old_capital_operating_cost: 0.17,
-                embodied_tech_risk_price: 0.40,
-            },
-        );
+        let vintage_capital_ratio = ql_models::LinPalazzoYangOldCapitalAgeSdfConfig {
+            firm_capital_age_years: 11.0,
+            frontier_tech_volatility: 0.15 + credit_bump,
+            adoption_fixed_cost: 0.26,
+            old_capital_operating_cost: 0.17,
+            embodied_tech_risk_price: 0.40,
+        }
+        .try_vintage_capital_ratio()
+        .unwrap_or(f64::NAN);
+        // Quote the variance premium in variance points with a 0.01 display weight.
         bs_xccy.single_vs_dual_curve_npv_wedge_bps * 0.02
             + akw.theoretical_convertible_price_pct * 0.05
             + asb.mezzanine_tranche_spread_bps * 0.01
-            + bh.expected_equity_excess_return_bps * 0.01
+            + bh.variance_risk_premium * 100.0
             + ppb.total_nonlinear_xva_bps * 0.02
             + go.scarcity_spot_volatility
             + el.total_exchange_rate_change_bps * 0.02
@@ -2538,15 +2518,14 @@ impl DeskWorkstation {
             + afp.qmj_annualized_alpha_bps * 0.01
             + cks.predicted_mid_price_change_ticks
             + tt.activity_signature_at_p
-            + (lpy.firm_expected_excess_return + lpy.old_minus_young_capital_spread_bps * 0.001)
+            + vintage_capital_ratio
     }
 
     pub fn fontaine_garcia_bond_liquidity_kitsul_wright_inflation_density_hull_predescu_white_cds_rating_basis_cont_da_fonseca_implied_surface_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let rate = bumped_ois_or(m, credit_bump, 0.03);
-        let vol = credit_scaled_vol(m, credit_bump, 0.12);
+        let (rate, vol) = credit_adjusted_rate_vol(m, credit_bump);
         let fg = ql_curves::evaluate_fontaine_garcia_bond_liquidity_funding_factor(
             &ql_curves::FontaineGarciaBondLiquidityConfig {
                 funding_liquidity_factor: 1.30 + credit_bump * 8.0,
@@ -2623,8 +2602,8 @@ impl DeskWorkstation {
             &ql_portfolio::StambaughYuanMispricingFactorConfig {
                 management_cluster_score: 1.12,
                 performance_cluster_score: 1.22,
-                investor_sentiment_index: 0.60,
-                short_leg_arbitrage_friction: 0.40 + credit_bump * 2.0,
+                investor_sentiment_index: 0.60 + credit_bump * 2.0,
+                short_leg_arbitrage_friction: 0.40,
                 risk_aversion: 3.4,
             },
         );
@@ -2646,15 +2625,15 @@ impl DeskWorkstation {
                 systemic_cojump_intensity: 0.70,
             },
         );
-        let ckns = ql_models::evaluate_croce_kung_nguyen_schmid_fiscal_uncertainty_sdf(
-            &ql_models::CroceKungNguyenSchmidFiscalSdfConfig {
-                public_debt_to_gdp: 0.86 + credit_bump * 2.0,
-                distortionary_tax_rate: 0.31,
-                fiscal_smoothing_persistence: 0.82,
-                fiscal_policy_shock_volatility: 0.023,
-                early_resolution_preference_wedge: 8.2,
-            },
-        );
+        let projected_debt_ratio = ql_models::CroceKungNguyenSchmidFiscalSdfConfig {
+            public_debt_to_gdp: 0.86 + credit_bump * 2.0,
+            distortionary_tax_rate: 0.31,
+            fiscal_smoothing_persistence: 0.82,
+            fiscal_policy_shock_volatility: 0.023,
+            early_resolution_preference_wedge: 8.2,
+        }
+        .try_debt_to_gdp_after_policy(0.3, 0.)
+        .unwrap_or(f64::NAN);
         fg.off_the_run_yield_spread_bps * 0.05
             + kw.risk_neutral_deflation_prob
             + hpw.equilibrium_cds_spread_bps * 0.01
@@ -2663,25 +2642,23 @@ impl DeskWorkstation {
             + bgr.expected_commodity_excess_return_bps * 0.005
             + cdp.expected_carry_excess_return_bps * 0.01
             + ap.bsb_super_replication_ask_price * 0.2
-            + sy.optimal_mispricing_portfolio_weight
+            + (sy.mgmt_factor_premium_bps + sy.perf_factor_premium_bps) * 0.0005
             + hjm.effective_half_spread_bps * 0.1
-            + jt.cojump_covariation_share
-            + (ckns.fiscal_augmented_equity_premium_bps * 0.01
-                + ckns.long_run_fiscal_risk_amplification)
+            + jt.cojump_scale_ratio_statistic
+            + projected_debt_ratio
     }
 
     pub fn chernov_mueller_hidden_survey_inflation_yield_boudoukh_whitelaw_richardson_stanton_mbs_pricing_blanco_brennan_marsh_cds_price_discovery_deuschel_friz_jacquier_violante_tail_smile_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let rate = bumped_ois_or(m, credit_bump, 0.03);
         let vol = credit_scaled_vol(m, credit_bump, 0.12);
         let cm = ql_curves::evaluate_chernov_mueller_hidden_survey_inflation_yield(
             &ql_curves::ChernovMuellerSurveyInflationYieldSpec {
-                real_short_rate_factor: (rate - 0.015).max(0.005),
+                real_short_rate_factor: 0.015,
                 yield_spanned_inflation_factor: 0.024 + credit_bump * 0.6,
                 hidden_survey_inflation_factor: 0.008 + credit_bump * 0.4,
-                survey_factor_risk_price_lambda: 0.42 + credit_bump * 2.0,
+                survey_factor_risk_price_lambda: 0.42,
                 survey_inflation_persistence_rho: 0.88,
             },
         );
@@ -2784,7 +2761,7 @@ impl DeskWorkstation {
                 sdf_market_price_of_risk: 0.48,
             },
         );
-        cm.nominal_ten_year_yield_bps * 0.005
+        cm.survey_expected_ten_year_inflation_bps * 0.005
             + bwrs.equilibrium_mbs_passthrough_price * 0.02
             + bbm.fundamental_credit_parity_spread_bps * 0.01
             + dfjv.refined_wing_implied_volatility * 5.0
@@ -2794,7 +2771,7 @@ impl DeskWorkstation {
             + cs.napoleon_cliquet_price_per_100 * 0.2
             + mp.optimal_active_portfolio_weight * 2.0
             + chi.optimal_dynamically_constrained_weight * 2.0
-            + btl.systemic_jump_tail_premium_bps * 0.005
+            + btl.extreme_systemic_jump_tail_beta
             + fl.sticky_wage_equity_premium_bps * 0.002
     }
 
@@ -2802,8 +2779,7 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let rate = bumped_ois_or(m, credit_bump, 0.03);
-        let vol = credit_scaled_vol(m, credit_bump, 0.12);
+        let (rate, vol) = credit_adjusted_rate_vol(m, credit_bump);
         let csv = ql_curves::evaluate_campbell_sunderam_viceira_nominal_bond_hedge(
             &ql_curves::CampbellSunderamViceiraBondRiskSpec {
                 inflation_real_covariance_psi: -0.38 + credit_bump * 8.0,
@@ -2920,7 +2896,7 @@ impl DeskWorkstation {
             + cf.electricity_forward_price * 0.02
             + gr.expected_currency_depreciation_pct * 0.4
             + sh.shepp_russian_location_claim_value * 0.05
-            + asz.studentized_z2_t_score * 0.3
+            + asz.z2_unconditional_joint_stat * 0.3
             + bhs.liquidity_replenishment_hazard * 0.1
             + ver.veraart_jump_t_statistic * 0.05
             + rz.gda_equity_risk_premium_bps * 0.005
@@ -3040,7 +3016,7 @@ impl DeskWorkstation {
                 dividend_leverage_phi: 3.2,
             },
         );
-        bj.nominal_habit_bond_yield * 35.0
+        bj.local_habit_risk_aversion * 0.1
             + kl.callable_corporate_yield * 30.0
             + fp.vecm_adjusted_cds_spread_bps * 0.04
             + cp.carr_pelts_implied_volatility * 20.0
@@ -3050,7 +3026,7 @@ impl DeskWorkstation {
             + rz.rogers_zane_curved_barrier_value * 0.40
             + tas.subportfolio_euler_rorac * 15.0
             + ps.intermarket_liquidity_index * 4.00
-            + bnv.stochastic_vol_of_vol_tail_index * 2.50
+            + bnv.relative_vol_of_vol_parameter * 2.50
             + bky.total_lrr_equity_premium_bps * 0.02
     }
 
@@ -3177,7 +3153,7 @@ impl DeskWorkstation {
             + ww.expected_next_period_futures_price * 0.15
             + tps.expected_real_fx_correction_bps * 0.02
             + bmop.total_variable_annuity_value_pct * 0.18
-            + bcdg.optimal_financial_equity_weight * 15.0
+            + bcdg.human_capital_equity_beta * 15.0
             + cs.net_conditional_return_bps * 0.30
             + ver.studentized_jump_part_statistic * 2.50
             + brz.total_exotic_preference_equity_premium_bps * 0.02
@@ -3334,8 +3310,8 @@ impl DeskWorkstation {
                 target_tracking_error: 0.05,
                 max_active_weight_bound: 0.1,
             });
-        let acd = evaluate_engle_russell_acd_trade_duration_and_hazard(
-            &EngleRussellAcdTradeDurationSpec {
+        let acd =
+            ql_portfolio::try_evaluate_engle_russell_acd_v16(&EngleRussellAcdTradeDurationSpec {
                 inter_trade_durations: vec![1.0 + vol, 1.2 + r.abs(), 0.9 + spot.abs() * 1e-3],
                 omega: 0.2 + r.abs(),
                 alpha: 0.2 + inf.abs(),
@@ -3345,8 +3321,7 @@ impl DeskWorkstation {
                 elapsed_time_since_last_trade: 0.5 + inf.abs(),
                 base_price_impact_bps: 2.0 + spot.abs() * 1e-3,
                 duration_impact_elasticity: 0.5,
-            },
-        );
+            });
         let hlz = evaluate_harvey_liu_zhu_multiple_testing_and_mintrl(
             &HarveyLiuZhuMultipleTestingSharpeSpec {
                 focal_sharpe_ratio: 0.8 + inf + credit_bump,
@@ -3379,10 +3354,9 @@ impl DeskWorkstation {
             + lb.heynen_kat_partial_window_call.val()
             + vta.reliability_derated_vta_npv.val() * 1e-2
             + fl.constrained_information_ratio.val()
-            + acd.duration_adjusted_price_impact_bps.val() * 1e-2
+            + acd.map_or(f64::NAN, |r| r.duration_adjusted_price_impact_bps) * 1e-2
             + hlz.deflated_sharpe_ratio_dsr.val()
             + ml.mlmc_telescoping_price.val()
-            + inf
     }
 }
 

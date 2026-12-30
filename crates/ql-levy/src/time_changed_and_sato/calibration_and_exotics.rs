@@ -13,14 +13,13 @@ pub use super::tclp_cir::{
     price_tclp_ctmc_bproj_barrier_bermudan, price_tclp_forward_start_cliquet,
 };
 use super::{
-    CgmyCir, CgmySato, CirClockParams, Cx, KouCir, MomentCertifiedCosConfig, NigCir, NigSato,
+    CgmyCir, CgmySato, CirClockParams, KouCir, MomentCertifiedCosConfig, NigCir, NigSato,
     NormalInverseGaussian, SatoProcess, TimeChangedLevy, TimeChangedSatoError, VgCir, VgSato,
-    cholesky_factor_scaled_spd, cholesky_solve, cholesky_solve_from_factor,
-    cos_price_strip_from_cf, lu_factor, lu_solve_transpose_vec, lu_solve_vec,
-    try_cos_sato_price_strip_simd, try_cos_tclp_price_strip_simd,
+    cholesky_factor_scaled_spd, cholesky_solve, try_cos_sato_price_strip_simd,
+    try_cos_tclp_price_strip_simd,
 };
 use crate::{BlackScholesLevy, CgmyProcess, KouJumpDiffusion, LevyModel, VarianceGamma};
-use ql_ad::{Dual2, Real};
+use ql_ad::{Dual2, IftSystemSensitivity, Real};
 use ql_instruments::OptionType;
 use ql_vol::{black76_greeks, implied_black_vol};
 
@@ -83,6 +82,39 @@ pub struct SurfaceCalibrationIftSensitivity {
     pub dtheta_dsigma: Vec<f64>,
 }
 
+/// Equilibrate each optimality equation and its quote partials together.
+/// A singular calibration must not silently use the pseudoinverse.
+fn quote_system(
+    hessian: &[f64],
+    jac: &[f64],
+    p: usize,
+    m: usize,
+) -> Result<IftSystemSensitivity, TimeChangedSatoError> {
+    let mut h = hessian.to_vec();
+    let mut j = jac.to_vec();
+    let singular = TimeChangedSatoError::CalibrationFailed("singular surface calibration Hessian");
+    for i in 0..p {
+        let row = &mut h[i * p..(i + 1) * p];
+        let scale = row.iter().map(|x| x.abs()).fold(0., f64::max);
+        if scale == 0. {
+            return Err(singular);
+        }
+        for x in row.iter_mut().chain(&mut j[i * m..(i + 1) * m]) {
+            *x /= scale;
+            if !x.is_finite() {
+                return Err(TimeChangedSatoError::NumericalFailure(
+                    "non-finite scaled IFT equation",
+                ));
+            }
+        }
+    }
+    let system = IftSystemSensitivity::from_matrices(&h, p, p, &j, m);
+    if !system.lu.is_invertible() || !system.lu_t.is_invertible() {
+        return Err(singular);
+    }
+    Ok(system)
+}
+
 impl SurfaceCalibrationIftSensitivity {
     fn validate_operator_shapes(&self) -> Result<(usize, usize), TimeChangedSatoError> {
         let p = self.params.len();
@@ -117,16 +149,8 @@ impl SurfaceCalibrationIftSensitivity {
                 "VJP adjoint length must match calibrated parameter dimension with finite entries",
             ));
         }
-        let (lu, piv) = lu_factor(&self.hessian_g_theta, p)?;
-        let lambda = lu_solve_transpose_vec(&lu, &piv, d_exotic_d_theta, p);
-        let mut out = vec![0.0_f64; m];
-        for j in 0..m {
-            let mut acc = 0.0_f64;
-            for i in 0..p {
-                acc += self.jac_f_sigma[i * m + j] * lambda[i];
-            }
-            out[j] = -acc;
-        }
+        let out =
+            quote_system(&self.hessian_g_theta, &self.jac_f_sigma, p, m)?.vjp(d_exotic_d_theta);
         if !out.iter().all(|x| x.is_finite()) {
             return Err(TimeChangedSatoError::NumericalFailure(
                 "non-finite VJP market-vol sensitivity",
@@ -144,16 +168,7 @@ impl SurfaceCalibrationIftSensitivity {
                 "JVP quote tangent length must match total surface quotes with finite entries",
             ));
         }
-        let mut rhs = vec![0.0_f64; p];
-        for i in 0..p {
-            let mut acc = 0.0_f64;
-            for j in 0..m {
-                acc += self.jac_f_sigma[i * m + j] * d_sigma[j];
-            }
-            rhs[i] = -acc;
-        }
-        let (lu, piv) = lu_factor(&self.hessian_g_theta, p)?;
-        let out = lu_solve_vec(&lu, &piv, &rhs, p);
+        let out = quote_system(&self.hessian_g_theta, &self.jac_f_sigma, p, m)?.jvp(d_sigma);
         if !out.iter().all(|x| x.is_finite()) {
             return Err(TimeChangedSatoError::NumericalFailure(
                 "non-finite JVP parameter sensitivity",
@@ -223,6 +238,7 @@ pub struct SatoSurfaceCalibrationReport {
 struct FlattenedMarketQuotes {
     market_prices: Vec<f64>,
     vegas: Vec<f64>,
+    weight_unit: f64,
     weights: Vec<f64>,
     dweight_dsigma: Vec<f64>,
     slice_offsets: Vec<usize>,
@@ -253,6 +269,18 @@ fn flatten_surface_quotes(
             "invalid calibration grad_tol, step_tol, vega_floor, or tikhonov_ridge",
         ));
     }
+    // Optimize in relative weight units, then restore the caller's objective,
+    // stationarity tolerance and derivative units in the report.
+    let weight_unit = slices
+        .iter()
+        .map(|slice| {
+            slice
+                .weights
+                .as_deref()
+                .map_or(1., |w| w.iter().copied().fold(0., f64::max))
+        })
+        .fold(cfg.tikhonov_ridge, f64::max);
+    let weight_unit = if weight_unit > 0. { weight_unit } else { 1. };
     let (mut market_prices, mut vegas, mut weights, mut dweight_dsigma) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut slice_offsets = Vec::with_capacity(slices.len());
@@ -285,7 +313,6 @@ fn flatten_surface_quotes(
         slice_offsets.push(market_prices.len());
         let fwd = spot * ((slice.rate - slice.div_yield) * slice.expiry).exp();
         let df = (-slice.rate * slice.expiry).exp();
-        let vf2 = cfg.vega_floor * cfg.vega_floor;
         for j in 0..m {
             let (k, iv, is_call) = (
                 slice.strikes[j],
@@ -297,7 +324,7 @@ fn flatten_surface_quotes(
                     "strikes and implied vols must be finite and strictly positive",
                 ));
             }
-            let alpha_w = slice.weights.as_ref().map_or(1.0, |ws| ws[j]);
+            let alpha_w = slice.weights.as_ref().map_or(1.0, |ws| ws[j]) / weight_unit;
             let (p, _, _, vega, _, _, _, volga) =
                 black76_greeks(fwd, k, iv, slice.expiry, df, is_call);
             if !p.is_finite() || !vega.is_finite() || !volga.is_finite() {
@@ -306,14 +333,17 @@ fn flatten_surface_quotes(
                 ));
             }
             let (w_m, dw_ds) = if cfg.use_vega_weighting {
-                let denom = vega * vega + vf2;
-                (
-                    alpha_w / denom,
-                    -2.0 * alpha_w * vega * volga / (denom * denom),
-                )
+                let scale = vega.hypot(cfg.vega_floor);
+                let w = alpha_w / scale / scale;
+                (w, -2. * (vega / scale) * (volga / scale) * w)
             } else {
                 (alpha_w, 0.0)
             };
+            if !w_m.is_finite() || !dw_ds.is_finite() {
+                return Err(TimeChangedSatoError::NumericalFailure(
+                    "non-finite surface weight",
+                ));
+            }
             market_prices.push(p);
             vegas.push(vega);
             weights.push(w_m);
@@ -321,6 +351,7 @@ fn flatten_surface_quotes(
         }
     }
     Ok(FlattenedMarketQuotes {
+        weight_unit,
         market_prices,
         vegas,
         weights,
@@ -383,7 +414,8 @@ where
     FValid: Fn(&[f64; P]) -> bool,
 {
     let m_total = flat.market_prices.len();
-    let ridge = cfg.tikhonov_ridge;
+    let ridge = cfg.tikhonov_ridge / flat.weight_unit;
+    let grad_tol = cfg.grad_tol / flat.weight_unit.max(1.);
     let objective_of = |prices: &[f64], theta: &[f64; P]| -> f64 {
         let mut obj = 0.0_f64;
         for m in 0..m_total {
@@ -448,7 +480,7 @@ where
                 }
             }
         }
-        if g_vec.iter().fold(0.0_f64, |a, &b| a.max(b.abs())) < cfg.grad_tol {
+        if g_vec.iter().fold(0.0_f64, |a, &b| a.max(b.abs())) < grad_tol {
             break;
         }
         let (mut accepted, mut max_step) = (false, 0.0_f64);
@@ -529,7 +561,7 @@ where
     };
 
     let mut newton_iters = 0usize;
-    let polish_tol = cfg.grad_tol.min(1e-11);
+    let polish_tol = grad_tol.min(1e-11);
     let (mut cur_obj, mut cur_prices, mut grad, mut hess, mut jac_f_sigma) =
         assemble_dual2(&theta)?;
     for iter in 0..cfg.max_newton_polish_iters {
@@ -583,32 +615,26 @@ where
         }
     }
 
-    let grad_norm_inf = grad.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
-    let chol_opt = cholesky_factor_scaled_spd(&hess, P, 1e-8);
-    let hess_spd = chol_opt.is_some();
-    let mut dtheta_dsigma = vec![0.0_f64; P * m_total];
-    if let Some(chol_l) = &chol_opt {
-        for m in 0..m_total {
-            let rhs: Vec<f64> = (0..P).map(|i| -jac_f_sigma[i * m_total + m]).collect();
-            let col = cholesky_solve_from_factor(chol_l, &rhs, P).ok_or(
-                TimeChangedSatoError::CalibrationFailed(
-                    "non-finite Cholesky IFT sensitivity solve",
-                ),
-            )?;
-            for i in 0..P {
-                dtheta_dsigma[i * m_total + m] = col[i];
-            }
-        }
-    } else {
-        let (lu, piv) = lu_factor(&hess, P)?;
-        for m in 0..m_total {
-            let rhs: Vec<f64> = (0..P).map(|i| -jac_f_sigma[i * m_total + m]).collect();
-            let col = lu_solve_vec(&lu, &piv, &rhs, P);
-            for i in 0..P {
-                dtheta_dsigma[i * m_total + m] = col[i];
-            }
-        }
+    let hess_spd = cholesky_factor_scaled_spd(&hess, P, 1e-8).is_some();
+    let matrix = quote_system(&hess, &jac_f_sigma, P, m_total)?.jacobian_dtheta_dq();
+    let dtheta_dsigma: Vec<_> = matrix.transpose().iter().copied().collect();
+    cur_obj *= flat.weight_unit;
+    for x in grad.iter_mut().chain(&mut hess).chain(&mut jac_f_sigma) {
+        *x *= flat.weight_unit;
     }
+    if !cur_obj.is_finite()
+        || !grad
+            .iter()
+            .chain(&hess)
+            .chain(&jac_f_sigma)
+            .chain(&dtheta_dsigma)
+            .all(|x| x.is_finite())
+    {
+        return Err(TimeChangedSatoError::NumericalFailure(
+            "non-finite surface objective or sensitivities",
+        ));
+    }
+    let grad_norm_inf = grad.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
 
     let (mut sq_price, mut sq_iv, mut max_iv_err) = (0.0_f64, 0.0_f64, 0.0_f64);
     for (s_idx, slice) in slices.iter().enumerate() {
@@ -676,56 +702,54 @@ fn eval_tclp_slices_simd<L: LevyModel<f64>>(
     Ok(all)
 }
 
+fn eval_slices_dual2<const P: usize>(
+    spot: f64,
+    slices: &[OptionSurfaceSlice],
+    mut price: impl FnMut(
+        Dual2<P>,
+        &[Dual2<P>],
+        Dual2<P>,
+        Dual2<P>,
+        Dual2<P>,
+        &[OptionType],
+    ) -> Result<Vec<Dual2<P>>, TimeChangedSatoError>,
+) -> Result<Vec<Dual2<P>>, TimeChangedSatoError> {
+    let c = Dual2::from_value;
+    let mut all = Vec::new();
+    for slice in slices {
+        let strikes: Vec<_> = slice.strikes.iter().copied().map(c).collect();
+        all.extend(price(
+            c(spot),
+            &strikes,
+            c(slice.rate),
+            c(slice.div_yield),
+            c(slice.expiry),
+            &slice.option_types,
+        )?);
+    }
+    Ok(all)
+}
+
 fn eval_tclp_slices_dual2<const P: usize, L: LevyModel<Dual2<P>>>(
     model: &TimeChangedLevy<Dual2<P>, L>,
     spot: f64,
     slices: &[OptionSurfaceSlice],
     cos_cfg: &MomentCertifiedCosConfig,
 ) -> Result<Vec<Dual2<P>>, TimeChangedSatoError> {
-    model.validate_domain()?;
-    let omega_base = model.base.martingale_compensator();
-    let spot_d = Dual2::from_value(spot);
-    let mut all = Vec::new();
-    for slice in slices {
-        let (r, q, t) = (
-            Dual2::from_value(slice.rate),
-            Dual2::from_value(slice.div_yield),
-            Dual2::from_value(slice.expiry),
-        );
-        let strikes: Vec<Dual2<P>> = slice
-            .strikes
-            .iter()
-            .map(|&k| Dual2::from_value(k))
-            .collect();
-        let (c1, c2, _, c4) = model.cumulants(r, q, t)?;
-        let carry_t = (r - q) * t;
-        all.extend(
-            cos_price_strip_from_cf(
-                spot_d,
-                &strikes,
-                OptionType::Call,
-                Some(&slice.option_types),
-                r,
-                q,
-                t,
-                (c1, c2, c4),
-                None,
-                cos_cfg,
-                |u| {
-                    let (a_cir, b_cir) =
-                        model.riccati_ab_shifted_unchecked(u, Dual2::zero(), t, omega_base)?;
-                    let val = Cx::new(
-                        a_cir.re + b_cir.re * model.clock.v0,
-                        u * carry_t + a_cir.im + b_cir.im * model.clock.v0,
-                    )
-                    .exp();
-                    Ok((val.re, val.im))
-                },
-            )?
-            .prices,
-        );
-    }
-    Ok(all)
+    eval_slices_dual2(spot, slices, |spot, strikes, r, q, t, types| {
+        Ok(super::tclp_cir::cos_tclp_mixed(
+            model,
+            spot,
+            strikes,
+            r,
+            q,
+            t,
+            OptionType::Call,
+            Some(types),
+            cos_cfg,
+        )?
+        .prices)
+    })
 }
 
 fn eval_sato_slices_simd<L: LevyModel<f64>>(
@@ -757,47 +781,20 @@ fn eval_sato_slices_dual2<const P: usize, L: LevyModel<Dual2<P>>>(
     slices: &[OptionSurfaceSlice],
     cos_cfg: &MomentCertifiedCosConfig,
 ) -> Result<Vec<Dual2<P>>, TimeChangedSatoError> {
-    let spot_d = Dual2::from_value(spot);
-    let mut all = Vec::new();
-    for slice in slices {
-        let (r, q, t) = (
-            Dual2::from_value(slice.rate),
-            Dual2::from_value(slice.div_yield),
-            Dual2::from_value(slice.expiry),
-        );
-        model.validate_at_expiry(t)?;
-        let strikes: Vec<Dual2<P>> = slice
-            .strikes
-            .iter()
-            .map(|&k| Dual2::from_value(k))
-            .collect();
-        let (c1, c2, _, c4) = model.cumulants(r, q, t)?;
-        let s = model.time_scale(t);
-        let omega = -model.base.char_exponent_shifted(Dual2::zero(), s).0;
-        let drift = (r - q) * t + omega;
-        all.extend(
-            cos_price_strip_from_cf(
-                spot_d,
-                &strikes,
-                OptionType::Call,
-                Some(&slice.option_types),
-                r,
-                q,
-                t,
-                (c1, c2, c4),
-                None,
-                cos_cfg,
-                |u| {
-                    let (re_psi, im_psi) = model.base.char_exponent(s * u);
-                    let amp = re_psi.exp();
-                    let ph = im_psi + u * drift;
-                    Ok((amp * ph.cos(), amp * ph.sin()))
-                },
-            )?
-            .prices,
-        );
-    }
-    Ok(all)
+    eval_slices_dual2(spot, slices, |spot, strikes, r, q, t, types| {
+        Ok(super::nig_and_sato::cos_sato_mixed(
+            model,
+            spot,
+            strikes,
+            r,
+            q,
+            t,
+            OptionType::Call,
+            Some(types),
+            cos_cfg,
+        )?
+        .prices)
+    })
 }
 
 /// Apply independent box-sigmoid mapping over `N` coordinates.

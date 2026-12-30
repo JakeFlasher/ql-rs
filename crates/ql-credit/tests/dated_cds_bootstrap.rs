@@ -207,3 +207,172 @@ fn inverted_curve_with_two_positive_hazard_solutions_is_not_certified() {
     assert!(pv(0.) < 0. && pv(0.1) > 0. && pv(0.65) < 0.);
     assert!(bootstrap_dated_cds(&discount, 0.4, &[b]).is_err());
 }
+
+fn short_stub(days: i32, cash_days: i32) -> DatedCds {
+    use ql_time::{DayCounter, Schedule};
+    let d = Date::from_ymd(2026, 1, 1).unwrap();
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let s = Schedule {
+        dates: vec![d, d.add_days(days)].into(),
+        is_regular: vec![false].into(),
+        calendar: cal.clone(),
+        convention: Unadjusted,
+        end_of_month: false,
+    };
+    DatedCds::try_new_with_day_count(
+        &s,
+        &cal,
+        Unadjusted,
+        d,
+        d,
+        d.add_days(cash_days),
+        false,
+        false,
+        DayCounter::Act365Fixed,
+    )
+    .unwrap()
+}
+
+#[test]
+fn subnormal_par_spreads_bootstrap_and_reprice_on_short_stubs() {
+    let d = Date::from_ymd(2026, 1, 1).unwrap();
+    let discount = IsdaDiscount::Flat(FlatForwardCurve::new(d, 0.));
+    for rr in [0., 0.4] {
+        for n in [2, 30, 365] {
+            for q in [1e-310, 1e-321, f64::from_bits(1)] {
+                let b = DatedCdsBenchmark {
+                    cds: short_stub(n, 3),
+                    quote: ParSpread(q),
+                };
+                let fit = bootstrap_dated_cds(&discount, rr, &[b]).unwrap();
+                let want_h = q / (1. - rr);
+                assert_eq!(fit.implied_quotes[0], q);
+                close(fit.curve.hazard_rates[0] / want_h, 1., 1e-12);
+                let jac = fit.hazard_quote_jacobian.unwrap();
+                close(jac[(0, 0)], 1. / (1. - rr), 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn unit_discount_high_upfront_branch_and_infinite_hazard_limit() {
+    let d = Date::from_ymd(2026, 1, 1).unwrap();
+    let discount = IsdaDiscount::Flat(FlatForwardCurve::new(d, 0.));
+    let left = 366. / 365.;
+    let width = 5. - left;
+    for rr in [0.0_f64, 0.4] {
+        let loss = 1. - rr;
+        let h1 = -(1. - 0.1 / loss).ln();
+        let dx = 1. / (loss - 0.1);
+        let cross = -left * dx / width;
+        for u in [loss.next_down().next_down(), loss.next_down()] {
+            let bs = [
+                DatedCdsBenchmark {
+                    cds: short_stub(365, 3),
+                    quote: Upfront {
+                        coupon: 0.,
+                        fraction: 0.1,
+                    },
+                },
+                DatedCdsBenchmark {
+                    cds: short_stub(1825, 3),
+                    quote: Upfront {
+                        coupon: 0.,
+                        fraction: u,
+                    },
+                },
+            ];
+            let fit = bootstrap_dated_cds(&discount, rr, &bs).unwrap();
+            let want_h2 = (-((loss - u) / loss).ln() - left * h1) / width;
+            let want_diag = 1. / (width * (loss - u));
+            close(fit.curve.hazard_rates[1] / want_h2, 1., 1e-13);
+            let jac = fit.hazard_quote_jacobian.unwrap();
+            close(jac[(1, 1)] / want_diag, 1., 1e-12);
+            close(jac[(1, 0)] / cross, 1., 1e-12);
+        }
+        for bad_u in [loss, loss.next_up()] {
+            let b = DatedCdsBenchmark {
+                cds: short_stub(1825, 3),
+                quote: Upfront {
+                    coupon: 0.,
+                    fraction: bad_u,
+                },
+            };
+            assert!(bootstrap_dated_cds(&discount, rr, &[b]).is_err());
+        }
+    }
+}
+
+#[test]
+fn high_upfront_resolves_the_unrounded_gap_to_loss() {
+    let d = Date::from_ymd(2026, 1, 1).unwrap();
+    let discount = IsdaDiscount::Flat(FlatForwardCurve::new(d, 0.));
+    // Both pairs of binary64 inputs sum to exactly 1 − 2^−54. Rounding
+    // the loss first would double the gap for one pair and erase the other.
+    for (rr, fraction) in [(0.2, 0.8_f64.next_down()), (0.3, 0.7)] {
+        let b = DatedCdsBenchmark {
+            cds: short_stub(365, 3),
+            quote: Upfront {
+                coupon: 0.,
+                fraction,
+            },
+        };
+        let fit = bootstrap_dated_cds(&discount, rr, &[b]).unwrap();
+        let gap = 2_f64.powi(-54);
+        close(fit.curve.hazard_rates[0], -(gap / (1. - rr)).ln(), 1e-13);
+        close(fit.hazard_quote_jacobian.unwrap()[(0, 0)] * gap, 1., 1e-13);
+        assert_eq!(fit.implied_quotes, [fraction]);
+    }
+}
+
+#[test]
+fn zero_hazard_boundary_matches_rounded_native_quote() {
+    use ql_credit::{ProtectionSide, SurvivalProbabilityCurve, price_dated_isda_cds};
+    let (d, _, mut strip) = contracts(0);
+    let discount = IsdaDiscount::Flat(FlatForwardCurve::new(d, -0.03));
+    strip[0].quote = ParSpread(0.009);
+    let first = bootstrap_dated_cds(&discount, 0.4, &strip[..1]).unwrap();
+    let curve = SurvivalProbabilityCurve::new(
+        d,
+        vec![first.curve.pillar_times[0], 1039. / 365.],
+        vec![first.curve.hazard_rates[0], 0.],
+    );
+    for coupon in [None, Some(0.01)] {
+        let quote = price_dated_isda_cds(
+            &strip[1].cds,
+            ProtectionSide::Buyer,
+            1.,
+            coupon.unwrap_or(0.),
+            0.,
+            0.4,
+            &discount,
+            &curve,
+        )
+        .unwrap();
+        let target = if coupon.is_none() {
+            quote.fair_spread.unwrap()
+        } else {
+            quote.fair_upfront.unwrap()
+        };
+        let make = |v| match coupon {
+            None => ParSpread(v),
+            Some(c) => Upfront {
+                coupon: c,
+                fraction: v,
+            },
+        };
+        strip[1].quote = make(target);
+        let at_zero = bootstrap_dated_cds(&discount, 0.4, &strip[..2]).unwrap();
+        assert_eq!(at_zero.curve.hazard_rates[1], 0.);
+        assert!(at_zero.hazard_quote_jacobian.is_none());
+
+        strip[1].quote = make(target.next_down());
+        assert!(bootstrap_dated_cds(&discount, 0.4, &strip[..2]).is_err());
+
+        strip[1].quote = make(target.next_up());
+        let above = bootstrap_dated_cds(&discount, 0.4, &strip[..2]).unwrap();
+        assert!(above.curve.hazard_rates[1] > 0.);
+        assert!(above.hazard_quote_jacobian.is_some());
+    }
+}

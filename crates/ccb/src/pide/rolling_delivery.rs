@@ -5,7 +5,10 @@ use crate::contract::MissingObservationPolicy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CbRollingSubgrid {
+    /// Apply the contractual strict or inclusive comparison at each node.
     HardNodes,
+    /// Integrate distinct continuation traces inside a symmetric control
+    /// cell. Barriers and their tangents move with the owner multiplier.
     CellAverage,
 }
 #[derive(Clone)]
@@ -22,6 +25,8 @@ pub enum CbRollingDeliveryRiskParameter {
     PendingRecovery,
     LiquidityOas,
     PendingBorrow,
+    /// Absolute future multiplier in triggered call, put, reset order.
+    /// The observed historical sequence is not rebuilt when this moves.
     OwnerThresholdMultiplier(usize),
 }
 pub struct CbRollingDeliveryTangentRequest<'a> {
@@ -55,6 +60,36 @@ pub(super) struct HistoryDfa {
     pub(super) initial: usize,
 }
 impl TriggerLayer {
+    /// The first close after a waiver starts a new history even if the
+    /// entire waiver fell between exchange sessions.
+    pub(super) fn history_start(
+        &self,
+        contract: &ResolvedConvertibleBond,
+        date: Date,
+        old: usize,
+    ) -> usize {
+        if old == 0 || self.waivers.is_empty() {
+            return old;
+        }
+        let previous = contract.previous_close_or_valuation(date);
+        if self
+            .waivers
+            .iter()
+            .any(|&(start, end)| start <= date && end >= previous)
+        {
+            0
+        } else {
+            old
+        }
+    }
+
+    pub(super) fn observes(&self, date: Date) -> bool {
+        date >= self.start
+            && date <= self.end
+            && self.protection.is_none_or(|p| date > p)
+            && !self.waivers.iter().any(|(a, b)| date >= *a && date <= *b)
+    }
+
     pub(super) fn transition(&self, state: usize, bit: bool) -> usize {
         self.quotient.as_ref().map_or_else(
             || self.space.transition(state, bit),
@@ -162,6 +197,14 @@ impl HistoryDfa {
         if let Some(counter) = counter {
             if counter.rule != rule
                 || counter.window_qualifying_mask.len() != counter.window_observations
+                || counter.window_observations > n
+                || counter.qualifying_days
+                    != counter
+                        .window_qualifying_mask
+                        .iter()
+                        .filter(|&&b| b == 3)
+                        .count()
+                || counter.active != (counter.qualifying_days >= m)
             {
                 return Err(invalid("rolling exact history provenance missing"));
             }
@@ -305,7 +348,54 @@ pub(super) fn legal(
     Ok(out)
 }
 
+// The last rollback is conditional on the observed quote. Sample each
+// available claim before applying the nonlinear exercise decision. Keep the
+// legal-state rows intact so same-close resets can still select their owner.
+#[derive(Clone, Copy)]
+pub(super) struct ValuationQuote<'a> {
+    eb: &'a EbContext<'a>,
+    pub(super) spot: JumpJet,
+    offset: usize,
+}
+
+impl<'a> ValuationQuote<'a> {
+    pub(super) fn new(eb: &'a EbContext<'a>, spot: f64, level: usize) -> Self {
+        Self {
+            eb,
+            spot: eb.seed(spot, EbTwoNameRiskParameter::Spot),
+            offset: level * eb.dimensions(),
+        }
+    }
+
+    pub(super) fn project(self, row: &mut [JumpJet]) -> Result<(), CbPricingError> {
+        let v = self.eb.interpolate(&row[self.offset..], 0, self.spot)?;
+        row.fill(v);
+        Ok(())
+    }
+
+    pub(super) fn project_grid(
+        self,
+        values: &mut [Vec<JumpJet>],
+        cash: &mut [Vec<JumpJet>],
+    ) -> Result<(), CbPricingError> {
+        for row in values.iter_mut().chain(cash) {
+            self.project(row)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn immediate(
+        self,
+        shares: JumpJet,
+        cash: JumpJet,
+        n: usize,
+    ) -> (Vec<JumpJet>, Vec<JumpJet>) {
+        (vec![self.spot * shares + cash; n], vec![cash; n])
+    }
+}
+
 pub(super) struct RollingContext<'a> {
+    pub(super) input_spot: f64,
     pub(super) eb: EbContext<'a>,
     pub(super) config: &'a CbRollingDeliveryPideConfig,
     pub(super) risk: &'a [CbRollingDeliveryRiskParameter],
@@ -324,9 +414,10 @@ impl RollingContext<'_> {
     }
     pub(super) fn status(&self, date: Date) -> crate::state::ObservationStatus {
         self.sessions
-            .iter()
-            .find(|s| s.date == date)
-            .map_or(crate::state::ObservationStatus::Traded, |s| s.status)
+            .binary_search_by_key(&date, |s| s.date)
+            .map_or(crate::state::ObservationStatus::Traded, |i| {
+                self.sessions[i].status
+            })
     }
     pub(super) fn barrier(&self, index: usize, rule: TriggerRule, strike: f64) -> JumpJet {
         JumpJet {
@@ -351,36 +442,21 @@ impl RollingContext<'_> {
         mask: usize,
         history: usize,
         date: Date,
-        spot: f64,
+        spot: [JumpJet; 2],
         strike: f64,
         notice: Option<&NoticeClaim>,
-        observation: Option<(usize, bool)>,
+        side: Option<(usize, bool)>,
     ) -> Result<usize, CbPricingError> {
-        let mut observed = history;
-        if date != e.contract.valuation_date && e.contract.calendar.is_business_day(date)? {
-            for (owner, t) in e.legal.triggers.iter().enumerate() {
-                let old = history / t.stride % t.space.state_count;
-                let new = if t.waivers.iter().any(|(a, b)| date >= *a && date <= *b) {
-                    0
-                } else if date >= t.start && date <= t.end && t.protection.is_none_or(|p| date > p)
-                {
-                    t.quotient.as_ref().unwrap().observation(
-                        old,
-                        observation
-                            .filter(|(index, _)| *index == owner)
-                            .map_or_else(
-                                || self.rule(owner, t.space.rule).qualifies(spot, strike),
-                                |(_, bit)| bit,
-                            ),
-                        self.status(date),
-                        t.space.rule.missing_policy,
-                    )?
-                } else {
-                    old
-                };
-                observed = observed - old * t.stride + new * t.stride;
-            }
-        }
+        let observed = self.eb.observed_history(
+            e.contract,
+            &e.legal,
+            history,
+            date,
+            spot,
+            self.status(date),
+            side,
+            |owner, rule| self.barrier(owner, rule, strike),
+        )?;
         let mut next = mask;
         if self.clauses && (notice.is_none() || e.clauses.resets_during_notice) {
             for event in e.contract.events_on(date) {
@@ -388,7 +464,13 @@ impl RollingContext<'_> {
                     trigger: Some(rule),
                     ..
                 } = &event.kind
-                    && e.active(observed, event, Some(rule), spot, strike)?
+                    && e.active(
+                        observed,
+                        event,
+                        Some(rule),
+                        spot[0].val.midpoint(spot[1].val),
+                        strike,
+                    )?
                 {
                     let k = e
                         .resets
@@ -401,47 +483,16 @@ impl RollingContext<'_> {
         }
         Ok(next * e.legal.count + observed)
     }
-    pub(super) fn integral(
-        &self,
-        values: &[JumpJet],
-        state: usize,
-        a: JumpJet,
-        b: JumpJet,
-    ) -> JumpJet {
-        let n = self.eb.spots.len();
-        let mut cuts = vec![a];
-        cuts.extend(
-            self.eb
-                .spots
-                .iter()
-                .filter(|s| **s > a.val && **s < b.val)
-                .map(|s| jc(*s)),
-        );
-        cuts.push(b);
-        let mut result = jc(0.0);
-        for w in cuts.windows(2) {
-            let mid = 0.5 * (w[0].val + w[1].val);
-            let hi = self.eb.spots.partition_point(|s| *s < mid).clamp(1, n - 1);
-            let lo = hi - 1;
-            let slope = (values[state * n + hi] - values[state * n + lo])
-                / (self.eb.spots[hi] - self.eb.spots[lo]);
-            let left = w[0] - self.eb.spots[lo];
-            let right = w[1] - self.eb.spots[lo];
-            result += values[state * n + lo] * (w[1] - w[0])
-                + slope * (right * right - left * left) * 0.5;
-        }
-        result
-    }
+
     fn project(
         &self,
         e: &DeliveryEngine<'_>,
         old: &DeliveryGrid,
         date: Date,
         notice: Option<&NoticeClaim>,
+        side: Option<(usize, bool)>,
     ) -> Result<DeliveryGrid, CbPricingError> {
         let n = self.eb.spots.len();
-        let mut values = old.0.clone();
-        let mut cash = old.1.clone();
         let traded =
             date != e.contract.valuation_date && e.contract.calendar.is_business_day(date)?;
         let reset_event = e
@@ -452,8 +503,13 @@ impl RollingContext<'_> {
         if !traded && !reset_event {
             return Ok(old.clone());
         }
+        let (mut values, mut cash) = old.clone();
+        let mut projection = HistoryProjection {
+            side,
+            ..Default::default()
+        };
         for mask in 0..e.variants.len() {
-            let strike = e.terms(mask, date, TermsStage::CloseObservation, notice).0;
+            let strike = e.terms(mask, date, TermsStage::CloseObservation, notice)?.0;
             let barriers: Vec<_> = e
                 .legal
                 .triggers
@@ -467,161 +523,288 @@ impl RollingContext<'_> {
                             crate::state::ObservationStatus::Traded
                                 | crate::state::ObservationStatus::LimitHit
                         )
-                        && date >= t.start
-                        && date <= t.end
-                        && t.protection.is_none_or(|p| date > p)
-                        && !t.waivers.iter().any(|(a, b)| date >= *a && date <= *b)
+                        && t.observes(date)
                 })
-                .map(|(i, t)| (i, self.barrier(i, t.space.rule, strike)))
+                .map(|(i, t)| {
+                    (
+                        self.rule(i, t.space.rule).threshold,
+                        self.barrier(i, t.space.rule, strike),
+                    )
+                })
                 .collect();
             for history in 0..e.legal.count {
                 let row = mask * e.legal.count + history;
                 for i in 0..4 * n {
-                    let state = i / n;
-                    let j = i % n;
-                    let spot = if state < 2 { self.eb.spots[j] } else { 0.0 };
-                    if self.config.subgrid == CbRollingSubgrid::HardNodes
-                        || j == 0
-                        || state >= 2
-                        || j + 1 == n
-                        || !traded
-                    {
-                        let mut query = spot;
-                        for (_, b) in &barriers {
-                            if (spot - b.val).abs() < 1e-12 * (1.0 + spot) {
-                                self.eb.mark(*b);
-                                if self.eb.left.get() {
-                                    query = spot - 1e-10 * (1.0 + spot);
-                                }
-                            }
-                        }
-                        let dest =
-                            self.destination(e, mask, history, date, query, strike, notice, None)?;
-                        values[row][i] = old.0[dest][i];
-                        cash[row][i] = old.1[dest][i];
-                        continue;
-                    }
-                    // Symmetric control cells have exact nodal first moments.
-                    let half = 0.5
-                        * (self.eb.spots[j] - self.eb.spots[j - 1])
-                            .min(self.eb.spots[j + 1] - self.eb.spots[j]);
-                    let a = spot - half;
-                    let b = spot + half;
-                    let mut cuts = vec![jc(a), jc(b)];
-                    for (_, barrier) in &barriers {
-                        if barrier.val > a && barrier.val < b {
-                            cuts.push(jc(barrier.val));
-                        }
-                    }
-                    cuts.sort_by(|a, b| a.val.total_cmp(&b.val));
-                    cuts.dedup_by(|a, b| a.val == b.val);
-                    let boundary_tie = barriers.iter().any(|(_, barrier)| {
-                        let tolerance = 1e-12 * (1.0 + barrier.val.abs());
-                        (barrier.val - a).abs() <= tolerance
-                            || (barrier.val - b).abs() <= tolerance
-                            || (barrier.val - spot).abs() <= tolerance
-                    });
-                    if cuts.len() == 2 && !boundary_tie {
-                        let mid = (cuts[0] + cuts[1]) * 0.5;
-                        let destination = self
-                            .destination(e, mask, history, date, mid.val, strike, notice, None)?;
-                        values[row][i] = old.0[destination][i];
-                        cash[row][i] = old.1[destination][i];
-                        continue;
-                    }
-                    let mut v = jc(0.0);
-                    let mut c = jc(0.0);
-                    let mut mass = 0.0;
-                    for w in cuts.windows(2) {
-                        mass += (w[1].val - w[0].val) / (b - a);
-                        let mid = (w[0].val + w[1].val) * 0.5;
-                        let dest =
-                            self.destination(e, mask, history, date, mid, strike, notice, None)?;
-                        v += self.integral(&old.0[dest], state, w[0], w[1]) / (b - a);
-                        c += self.integral(&old.1[dest], state, w[0], w[1]) / (b - a);
-                    }
-                    // Leibniz boundary terms use the left-minus-right value,
-                    // not a digital probability derivative. At coincident owners
-                    // and cell edges, compare the two directional partitions.
-                    for &(owner, barrier) in &barriers {
-                        let tol = 1e-12 * (1.0 + barrier.val.abs());
-                        if barrier.val < a - tol || barrier.val > b + tol {
-                            continue;
-                        }
-                        let at_left = (barrier.val - a).abs() <= tol;
-                        let at_right = (barrier.val - b).abs() <= tol;
-                        let coincident = barriers.iter().any(|(other, x)| {
-                            *other != owner && (x.val - barrier.val).abs() <= tol
-                        });
-                        if at_left || at_right || coincident {
-                            self.eb.mark(barrier);
-                        }
-                        if at_left && self.eb.left.get() || at_right && !self.eb.left.get() {
-                            continue;
-                        }
-                        let gap = barriers
-                            .iter()
-                            .map(|(_, x)| (x.val - barrier.val).abs())
-                            .filter(|gap| *gap > tol)
-                            .fold(1e-8 * (1.0 + barrier.val.abs()), f64::min)
-                            * 0.25;
-                        let query = barrier.val + if self.eb.left.get() { -gap } else { gap };
-                        let left_bit = matches!(
-                            e.legal.triggers[owner].space.rule.direction,
-                            crate::contract::TriggerDirection::AtMost
-                                | crate::contract::TriggerDirection::Less
-                        );
-                        let left = self.destination(
-                            e,
-                            mask,
-                            history,
-                            date,
-                            query,
-                            strike,
-                            notice,
-                            Some((owner, left_bit)),
-                        )?;
-                        let right = self.destination(
-                            e,
-                            mask,
-                            history,
-                            date,
-                            query,
-                            strike,
-                            notice,
-                            Some((owner, !left_bit)),
-                        )?;
-                        let x = jc(barrier.val.clamp(a, b));
-                        let dv = (self.eb.interpolate(&old.0[left], state, x)?.val
-                            - self.eb.interpolate(&old.0[right], state, x)?.val)
-                            / (b - a);
-                        let dc = (self.eb.interpolate(&old.1[left], state, x)?.val
-                            - self.eb.interpolate(&old.1[right], state, x)?.val)
-                            / (b - a);
-                        for lane in 0..self.risk.len() {
-                            v.d[lane] += barrier.d[lane] * dv;
-                            c.d[lane] += barrier.d[lane] * dc;
-                        }
-                    }
-                    let error = (mass - 1.0).abs();
-                    if error > 1e-14 {
-                        return Err(invalid("rolling projection mass invariant"));
-                    }
-                    self.mass_error.set(self.mass_error.get().max(error));
-                    values[row][i] = v;
-                    cash[row][i] = c;
+                    (values[row][i], cash[row][i]) = projection.cell(
+                        &self.eb,
+                        old,
+                        i,
+                        &barriers,
+                        strike,
+                        self.config.subgrid == CbRollingSubgrid::CellAverage,
+                        |piece| {
+                            self.destination(e, mask, history, date, piece, strike, notice, side)
+                        },
+                    )?;
                 }
             }
         }
+        self.mass_error
+            .set(self.mass_error.get().max(projection.mass_error));
         Ok((values, cash))
     }
 }
-impl DeliveryTransport for RollingContext<'_> {
+
+impl EbContext<'_> {
+    /// None selects the contractual value. Some((lane, left)) compares
+    /// exact ties after an infinitesimal negative or positive lane bump.
+    pub(super) fn compare(
+        &self,
+        a: JumpJet,
+        b: JumpJet,
+        side: Option<(usize, bool)>,
+    ) -> std::cmp::Ordering {
+        let primal = a.val.partial_cmp(&b.val).unwrap();
+        let Some((j, left)) = side.filter(|_| primal.is_eq()) else {
+            return primal;
+        };
+        let direction = a.d[j].partial_cmp(&b.d[j]).unwrap();
+        if !direction.is_eq() {
+            self.mark(a - b);
+        }
+        if left { direction.reverse() } else { direction }
+    }
+
+    /// The endpoints are ordered and every relevant barrier is a cut.
+    /// No representable midpoint is needed, even one ULP from the next cut.
+    pub(super) fn compare_piece(
+        &self,
+        piece: [JumpJet; 2],
+        barrier: JumpJet,
+        side: Option<(usize, bool)>,
+    ) -> std::cmp::Ordering {
+        self.compare(piece[0], barrier, side)
+            .then_with(|| self.compare(piece[1], barrier, side))
+    }
+
+    pub(super) fn qualifies(
+        &self,
+        piece: [JumpJet; 2],
+        barrier: JumpJet,
+        direction: crate::contract::TriggerDirection,
+        side: Option<(usize, bool)>,
+    ) -> bool {
+        use crate::contract::TriggerDirection::*;
+        let order = self.compare_piece(piece, barrier, side);
+        match direction {
+            AtLeast => order.is_ge(),
+            Greater => order.is_gt(),
+            AtMost => order.is_le(),
+            Less => order.is_lt(),
+        }
+    }
+
+    /// Integrate the linear interpolant with a normalized cell weight.
+    /// Work in local coordinates so that neither price*width nor width²
+    /// is needed. A moving, zero-width interval can carry a tangent.
+    pub(super) fn cell_integral(
+        &self,
+        values: &[JumpJet],
+        state: usize,
+        mut left: JumpJet,
+        b: JumpJet,
+        width: f64,
+    ) -> JumpJet {
+        let spots = &self.spots;
+        let n = spots.len();
+        let row = &values[state * n..(state + 1) * n];
+        let first = spots.partition_point(|s| *s <= left.val).clamp(1, n - 1);
+        let mut result = jc(0.0);
+        for hi in first..n {
+            let lo = hi - 1;
+            let right = if spots[hi] < b.val { jc(spots[hi]) } else { b };
+            let step = spots[hi] - spots[lo];
+            let u = (left - spots[lo]) / step;
+            let v = (right - spots[lo]) / step;
+            let mid = row[lo] + (row[hi] - row[lo]) * ((u + v) * 0.5);
+            result += mid * ((right - left) / width);
+            if right.val == b.val {
+                break;
+            }
+            left = right;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn observed_history(
+        &self,
+        contract: &ResolvedConvertibleBond,
+        legal: &LegalLayers,
+        history: usize,
+        date: Date,
+        piece: [JumpJet; 2],
+        status: crate::state::ObservationStatus,
+        side: Option<(usize, bool)>,
+        mut barrier: impl FnMut(usize, TriggerRule) -> JumpJet,
+    ) -> Result<usize, CbPricingError> {
+        if date == contract.valuation_date || !contract.calendar.is_business_day(date)? {
+            return Ok(history);
+        }
+        let mut observed = history;
+        for (owner, t) in legal.triggers.iter().enumerate() {
+            let old = history / t.stride % t.space.state_count;
+            let seed = t.history_start(contract, date, old);
+            let new = if t.observes(date) {
+                let rule = t.space.rule;
+                let b = barrier(owner, rule);
+                if !b.val.is_finite() || b.d.iter().any(|d| !d.is_finite()) {
+                    return Err(invalid("unrepresentable rolling barrier"));
+                }
+                let bit = self.qualifies(piece, b, rule.direction, side);
+                if let Some(q) = &t.quotient {
+                    q.observation(seed, bit, status, rule.missing_policy)?
+                } else {
+                    t.transition(seed, bit)
+                }
+            } else {
+                seed
+            };
+            observed = observed - old * t.stride + new * t.stride;
+        }
+        Ok(observed)
+    }
+}
+
+/// Reprice only the directions which can change a cell partition.
+#[derive(Clone, Copy, Default)]
+pub(super) struct HistoryProjection {
+    pub(super) side: Option<(usize, bool)>,
+    pub(super) knots: [bool; 32],
+    pub(super) mass_error: f64,
+}
+
+impl HistoryProjection {
+    pub(super) fn mark(&mut self, eb: &EbContext<'_>, cut: JumpJet) {
+        eb.mark(cut);
+        for (flag, d) in self.knots.iter_mut().zip(cut.d) {
+            *flag |= d != 0.0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cell(
+        &mut self,
+        eb: &EbContext<'_>,
+        old: &DeliveryGrid,
+        i: usize,
+        barriers: &[(f64, JumpJet)],
+        strike: f64,
+        average: bool,
+        route: impl Fn([JumpJet; 2]) -> Result<usize, CbPricingError>,
+    ) -> Result<(JumpJet, JumpJet), CbPricingError> {
+        let n = eb.spots.len();
+        let state = i / n;
+        let j = i % n;
+        let spot = if state < 2 { eb.spots[j] } else { 0.0 };
+        let side = self.side;
+        if !average || j == 0 || state >= 2 || j + 1 == n || barriers.is_empty() {
+            for &(_, barrier) in barriers {
+                if spot == barrier.val {
+                    self.mark(eb, barrier);
+                }
+            }
+            let dest = route([jc(spot); 2])?;
+            return Ok((old.0[dest][i], old.1[dest][i]));
+        }
+        let half = 0.5 * (spot - eb.spots[j - 1]).min(eb.spots[j + 1] - spot);
+        // Recognize a boundary quoted directly in multiplier
+        // units, even if multiplying back rounds off the edge.
+        let edge = |x: f64| {
+            let ratio = x / strike;
+            jc(barriers
+                .iter()
+                .find(|(alpha, _)| *alpha == ratio)
+                .map_or(x, |(_, b)| b.val))
+        };
+        let a = edge(spot - half);
+        let b = edge(spot + half);
+        let width = b.val - a.val;
+        if a.val >= spot || b.val <= spot {
+            return Err(invalid("unrepresentable rolling control cell"));
+        }
+        let mut cuts = vec![a, b];
+        for &(_, barrier) in barriers {
+            if barrier.val == a.val || barrier.val == b.val {
+                self.mark(eb, barrier);
+            }
+            if eb.compare(barrier, a, side).is_gt() && eb.compare(barrier, b, side).is_lt() {
+                cuts.push(barrier);
+            }
+        }
+        cuts.sort_by(|a, b| eb.compare(*a, *b, side));
+        cuts.dedup_by(|a, b| {
+            if a.val == b.val {
+                self.mark(eb, *a - *b);
+            }
+            eb.compare(*a, *b, side).is_eq()
+        });
+        let dest = route([cuts[0], cuts[1]])?;
+        let mut uniform = true;
+        let mut value = jc(0.0);
+        let mut floor = jc(0.0);
+        let mut mass = 0.0;
+        for (k, pair) in cuts.windows(2).enumerate() {
+            let next = if k == 0 {
+                dest
+            } else {
+                route([pair[0], pair[1]])?
+            };
+            // No smoothing when both sides carry the same linear
+            // traces, even if an inactive clause changed history.
+            uniform &= next == dest
+                || (i - 1..=i + 1).all(|p| {
+                    old.0[next][p].val == old.0[dest][p].val
+                        && old.1[next][p].val == old.1[dest][p].val
+                });
+            if uniform && k + 2 == cuts.len() {
+                return Ok((old.0[dest][i], old.1[dest][i]));
+            }
+            mass += (pair[1].val - pair[0].val) / width;
+            // Moving endpoints supply the Leibniz terms, including
+            // intervals with zero width on the nominal path.
+            value += eb.cell_integral(&old.0[next], state, pair[0], pair[1], width);
+            floor += eb.cell_integral(&old.1[next], state, pair[0], pair[1], width);
+        }
+        let error = (mass - 1.0).abs();
+        if error > 1e-14 {
+            return Err(invalid("rolling projection mass invariant"));
+        }
+
+        self.mass_error = self.mass_error.max(error);
+        Ok((value, floor))
+    }
+}
+
+// A legal observation can change discontinuously in just one lane.
+// Reprice only the flagged owner without switching unrelated histories.
+struct RollingPath<'r, 'a> {
+    context: &'r RollingContext<'a>,
+    side: Option<(usize, bool)>,
+}
+impl DeliveryTransport for RollingPath<'_, '_> {
+    fn valuation_quote(&self) -> Option<ValuationQuote<'_>> {
+        Some(ValuationQuote::new(
+            &self.context.eb,
+            self.context.input_spot,
+            0,
+        ))
+    }
     fn conversion_enabled(&self) -> bool {
-        self.conversion
+        self.context.conversion
     }
     fn clauses_enabled(&self) -> bool {
-        self.clauses
+        self.context.clauses
     }
     fn chronological_reset_layers(&self) -> bool {
         true
@@ -640,25 +823,25 @@ impl DeliveryTransport for RollingContext<'_> {
         date: Date,
         notice: Option<&NoticeClaim>,
     ) -> Result<Option<DeliveryGrid>, CbPricingError> {
-        Ok(Some(self.project(e, old, date, notice)?))
+        Ok(Some(self.context.project(e, old, date, notice, self.side)?))
     }
     fn reverse_exercise_tie(&self, a: JumpJet, ab: JumpJet, b: JumpJet, bb: JumpJet) -> bool {
-        self.eb.reverse_exercise_tie(a, ab, b, bb)
+        self.context.eb.reverse_exercise_tie(a, ab, b, bb)
     }
     fn dimensions(&self) -> usize {
-        self.eb.dimensions()
+        self.context.eb.dimensions()
     }
     fn primary_spot(&self, i: usize) -> f64 {
-        self.eb.primary_spot(i)
+        self.context.eb.primary_spot(i)
     }
     fn reserve(&self, s: usize, n: usize) -> Result<(), CbPricingError> {
-        self.eb.reserve(s, n)
+        self.context.eb.reserve(s, n)
     }
     fn append_times(&self, d: Date, t: f64, times: &mut Vec<f64>) {
-        self.eb.append_times(d, t, times)
+        self.context.eb.append_times(d, t, times)
     }
     fn has_election(&self, d: Date) -> bool {
-        self.eb.has_election(d)
+        self.context.eb.has_election(d)
     }
     fn secondary_actions(&self, _: Date) -> Vec<&CorporateAction> {
         vec![]
@@ -670,7 +853,7 @@ impl DeliveryTransport for RollingContext<'_> {
         a: &CorporateAction,
         axis: usize,
     ) -> Result<JumpJet, CbPricingError> {
-        self.eb.action_value(v, i, a, axis)
+        self.context.eb.action_value(v, i, a, axis)
     }
     fn election(
         &self,
@@ -678,7 +861,7 @@ impl DeliveryTransport for RollingContext<'_> {
         d: Date,
         t: (f64, f64),
     ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
-        self.eb.election(e, d, t)
+        self.context.eb.election(e, d, t)
     }
     fn transport(
         &self,
@@ -691,7 +874,7 @@ impl DeliveryTransport for RollingContext<'_> {
         pending: Option<usize>,
         oas: bool,
     ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
-        self.eb.transport(m, v, b, l, r, p, pending, oas)
+        self.context.eb.transport(m, v, b, l, r, p, pending, oas)
     }
     fn transport_live(
         &self,
@@ -704,13 +887,13 @@ impl DeliveryTransport for RollingContext<'_> {
         p: f64,
         ratio: f64,
     ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
-        self.eb.transport_live(e, row, v, b, l, r, p, ratio)
+        self.context.eb.transport_live(e, row, v, b, l, r, p, ratio)
     }
     fn begin_rollback(&self) {
-        self.eb.begin_rollback()
+        self.context.eb.begin_rollback()
     }
     fn transport_steps(&self) -> usize {
-        self.eb.steps.get()
+        self.context.eb.steps.get()
     }
 }
 
@@ -768,7 +951,6 @@ pub fn price_cb_rolling_window_jump_delivery_with_sessions_and_tangents(
         None,
         (true, true),
         None,
-        None,
     )
 }
 
@@ -779,7 +961,6 @@ pub(crate) fn validate_rolling_sessions(
     for (i, s) in sessions.iter().enumerate() {
         if s.date <= c.valuation_date
             || s.date > c.spec.spec.maturity_date
-            || sessions[..i].iter().any(|old| old.date == s.date)
             || i > 0 && s.date <= sessions[i - 1].date
             || !c.calendar.is_business_day(s.date)?
         {
@@ -789,6 +970,29 @@ pub(crate) fn validate_rolling_sessions(
         }
     }
     Ok(())
+}
+
+/// The public solve and its frozen calibration grid must agree at
+/// every barrier. Leave the zero state outside the positive grid.
+pub(crate) fn rolling_spot_grid(
+    config: &CbRollingDeliveryPideConfig,
+) -> Result<Vec<f64>, CbPricingError> {
+    let (lo, hi) = config.positive_spot_bounds;
+    let n = config.pide.afv.spot_nodes;
+    if n < 3 || !positive(lo) || !positive(hi) || lo >= hi {
+        return Err(invalid("invalid rolling physical geometry"));
+    }
+    let mut spots = Vec::new();
+    spots
+        .try_reserve_exact(n.checked_add(1).ok_or_else(|| limit("rolling grid size"))?)
+        .map_err(|_| limit("rolling grid allocation"))?;
+    spots.push(0.0);
+    spots.extend((0..n - 1).map(|i| lo + (hi - lo) * (i as f64 / (n - 1) as f64)));
+    spots.push(hi);
+    if spots.windows(2).any(|s| s[0] >= s[1]) {
+        return Err(invalid("rolling spot grid has coincident nodes"));
+    }
+    Ok(spots)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -806,16 +1010,12 @@ pub(crate) fn rolling_price(
     geometry: Option<&EbPanelGeometry>,
     features: (bool, bool),
     anchor: Option<EbTwoNameAnchor>,
-    work: Option<&mut [usize; 2]>,
 ) -> Result<CbRollingDeliveryPideReport, CbPricingError> {
     validate_rolling_sessions(contract, sessions)?;
     let (lo, hi) = config.positive_spot_bounds;
     let cfg = &config.pide;
-    if !positive(lo)
-        || !positive(hi)
-        || lo >= hi
-        || !nonnegative(config.volatility_cap)
-        || cfg.afv.spot_nodes < 3
+    if !nonnegative(config.volatility_cap)
+        || !nonnegative(cfg.diagnostics.convergence_tolerance)
         || cfg.afv.time_steps == 0
         || cfg.afv.smoothing_width != 0.0
         || cfg.afv.future_trigger_mode != crate::state::FutureTriggerMode::ExactDiscreteState
@@ -825,12 +1025,21 @@ pub(crate) fn rolling_price(
             .iter()
             .enumerate()
             .any(|(i, p)| risk.parameters[..i].contains(p))
-        || market.spot < 0.0
+        || !nonnegative(market.spot)
         || market.spot > hi
         || market.spot > 0.0 && market.spot < lo
     {
         return Err(invalid(
             "rolling solver requires exact histories, hard exercise, finite physical bounds and unique lanes",
+        ));
+    }
+    if anchor.is_some()
+        && (cfg.afv.jdcev.is_some()
+            || cfg.afv.use_volatility_smile
+            || market.cross_currency.is_some())
+    {
+        return Err(CbPricingError::UnsupportedClause(
+            "rolling anchors require flat single-currency dynamics".into(),
         ));
     }
     let input_spot = market.spot;
@@ -1005,14 +1214,12 @@ pub(crate) fn rolling_price(
         max_transport_work: cfg.max_jump_work,
         ..Default::default()
     };
-    let spots: Vec<_> = std::iter::once(0.0)
-        .chain(
-            (0..cfg.afv.spot_nodes)
-                .map(|i| lo + (hi - lo) * (i as f64 / (cfg.afv.spot_nodes - 1) as f64)),
-        )
-        .collect();
-    let spots = geometry.map_or(spots, |g| g.spots.clone());
+    let spots = match geometry {
+        Some(g) => g.spots.clone(),
+        None => rolling_spot_grid(config)?,
+    };
     let context = RollingContext {
+        input_spot,
         config,
         risk: risk.parameters,
         thresholds,
@@ -1021,7 +1228,7 @@ pub(crate) fn rolling_price(
         clauses: features.1,
         mass_error: Default::default(),
         eb: EbContext {
-            contract,
+            contract: Some(contract),
             market,
             model: &model,
             policy: &pending,
@@ -1060,137 +1267,160 @@ pub(crate) fn rolling_price(
             cohorts: Default::default(),
         },
     };
-    let solve = || {
-        if let Some(anchor) = anchor {
-            return rolling_anchor(&context, anchor, &law);
-        }
-        delivery_engine_full(
-            contract,
-            market,
-            jumps,
-            cfg,
-            delivery,
-            clauses,
-            &[],
-            spreads,
-            geometry.map(|g| &g.jumps),
-            Some(&context),
-        )
+    let eb = &context.eb;
+    let root = eb.seed(input_spot, EbTwoNameRiskParameter::Spot);
+    let run = |side| {
+        let result = if let Some(anchor) = anchor {
+            charge_pide_work(1, 0)?;
+            rolling_anchor(&context, anchor, &law)?
+        } else {
+            delivery_engine_full(
+                contract,
+                market,
+                jumps,
+                cfg,
+                delivery,
+                clauses,
+                &[],
+                spreads,
+                geometry.map(|g| &g.jumps),
+                Some(&RollingPath {
+                    context: &context,
+                    side,
+                }),
+            )?
+        };
+        let (price, cash) = if result.value.len() == 1 {
+            (result.value[0], result.cash[0])
+        } else {
+            (
+                eb.interpolate(&result.value, 0, root)?,
+                eb.interpolate(&result.cash, 0, root)?,
+            )
+        };
+        Ok::<_, CbPricingError>((result, price, cash))
     };
-    let rollbacks = std::cell::Cell::new(0usize);
-    let run = || -> Result<DeliveryEngineResult, CbPricingError> {
-        rollbacks.set(
-            rollbacks
-                .get()
-                .checked_add(1)
-                .ok_or_else(|| limit("rolling rollback count overflow"))?,
-        );
-        let r = solve()?;
-        rollbacks.set(
-            rollbacks
-                .get()
-                .checked_add(r.rollbacks.saturating_sub(1))
-                .ok_or_else(|| limit("rolling rollback count overflow"))?,
-        );
-        Ok(r)
+    let (result, mut price, mut cash) = run(None)?;
+    let mut unavailable = [false; 32];
+    let ties = eb.exercise_ties.get();
+    let kinks = eb.kinks.get();
+    // Allow roundoff between equivalent stencil evaluations, while
+    // retaining small economic jumps in either price or cash.
+    let changed = |a: f64, b: f64| (a - b).abs() > 32.0 * f64::EPSILON * a.abs().max(b.abs());
+    let jump = |v: &JumpJet, b: &JumpJet| changed(price.val, v.val) || changed(cash.val, b.val);
+    let replay = |side, left| {
+        eb.left.set(left);
+        eb.affine.borrow_mut().clear();
+        run(side).map(|(_, v, b)| (v, b))
     };
-    let output = (|| {
-        let result = run()?;
-        let root = context.eb.seed(input_spot, EbTwoNameRiskParameter::Spot);
-        let price = context.eb.interpolate(&result.value, 0, root)?;
-        let cash = context.eb.interpolate(&result.cash, 0, root)?;
-        let mut unavailable = [false; 32];
-        let ties = context.eb.exercise_ties.get();
-        if context.eb.kinks.get().iter().chain(&ties).any(|b| *b) {
-            context.eb.left.set(true);
-            context.eb.affine.borrow_mut().clear();
-            let other = run()?;
-            let v = context.eb.interpolate(&other.value, 0, root)?;
-            let b = context.eb.interpolate(&other.cash, 0, root)?;
-            for j in 0..risk.parameters.len() {
-                unavailable[j] = (context.eb.kinks.get()[j]
-                    && (price.val - v.val).abs() > 1e-10 * (1.0 + price.val.abs()))
-                    || (price.d[j] - v.d[j]).abs()
-                        > 1e-10 * (1.0 + price.val.abs() + price.d[j].abs().max(v.d[j].abs()))
-                    || (cash.d[j] - b.d[j]).abs()
-                        > 1e-10 * (1.0 + cash.val.abs() + cash.d[j].abs().max(b.d[j].abs()));
+    let owner_kink = |j: usize| {
+        kinks[j]
+            && matches!(
+                risk.parameters[j],
+                CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(_)
+            )
+    };
+    if (0..risk.parameters.len()).any(|j| (ties[j] || kinks[j]) && !owner_kink(j)) {
+        let (v, b) = replay(None, true)?;
+        for (j, flag) in unavailable[..risk.parameters.len()].iter_mut().enumerate() {
+            if !owner_kink(j) && (ties[j] || kinks[j]) {
+                *flag = jump(&v, &b)
+                    || eb.slope_changed(&price, &v, j, input_spot)
+                    || eb.slope_changed(&cash, &b, j, input_spot);
             }
         }
-        let mut request = CbPricingRequest::default();
-        request.risk.include_greeks = false;
-        let mut valuation = price_with_callback(contract, market, &request, &|c, _, d| {
-            let mut p = delivery_components(c, d, &result);
-            p.0 = price.val;
-            p.1 = cash.val;
-            p.2 = price.val - cash.val;
-            p.3.capability.mode = "exact rolling-history DFA; physical-grid jump delivery".into();
-            Ok(p)
-        })?;
-        if input_spot == 0.0 {
-            valuation.parity = 0.0;
-            valuation.premium = price.val * 100.0 / contract.spec.spec.face_per_unit;
-        }
-        let sensitivities = risk
-            .parameters
-            .iter()
-            .enumerate()
-            .map(|(j, &parameter)| {
-                if !unavailable[j] {
-                    match parameter {
-                        CbRollingDeliveryRiskParameter::Spot => valuation.greeks.delta = price.d[j],
-                        CbRollingDeliveryRiskParameter::Market(
-                            JumpRiskParameter::FlatVolatility,
-                        ) => valuation.greeks.vega = price.d[j],
-                        CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelRate) => {
-                            valuation.greeks.rho = price.d[j]
-                        }
-                        CbRollingDeliveryRiskParameter::Market(
-                            JumpRiskParameter::ParallelHazard,
-                        ) => valuation.greeks.cs01 = price.d[j],
-                        _ => {}
-                    }
-                }
-                CbRollingDeliverySensitivity {
-                    parameter,
-                    price: (!unavailable[j]).then_some(price.d[j]),
-                    cash_component: (!unavailable[j]).then_some(cash.d[j]),
-                    status: if unavailable[j] {
-                        if ties[j] {
-                            DeliveryDerivativeStatus::ExerciseTie
-                        } else {
-                            DeliveryDerivativeStatus::InterpolationKnot
-                        }
-                    } else {
-                        DeliveryDerivativeStatus::SmoothBranch
-                    },
-                }
-            })
-            .collect();
-        Ok(CbRollingDeliveryPideReport {
-            valuation,
-            sensitivities,
-            owner_history_states,
-            reachable_legal_states: result.states,
-            strike_layers,
-            notice_cohorts: result.rollbacks.saturating_sub(1),
-            pending_cohorts: context.eb.cohorts.get(),
-            peak_working_cells: context.eb.peak.get(),
-            transport_work: context.eb.work.get(),
-            max_transition_mass_error: context.mass_error.get(),
-            max_martingale_residual: context.eb.martingale.get(),
-            local_series_tail_bound: context.eb.tail.get(),
-        })
-    })();
-    if let Some(work) = work {
-        work[0] = work[0]
-            .checked_add(rollbacks.get())
-            .and_then(|n| n.checked_add(context.eb.cohorts.get()))
-            .ok_or_else(|| limit("rolling rollback meter overflow"))?;
-        work[1] = work[1]
-            .checked_add(context.eb.steps.get())
-            .ok_or_else(|| limit("rolling transport meter overflow"))?;
     }
-    output
+    for (j, flag) in unavailable[..risk.parameters.len()].iter_mut().enumerate() {
+        if owner_kink(j) {
+            // When cuts coincide, the nominal partition keeps just one
+            // owner's tangent. Only the two split directions identify it.
+            let (v, b) = replay(Some((j, false)), false)?;
+            if jump(&v, &b) {
+                *flag = true;
+                continue;
+            }
+            let (left, floor) = replay(Some((j, true)), eb.exercise_ties.get()[j])?;
+            *flag = jump(&left, &floor)
+                || eb.slope_changed(&v, &left, j, input_spot)
+                || eb.slope_changed(&b, &floor, j, input_spot);
+            price.d[j] = v.d[j];
+            cash.d[j] = b.d[j];
+        }
+    }
+    let mut request = CbPricingRequest::default();
+    request.risk.include_greeks = false;
+    let mut valuation = price_with_callback(contract, market, &request, &|c, _, d| {
+        // The template bond's redemption does not settle a separate anchor.
+        if anchor.is_some() {
+            return Ok((
+                price.val,
+                cash.val,
+                price.val - cash.val,
+                crate::diagnostics::ModelDiagnostics::for_contract(c),
+            ));
+        }
+        Ok(result.components_at(
+            c,
+            d,
+            price,
+            cash,
+            "exact rolling-history DFA; physical-grid jump delivery",
+        ))
+    })?;
+    if input_spot == 0.0 {
+        valuation.parity = 0.0;
+        valuation.premium = crate::risk::cash_to_per_100(contract, price.val);
+    }
+    let sensitivities = risk
+        .parameters
+        .iter()
+        .enumerate()
+        .map(|(j, &parameter)| {
+            if !unavailable[j] {
+                match parameter {
+                    CbRollingDeliveryRiskParameter::Spot => valuation.greeks.delta = price.d[j],
+                    CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::FlatVolatility) => {
+                        valuation.greeks.vega = price.d[j]
+                    }
+                    CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelRate) => {
+                        valuation.greeks.rho = price.d[j]
+                    }
+                    CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::ParallelHazard) => {
+                        valuation.greeks.cs01 = price.d[j]
+                    }
+                    _ => {}
+                }
+            }
+            CbRollingDeliverySensitivity {
+                parameter,
+                price: (!unavailable[j]).then_some(price.d[j]),
+                cash_component: (!unavailable[j]).then_some(cash.d[j]),
+                status: if unavailable[j] {
+                    if ties[j] {
+                        DeliveryDerivativeStatus::ExerciseTie
+                    } else {
+                        DeliveryDerivativeStatus::InterpolationKnot
+                    }
+                } else {
+                    DeliveryDerivativeStatus::SmoothBranch
+                },
+            }
+        })
+        .collect();
+    Ok(CbRollingDeliveryPideReport {
+        valuation,
+        sensitivities,
+        owner_history_states,
+        reachable_legal_states: result.states,
+        strike_layers,
+        notice_cohorts: result.rollbacks.saturating_sub(1),
+        pending_cohorts: context.eb.cohorts.get(),
+        peak_working_cells: context.eb.peak.get(),
+        transport_work: context.eb.work.get(),
+        max_transition_mass_error: context.mass_error.get(),
+        max_martingale_residual: context.eb.martingale.get(),
+        local_series_tail_bound: context.eb.tail.get(),
+    })
 }
 
 fn rolling_anchor(
@@ -1220,18 +1450,43 @@ fn rolling_anchor(
     {
         return Err(invalid("invalid rolling anchor"));
     }
-    let mut times = vec![0.0, time];
-    times.extend(eb.market.curve_knot_times(time));
-    eb.append_times(eb.market.valuation_date, time, &mut times);
-    let steps = (time * eb.numerics.time_steps_per_year as f64)
-        .ceil()
-        .max(1.0) as usize;
-    if steps > eb.numerics.max_transport_work {
+    if !equity
+        && (time * eb.numerics.time_steps_per_year as f64)
+            .ceil()
+            .max(1.0) as usize
+            > eb.numerics.max_transport_work
+    {
         return Err(limit("rolling anchor clock"));
     }
-    if equity {
-        times.extend((1..steps).map(|i| time * i as f64 / steps as f64));
+    if equity && time == 0.0 {
+        let spot = eb.seed(eb.market.spot, EbTwoNameRiskParameter::Spot);
+        if spot.val == strike {
+            eb.mark(spot);
+        }
+        let intrinsic = if spot.val > strike || (spot.val == strike && eb.left.get()) {
+            spot - strike
+        } else {
+            jc(0.0)
+        };
+        return Ok(DeliveryEngineResult {
+            spots: vec![spot.val],
+            value: vec![intrinsic],
+            cash: vec![jc(0.0)],
+            kink: false,
+            status: DeliveryDerivativeStatus::SmoothBranch,
+            rollbacks: 1,
+            steps: 0,
+            transport_work: 0,
+            states: 1,
+        });
     }
+    let mut times = if equity {
+        eb.numerics.clock(0.0, time)?
+    } else {
+        vec![0.0, time]
+    };
+    times.extend(eb.market.curve_knot_times(time));
+    eb.append_times(eb.market.valuation_date, time, &mut times);
     let dividends: Vec<_> = eb
         .market
         .dividends
@@ -1282,7 +1537,7 @@ fn rolling_anchor(
                 jc(0.0)
             };
             let dt = w[1] - w[0];
-            v = v * (-(h + r) * dt).exp() + h * recovery * eb_panel::annuity(h + r, dt);
+            v = eb_panel::credit_step(v, [h, jc(0.0), jc(0.0)], r, recovery, dt);
         }
         value.fill(v);
     }
@@ -1299,6 +1554,7 @@ fn rolling_anchor(
         status: DeliveryDerivativeStatus::SmoothBranch,
         rollbacks: 1,
         steps: eb.steps.get(),
+        transport_work: eb.work.get(),
         states: 1,
     })
 }

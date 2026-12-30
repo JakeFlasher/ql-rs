@@ -1,5 +1,6 @@
 //! Monthly year-on-year observations: quoted rates or ratios of UK-style CPI levels.
-use crate::dated_index::{lookup_month, normalize_months};
+use crate::dated_index::{interpolate, normalize_months, published_fixing};
+use crate::dated_zciis::CpiProjection;
 use crate::{
     CpiInterpolation, CpiObservation, DatedCpiError, MonthlyCpiHistory, MonthlyCpiIndex,
     cpi_month_offset, cpi_month_start,
@@ -63,15 +64,7 @@ impl MonthlyYoyHistory {
     ) -> Result<Option<f64>, DatedYoyError> {
         let m = cpi_month_start(month)?;
         let boundary = self.index.availability_month(as_of)?;
-        if m <= boundary {
-            if let Some(r) = lookup_month(&self.rates, m) {
-                return Ok(Some(r));
-            }
-            if m < boundary {
-                return Err(DatedYoyError::MissingFixing(m));
-            }
-        }
-        Ok(None)
+        published_fixing(&self.rates, m, boundary, DatedYoyError::MissingFixing)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -170,22 +163,26 @@ impl YoyObservation {
                     let prior = CpiObservation::resolve(prev, self.lag, CpiInterpolation::Linear)
                         .map_err(DatedYoyError::from)?;
                     let mut level = |o: CpiObservation| {
-                        o.level(idx, as_of, levels, |d| forecast_cpi(d).map_err(CpiLookup))
-                            .map_err(|e| e.0)
+                        CpiProjection::observe(o, idx, as_of, levels, |d| {
+                            forecast_cpi(d).map(CpiProjection::exact).map_err(CpiLookup)
+                        })
+                        .map_err(|e| e.0)
                     };
                     let a = level(self.observation)?;
                     let b = level(prior)?;
-                    return Ok(checked_rate((a - b) / b)?);
+                    return Ok(checked_rate(b.growth_to(a).net)?);
                 }
             }
             let mut rate = |month| -> Result<T, E> {
                 match history {
-                    YoyHistory::Quoted(h) if month <= boundary => {
-                        if let Some(r) = lookup_month(&h.rates, month) {
+                    YoyHistory::Quoted(h) => {
+                        if let Some(r) = published_fixing(
+                            &h.rates,
+                            month,
+                            boundary,
+                            DatedYoyError::MissingFixing,
+                        )? {
                             return Ok(T::from_f64(r));
-                        }
-                        if month < boundary {
-                            return Err(DatedYoyError::MissingFixing(month).into());
                         }
                     }
                     YoyHistory::Ratio(h) => {
@@ -199,17 +196,19 @@ impl YoyObservation {
                                 .historical_level(prior, as_of, h)
                                 .map_err(DatedYoyError::from)?
                                 .ok_or(DatedYoyError::Cpi(DatedCpiError::MissingFixing(prior)))?;
-                            return Ok(checked_rate(T::from_f64((a - b) / b))?);
+                            let net = CpiProjection::exact(b)
+                                .growth_to(CpiProjection::exact(a))
+                                .net;
+                            return Ok(checked_rate(T::from_f64(net))?);
                         }
                     }
-                    _ => {}
                 }
                 Ok(checked_rate(forecast_yoy(month)?)?)
             };
             let a = rate(self.observation.first_month())?;
-            if let Some((m, w)) = self.observation.second_month() {
+            if let Some((m, w)) = self.observation.weighted_month() {
                 let b = rate(m)?;
-                Ok(checked_rate((b - a).mul_add(T::from_f64(w), a))?)
+                Ok(checked_rate(interpolate(a, b, w))?)
             } else {
                 Ok(a)
             }

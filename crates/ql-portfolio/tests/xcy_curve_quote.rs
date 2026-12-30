@@ -536,3 +536,209 @@ fn explicit_parity_distinguishes_standalone_and_missing_discount_legs() {
     ));
     assert!(check_xcy_parity_v16(6.0, Some(7.0), Some(0.97), Some(0.98), 0.0, 1.0, 1e-12).is_err());
 }
+
+#[test]
+fn short_and_small_par_quotes_preserve_rates_and_jets() {
+    let mut spec = ois_spec();
+    for (days, q) in [(1, 0.03), (365, 1e-18), (365, -1e-18)] {
+        let t = f64::from(days) / 365.;
+        for (i, s) in spec.slots.iter_mut().enumerate() {
+            let date = Date::from_days((i as i32 + 1) * days);
+            s.pillar_date = date;
+            s.terminal_date = date;
+            s.cash_settlement = date;
+        }
+        let r = try_bootstrap_xcy_curve_quotes_v15(&spec, [q, q]).unwrap();
+        // Equal par rates with equal spacing imply a flat continuously
+        // compounded zero curve, including its parallel quote derivatives.
+        let rate = (q * t).ln_1p() / t;
+        for jet in &r.pillar_jets {
+            assert!((jet.val / rate - 1.).abs() < 1e-13, "{jet:?} vs {rate}");
+            let first = jet.d1.iter().sum::<f64>();
+            let second = jet.d2.iter().flatten().sum::<f64>();
+            assert!((first - 1. / (1. + q * t)).abs() < 1e-13);
+            assert!((second + t / (1. + q * t).powi(2)).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn par_pillars_require_ordered_dates_and_nonincreasing_survival() {
+    let mut spec = ois_spec();
+    spec.slots[1].pillar_date = Date::from_days(300);
+    assert!(matches!(
+        try_bootstrap_xcy_curve_quotes_v15(&spec, [0.03, 0.035]),
+        Err(ql_portfolio::XcyCurveQuoteErrorV15::InvalidTriangularOrder)
+    ));
+    let mut cds = ois_spec();
+    for s in &mut cds.slots {
+        s.kind = XcyQuoteKindV15::ParCds;
+    }
+    for quotes in [[-0.01, 0.02], [0.05, 0.01]] {
+        assert!(try_bootstrap_xcy_curve_quotes_v15(&cds, quotes).is_err());
+    }
+    for q in [0., 1e-18, 0.05] {
+        let r = try_bootstrap_xcy_curve_quotes_v15(&cds, [q, q * 0.5]).unwrap();
+        let [first, second] = [r.pillar_jets[0].val, r.pillar_jets[1].val];
+        assert!((first - 2. * second).abs() <= 1e-14 * q, "{r:?}");
+    }
+}
+
+#[test]
+fn cross_currency_forwards_keep_positive_representable_levels_and_risk() {
+    use ql_ad::Dual2;
+    use ql_portfolio::{cross_currency_forward_dual2_v15, cross_currency_forward_from_rates_v15};
+    type D = Dual2<2>;
+    for (s, dom, for_df, basis) in [
+        (1e200, 1e200, 1e200, 0.),
+        (1e-200, 1e-200, 1e-200, 0.),
+        (1e200, 1., 1e200, -700.),
+        (1e-200, 1., 1e-200, 700.),
+    ] {
+        let exp_half = (0.5_f64 * basis).exp();
+        let expected = (s * exp_half) * (for_df / dom * exp_half);
+        let got = cross_currency_forward_v15(s, dom, for_df, basis, 1.).unwrap();
+        assert!((got / expected - 1.).abs() < 1e-13, "{got} vs {expected}");
+        let ad = cross_currency_forward_dual2_v15(
+            D::variable(s, 0),
+            D::from_value(dom),
+            D::from_value(for_df),
+            D::variable(basis, 1),
+            1.,
+        )
+        .unwrap();
+        for value in [ad.val, ad.d1[0] * s, ad.d1[1], ad.d2[0][1] * s, ad.d2[1][1]] {
+            assert!(
+                (value / expected - 1.).abs() < 1e-13,
+                "{ad:?} vs {expected}"
+            );
+        }
+    }
+    assert!(cross_currency_forward_v15(0.25, 1., 1., -745., 1.).is_err());
+    assert!(cross_currency_forward_from_rates_v15(0.25, 0., 0., -745., 1.).is_err());
+    let tail = cross_currency_forward_from_rates_v15(1e300, 0., 0., -745., 1.).unwrap();
+    let expected = (1e300 * (-372.5_f64).exp()) * (-372.5_f64).exp();
+    assert!((tail / expected - 1.).abs() < 1e-13);
+}
+
+#[test]
+fn scheduled_discount_rejects_misaligned_or_missing_data() {
+    use ql_portfolio::{try_bootstrap_xcy_scheduled_curve_v16, xcy_scheduled_discount_v16};
+    let spec = scheduled_spec(0.4);
+    let market = try_bootstrap_xcy_scheduled_curve_v16(
+        &spec,
+        [0.02, 0.04, 0.01, 0.015],
+        &scheduled_config(),
+    )
+    .unwrap();
+    let date = Date::from_days(365);
+    let mut stale = market.curves.clone();
+    stale.discount_and_projection[0].reference_date = Date::from_days(1000);
+    assert!(xcy_scheduled_discount_v16(&spec, &stale, 0, date).is_err());
+    let mut missing = market.curves.clone();
+    missing.discount_and_projection[0].discounts.clear();
+    assert!(xcy_scheduled_discount_v16(&spec, &missing, 0, date).is_err());
+    let mut foreign = spec.clone();
+    foreign.currency = XcyCurrencyV15::Usd;
+    assert!(xcy_scheduled_discount_v16(&foreign, &market.curves, 0, date).is_err());
+}
+
+#[test]
+fn scheduled_cds_excludes_default_mass_before_step_in() {
+    use ql_portfolio::{
+        ConvertibleCurveHelperV14, ConvertibleCurveQuoteSlotV14,
+        try_bootstrap_xcy_scheduled_curve_v16,
+    };
+    let h = 0.02_f64;
+    let q = |x: f64| (-h * x).exp();
+    let mut spec = scheduled_spec(0.4);
+    let days = 183;
+    for slot in &mut spec.calibration.slots {
+        if let ConvertibleCurveQuoteSlotV14::Pillar {
+            helper:
+                ConvertibleCurveHelperV14::ParCds {
+                    step_in,
+                    cash_settlement,
+                    ..
+                },
+            ..
+        } = slot
+        {
+            *step_in = Date::from_days(days);
+            *cash_settlement = Date::from_days(days + 3);
+        }
+    }
+    // With no rebate, the first coupon accrues from zero. Integrating
+    // continuous accrual on default over [t,T] gives the annuity below.
+    let t = f64::from(days) / 365.;
+    let spread = |end: f64| {
+        let mass = q(t) - q(end);
+        0.6 * mass / (t * q(t) + mass / h)
+    };
+    let market = try_bootstrap_xcy_scheduled_curve_v16(
+        &spec,
+        [0., 0., spread(1.), spread(2.)],
+        &scheduled_config(),
+    )
+    .unwrap();
+    for jet in &market.pillar_jets[2..] {
+        assert!((jet.val - h).abs() < 2e-14, "{jet:?} vs {h}");
+    }
+}
+
+#[test]
+fn upfront_cds_uses_step_in_and_settled_cash_rebate_on_both_sides() {
+    use ql_portfolio::*;
+    let r = 0.03_f64;
+    let spec = scheduled_spec(0.4);
+    let market = try_bootstrap_xcy_scheduled_curve_v16(
+        &spec,
+        [r.exp_m1(), (2.0 * r).exp_m1() / 2.0, 0.012, 0.012],
+        &scheduled_config(),
+    )
+    .unwrap();
+    let coupon = ConvertibleCurveCouponV14 {
+        accrual_start: Date::EPOCH,
+        accrual_end: Date::from_days(365),
+        payment_date: Date::from_days(456),
+        accrual_fraction: 1.0,
+    };
+    let hedge = |buyer| ConvertibleUpfrontHedgeAxisV14 {
+        id: format!("CDS-{buyer}"),
+        node: 0,
+        netting_set_id: "desk".into(),
+        currency: spec.calibration.currency.clone(),
+        instrument: ConvertibleUpfrontHedgeKindV14::StandardCouponCds {
+            credit_curve: 0,
+            running_coupon: 0.01,
+            step_in: Date::from_days(183),
+            coupons: vec![coupon.clone()],
+            buyer,
+            accrued_rebate: 0.003,
+        },
+        settlement_date: Date::from_days(186),
+        premium_cash_per_long_unit: 0.0,
+        quantity_choices: vec![0, 1],
+        execution: ConvertibleHedgeExecutionCost::default(),
+    };
+    let tape = price_upfront_hedge_unit_tapes_v14(&market, &[hedge(true), hedge(false)]).unwrap();
+    let mark = tape[0].nodes[0].mark;
+    assert_eq!(mark.into_parts(), (-tape[1].nodes[0].mark).into_parts());
+    let h = market.pillar_jets[2].val;
+    let g = r + h;
+    let t = 183.0 / 365.0;
+    let protection = 0.6 * h * ((-g * t).exp() - (-g).exp()) / g;
+    let premium = (-r * 456.0 / 365.0 - h).exp()
+        + h * ((t + 1.0 / g) * (-g * t).exp() - (1.0 + 1.0 / g) * (-g).exp()) / g;
+    let rebate = 0.003 * (-r * 186.0 / 365.0).exp();
+    assert!((mark.val - (protection - 0.01 * premium + rebate)).abs() < 2e-14);
+    // The second discount node affects only the delayed premium.
+    let expected = 0.01 * (-r * 456.0 / 365.0 - h).exp() * (91.0 / 365.0) * 2.0 * (-2.0 * r).exp();
+    assert!((mark.d1[1] - expected).abs() < 2e-14);
+    let mut foreign = hedge(true);
+    foreign.currency = ccb::Currency::Usd;
+    assert!(price_upfront_hedge_unit_tapes_v14(&market, &[foreign]).is_err());
+    let mut invalid = hedge(true);
+    invalid.settlement_date = Date::EPOCH;
+    assert!(price_upfront_hedge_unit_tapes_v14(&market, &[invalid]).is_err());
+}

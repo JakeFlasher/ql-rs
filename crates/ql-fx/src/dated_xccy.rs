@@ -195,21 +195,61 @@ impl<T: Real> DatedXccyMarket<'_, T> {
         {
             return Err(DatedXccyError::InvalidMarket);
         }
-        if date == self.spot_date {
-            return Ok(self.spot);
-        }
-        let b =
-            CashflowDiscount::new(self.base_discount, self.base_discount_clock, self.spot_date)?
-                .at(date)?;
-        let q = CashflowDiscount::new(
-            self.quote_discount,
-            self.quote_discount_clock,
+        projected_fx(
+            self.spot,
             self.spot_date,
-        )?
-        .at(date)?;
-        positive(self.spot * (b / q))
+            date,
+            (self.base_discount, self.base_discount_clock),
+            (self.quote_discount, self.quote_discount_clock),
+        )
     }
 }
+
+pub(crate) fn projected_fx<T: Real>(
+    spot: T,
+    spot_date: Date,
+    date: Date,
+    base: (&dyn YieldTermStructure<T>, &DayCounter),
+    quote: (&dyn YieldTermStructure<T>, &DayCounter),
+) -> Result<T, DatedXccyError> {
+    if date == spot_date {
+        return Ok(spot);
+    }
+    let b = CashflowDiscount::new(base.0, base.1, spot_date)?.at(date)?;
+    let q = CashflowDiscount::new(quote.0, quote.1, spot_date)?.at(date)?;
+    positive(crate::fx_forward_rate(spot, q, b))
+}
+
+// Each end is (payment date, native amount, discount to the NPV date).
+// Match each advance to its repayment before adding the smaller coupons.
+pub(crate) fn net_principal<T: Real>(
+    curve: &dyn YieldTermStructure<T>,
+    clock: &DayCounter,
+    advance: Option<(Date, T, T)>,
+    repayment: Option<(Date, T, T)>,
+) -> T {
+    match (advance, repayment) {
+        (Some((a, n0, p0)), Some((b, n1, p1))) => {
+            if (p1.val() - p0.val()).abs() < 0.5 * p0.val()
+                && (n1.val() - n0.val()).abs() <= 0.5 * n0.val().abs()
+            {
+                let change = if let Some(rate) = curve.flat_zero_rate() {
+                    let time = |date| ql_curves::curve_time(clock, curve.reference_date(), date);
+                    p0 * (rate * (time(a) - time(b))).exp_m1()
+                } else {
+                    p1 - p0
+                };
+                n0.mul_add(change, (n1 - n0) * p1)
+            } else {
+                n1 * p1 - n0 * p0
+            }
+        }
+        (Some((_, n, p)), None) => -n * p,
+        (None, Some((_, n, p))) => n * p,
+        (None, None) => T::zero(),
+    }
+}
+
 pub(crate) fn positive<T: Real>(v: T) -> Result<T, DatedXccyError> {
     if v.all_lanes_finite() && v.val() > 0. {
         Ok(v)
@@ -240,15 +280,15 @@ pub struct DatedXccyValue<T: Real = f64> {
     pub resets: Vec<DatedXccyReset<T>>,
 }
 
-#[derive(Clone, Debug)]
-struct Leg {
-    coupons: Vec<Coupon>,
-    initial: Date,
-    final_date: Date,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FloatingLeg {
+    pub(crate) coupons: Vec<Coupon>,
+    pub(crate) initial: Date,
+    pub(crate) final_date: Date,
     gearing: f64,
 }
-impl Leg {
-    fn build<C: Into<XccyCouponConvention>>(
+impl FloatingLeg {
+    pub(crate) fn build<C: Into<XccyCouponConvention>>(
         s: &Schedule,
         t: DatedXccyLegTerms<'_, C>,
         start: Date,
@@ -285,6 +325,75 @@ impl Leg {
             gearing: t.gearing,
         })
     }
+
+    pub(crate) fn value<T: Real>(
+        &self,
+        index: &IndexMarket<'_, dyn YieldTermStructure<T> + '_>,
+        (disc, clock): (&dyn YieldTermStructure<T>, &DayCounter),
+        dates: SwapValuationDates,
+        sign: f64,
+        obs: Option<&[(Date, Date)]>,
+        mut notional: impl FnMut(usize, bool) -> Result<T, DatedXccyError>,
+    ) -> Result<LegValue<'_, T>, DatedXccyError> {
+        let mut inner = Vec::new();
+        let mut net = T::zero();
+        let mut annuity = T::zero();
+        let mut df = None;
+        let mut discount = |pay| -> Result<T, DatedXccyError> {
+            if df.is_none() {
+                df = Some(CashflowDiscount::new(disc, clock, dates.npv_date)?);
+            }
+            Ok(df.as_ref().unwrap().at(pay)?)
+        };
+        let mut advance = if dates.entitled(self.initial) {
+            Some((self.initial, notional(0, false)?, discount(self.initial)?))
+        } else {
+            None
+        };
+        for (i, c) in self.coupons.iter().enumerate() {
+            if let Some(o) = obs
+                && i > 0
+                && dates.entitled(o[i].1)
+            {
+                let old = notional(i - 1, false)?;
+                let new = notional(i, false)?;
+                let p = discount(o[i].1)?;
+                net += net_principal(disc, clock, advance, Some((o[i].1, old, p)));
+                advance = Some((o[i].1, new, p));
+            }
+            if dates.entitled_coupon(c.payment_date(), c.ex_coupon_date()) {
+                let n = notional(i, true)?;
+                let p = discount(c.payment_date())?;
+                if let Coupon::Overnight(on) = c
+                    && on.convention().daily_spread
+                {
+                    if self.gearing != 0. {
+                        inner.push((on, n * p * sign));
+                    }
+                } else {
+                    net += n * c.zero_spread(index, self.gearing)? * p;
+                    annuity += n * c.accrual_fraction() * p;
+                }
+            }
+        }
+        let repayment = if dates.entitled(self.final_date) {
+            Some((
+                self.final_date,
+                notional(self.coupons.len() - 1, false)?,
+                discount(self.final_date)?,
+            ))
+        } else {
+            None
+        };
+        net += net_principal(disc, clock, advance, repayment);
+        Ok(LegValue {
+            base: net * sign,
+            annuity: annuity * sign,
+            inner,
+            gearing: self.gearing,
+            has_cash: df.is_some(),
+        })
+    }
 }
 #[derive(Clone, Debug)]
 enum Notionals {
@@ -300,8 +409,8 @@ enum Notionals {
 pub struct DatedXccySwap {
     pair: FxPair,
     receive: XccyLeg,
-    base: Leg,
-    quote: Leg,
+    base: FloatingLeg,
+    quote: FloatingLeg,
     notionals: Notionals,
     start: Date,
     end: Date,
@@ -328,8 +437,8 @@ impl DatedXccySwap {
         }
         let start = base.dates()[0].min(quote.dates()[0]);
         let end = base.dates()[base.len() - 1].max(quote.dates()[quote.len() - 1]);
-        let b = Leg::build(base, t.base, start, end)?;
-        let q = Leg::build(quote, t.quote, start, end)?;
+        let b = FloatingLeg::build(base, t.base, start, end)?;
+        let q = FloatingLeg::build(quote, t.quote, start, end)?;
         let valid = |n: f64| n.is_finite() && n > 0.;
         let notionals = match t.notionals {
             XccyNotionals::Constant { base, quote } if valid(base) && valid(quote) => {
@@ -455,7 +564,6 @@ impl DatedXccySwap {
                 &self.quote
             };
             let sign = if self.receive == name { 1. } else { -1. };
-            let mut inner = Vec::new();
             let (index, disc, clock) = match name {
                 XccyLeg::Base => (
                     &market.base_rates,
@@ -468,15 +576,6 @@ impl DatedXccySwap {
                     market.quote_discount_clock,
                 ),
             };
-            let mut net = T::zero();
-            let mut annuity = T::zero();
-            let mut df = None;
-            let mut discount = |pay| -> Result<T, DatedXccyError> {
-                if df.is_none() {
-                    df = Some(CashflowDiscount::new(disc, clock, dates.npv_date)?);
-                }
-                Ok(df.as_ref().unwrap().at(pay)?)
-            };
             let (constant, obs) = match &self.notionals {
                 Notionals::Constant(ns) => (ns[usize::from(name == XccyLeg::Quote)], None),
                 Notionals::Reset {
@@ -486,7 +585,7 @@ impl DatedXccySwap {
                 } => (*constant, (*which == name).then_some(dates.as_slice())),
             };
             let mut cache = vec![None; obs.map_or(0, |x| x.len())];
-            let mut notional = |i: usize, report: bool| -> Result<T, DatedXccyError> {
+            let notional = |i: usize, report: bool| -> Result<T, DatedXccyError> {
                 let Some(o) = obs else {
                     return Ok(T::from_f64(constant));
                 };
@@ -525,43 +624,7 @@ impl DatedXccySwap {
                 }
                 Ok(r.notional)
             };
-            if dates.entitled(leg.initial) {
-                net -= notional(0, false)? * discount(leg.initial)?;
-            }
-            for (i, c) in leg.coupons.iter().enumerate() {
-                if let Some(o) = obs
-                    && i > 0
-                    && dates.entitled(o[i].1)
-                {
-                    net += (notional(i - 1, false)? - notional(i, false)?) * discount(o[i].1)?;
-                }
-                if dates.entitled(c.payment_date())
-                    && !c.ex_coupon_date().is_some_and(|ex| ex <= dates.settlement)
-                {
-                    let n = notional(i, true)?;
-                    let p = discount(c.payment_date())?;
-                    if let Coupon::Overnight(on) = c
-                        && on.convention().daily_spread
-                    {
-                        if leg.gearing != 0. {
-                            inner.push((on, n * p * sign));
-                        }
-                    } else {
-                        net += n * c.zero_spread(index, leg.gearing)? * p;
-                        annuity += n * c.accrual_fraction() * p;
-                    }
-                }
-            }
-            if dates.entitled(leg.final_date) {
-                net += notional(leg.coupons.len() - 1, false)? * discount(leg.final_date)?;
-            }
-            Ok(LegValue {
-                base: net * sign,
-                annuity: annuity * sign,
-                inner,
-                gearing: leg.gearing,
-                has_cash: df.is_some(),
-            })
+            leg.value(index, (disc, clock), dates, sign, obs, notional)
         };
         let bc = leg(XccyLeg::Base)?;
         let qc = leg(XccyLeg::Quote)?;

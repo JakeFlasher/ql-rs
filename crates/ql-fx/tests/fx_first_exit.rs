@@ -184,9 +184,9 @@ fn fx_first_exit_rolls_back_tape_on_err() {
     use ql_ad::{TapeScope, TapeVar};
 
     let guard = TapeScope::guard();
-    let (s, v) = TapeScope::with_active(|t| (t.input(1.0), t.input(0.0)));
+    let (s, other, v) = TapeScope::with_active(|t| (t.input(1.), t.input(1.), t.input(0.)));
     let before = TapeScope::with_active(|t| t.len());
-    let res = Claim {
+    let claim = Claim {
         spot: s,
         lower: TapeVar::from_f64(0.9),
         upper: TapeVar::from_f64(1.1),
@@ -195,9 +195,57 @@ fn fx_first_exit_rolls_back_tape_on_err() {
         foreign_df: TapeVar::from_f64(0.99),
         volatility: v,
         previous_hit: None,
+    };
+    assert!(claim.price().is_err());
+    assert!(matches!(
+        Claim {
+            lower: other,
+            ..claim
+        }
+        .price(),
+        Err(FxDoubleBarrierError::Numerical)
+    ));
+    let lower = Claim { lower: s, ..claim }.price().unwrap().lower;
+    let upper = Claim { upper: s, ..claim }.price().unwrap().upper;
+    for wall in [lower, upper] {
+        assert_eq!(
+            (
+                wall.probability.val(),
+                wall.at_hit.val(),
+                wall.at_expiry.val()
+            ),
+            (1., 1., 0.98)
+        );
     }
-    .price();
-    assert!(res.is_err());
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
+}
+
+#[test]
+fn deterministic_expiry_touches_use_the_quoted_forward_and_include_both_walls() {
+    for s in [1.2, 1e200, 1e-200] {
+        for dd in [0.98, 1.02] {
+            let f = ql_fx::fx_forward_rate(s, dd, 1.);
+            let up = f > s;
+            let mut q = Claim {
+                spot: s,
+                lower: if up { 0.5 * s } else { f },
+                upper: if up { f } else { 2. * s },
+                domestic_df: dd,
+                foreign_df: 1.,
+                time: 1.,
+                volatility: 0.,
+                previous_hit: None,
+            };
+            let out = q.price().unwrap();
+            let hit = if up { out.upper } else { out.lower };
+            assert_eq!((hit.probability, hit.at_expiry, hit.at_hit), (1., dd, dd));
+            if up {
+                q.upper = f.next_up();
+            } else {
+                q.lower = f.next_down();
+            }
+            assert_eq!(q.price().unwrap().survival_probability, 1.);
+        }
+    }
 }

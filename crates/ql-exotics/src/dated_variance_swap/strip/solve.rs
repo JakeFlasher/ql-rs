@@ -776,6 +776,22 @@ pub(super) fn bounds(
     }) {
         return Err(Error::Window);
     }
+    let mut range = solve(early, late, tol, cfg)?;
+    for endpoint in [&mut range.minimum, &mut range.maximum] {
+        if let Some(h) = &mut endpoint.hedge {
+            h.start.basis = early.map(HedgeBasis::new);
+            h.end.basis = Some(HedgeBasis::new(late));
+        }
+    }
+    Ok(range)
+}
+
+fn solve(
+    early: Option<&DatedVariancePremiumStrip>,
+    late: &DatedVariancePremiumStrip,
+    tol: Q,
+    cfg: VarianceStripAccuracy,
+) -> Res<LogVarianceRange> {
     let xs = knots(early, late);
     if xs.len() > cfg.max_nodes {
         return Err(Error::Resolution);

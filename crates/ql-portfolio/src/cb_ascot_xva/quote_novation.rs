@@ -50,7 +50,7 @@ impl ConvertibleQuoteJet {
         for a in 0..units.len() {
             out.gradient[a] *= units[a];
             for b in a..units.len() {
-                out.hessian[a][b] *= units[a] * units[b];
+                out.hessian[a][b] = quote_unit_product(units[a], units[b], out.hessian[a][b]);
                 out.hessian[b][a] = out.hessian[a][b];
             }
         }
@@ -58,6 +58,17 @@ impl ConvertibleQuoteJet {
         Ok(out)
     }
 }
+// Keep each caller's multiplication order unless the intermediate
+// product loses its scale before the final unit conversion.
+pub(super) fn quote_unit_product(a: f64, b: f64, c: f64) -> f64 {
+    let p = a * b;
+    if p.is_normal() || a == 0.0 || b == 0.0 {
+        p * c
+    } else {
+        (ql_ad::ScaledJetCoeff::from_f64(a) * b * c).to_f64()
+    }
+}
+
 /// All diagonal and off-diagonal block pairs are evaluated, including when dim > N.
 pub fn convertible_quote_jets<const N: usize>(
     values: &[f64],
@@ -606,52 +617,31 @@ fn forward_terms<T: SensitivityImScalar>(
     time: f64,
     end: f64,
     strike: f64,
+    retained: f64,
 ) -> (T, [T; 3]) {
     let tau = (end - time).max(0.0);
-    let a = p.model().rate_mean_reversion;
-    let b = |dt: f64| {
-        if a == 0.0 {
-            dt
-        } else {
-            -(-a * dt).exp_m1() / a
-        }
-    };
+    let b = |dt| ccb::hybrid_amc::hw_b_kernel(p.model().rate_mean_reversion, dt);
     let discount = |at: f64| {
         (-q[1] * b(at - time)).exp()
             * (p.market().discount_factor(at) / p.market().discount_factor(time))
     };
-    let carry = (-p.market().average_borrow_rate(time, end) * tau).exp();
-    let stock = q[0].exp() * carry;
-    let mut value = stock - discount(end) * strike;
-    let mut rate = discount(end) * (strike * b(tau));
+    // The local state is the pre-jump stock. A full default leaves a cash
+    // obligation with zero equity exposure, including at a zero hedge lot.
+    let delta = retained * (-p.market().average_borrow_rate(time, end) * tau).exp();
+    let stock = q[0].exp() * delta;
+    let end_df = discount(end);
+    let mut value = stock - end_df * strike;
+    let mut rate = end_df * (strike * b(tau));
     for div in &p.market().dividends {
         let at = (div.date - p.contract().valuation_date) as f64 / 365.0;
         if at > time && at <= end {
             let flow = div.amount * (-p.market().average_borrow_rate(at, end) * (end - at)).exp();
-            value -= discount(at) * flow;
-            rate += discount(at) * (flow * b(at - time));
+            let df = discount(at);
+            value -= df * flow;
+            rate += df * (flow * b(at - time));
         }
     }
-    (value, [stock, rate, T::zero()])
-}
-fn hedge_representative<const F: usize>(
-    cache: &PreparedConvertibleCrossFactorCache<'_, F>,
-    equity_id: &str,
-) -> Option<usize> {
-    cache
-        .owner
-        .trades
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.equity_id == equity_id)
-        .reduce(|a, b| {
-            if b.1.prepared.times().last() > a.1.prepared.times().last() {
-                b
-            } else {
-                a
-            }
-        })
-        .map(|(i, _)| i)
+    (value, [stock, rate, T::from_f64(delta)])
 }
 pub fn calibrate_convertible_at_par_quote_hedge<const F: usize>(
     cache: &PreparedConvertibleCrossFactorCache<'_, F>,
@@ -660,8 +650,9 @@ pub fn calibrate_convertible_at_par_quote_hedge<const F: usize>(
     maturity: f64,
     execution: ConvertibleHedgeExecutionCost,
 ) -> Result<ConvertibleAtParQuoteHedge, AscotXvaError> {
-    let i =
-        hedge_representative(cache, equity_id).ok_or(netting_input("unknown forward equity"))?;
+    let i = cache
+        .equity_representative(equity_id)
+        .ok_or(netting_input("unknown forward equity"))?;
     let t = &cache.owner.trades[i];
     if id.trim().is_empty()
         || !execution.validate()
@@ -673,7 +664,7 @@ pub fn calibrate_convertible_at_par_quote_hedge<const F: usize>(
         return Err(netting_input("invalid at-par hedge maturity/fees"));
     }
     let p = t.prepared;
-    let pre = forward_terms(p, [p.market().spot.ln(), 0.0, 0.0], 0.0, maturity, 0.0).0;
+    let pre = forward_terms(p, [p.market().spot.ln(), 0.0, 0.0], 0.0, maturity, 0.0, 1.).0;
     let strike = pre / p.market().discount_factor(maturity);
     if !strike.is_finite() {
         return Err(netting_input("at-par hedge calibration overflow"));
@@ -695,19 +686,23 @@ fn add_quote_hedges<T: SensitivityImScalar, const F: usize>(
     hedges: &[(&ConvertibleAtParQuoteHedge, f64)],
 ) -> Result<(), AscotXvaError> {
     for &(h, quantity) in hedges {
-        let i = hedge_representative(cache, &h.equity_id)
+        let i = cache
+            .equity_representative(&h.equity_id)
             .ok_or(netting_input("unbound at-par hedge"))?;
         let t = &cache.owner.trades[i];
         let e = cache.owner.equity_indices[i];
+        let retained = |sim: usize| {
+            if cache.owner.paths[path][sim].issuer_defaulted[cache.owner.issuer_indices[i]] {
+                1.0 - t.prepared.model().default_stock_jump_fraction
+            } else {
+                1.0
+            }
+        };
         let mut paid = T::zero();
         let mut previous = -1.0;
         for (k, node) in tape.iter_mut().enumerate() {
             let sim = cache.owner.mark_indices[k];
             let time = cache.owner.times[sim];
-            let mut q = law.states[sim][e];
-            if cache.owner.paths[path][sim].issuer_defaulted[cache.owner.issuer_indices[i]] {
-                q[0] += T::from_f64((1.0 - t.prepared.model().default_stock_jump_fraction).ln());
-            }
             if previous < h.maturity && time >= h.maturity {
                 let at = cache
                     .owner
@@ -715,17 +710,17 @@ fn add_quote_hedges<T: SensitivityImScalar, const F: usize>(
                     .iter()
                     .position(|x| *x == h.maturity)
                     .unwrap();
-                let retained = if cache.owner.paths[path][at].issuer_defaulted
-                    [cache.owner.issuer_indices[i]]
-                {
-                    1.0 - t.prepared.model().default_stock_jump_fraction
-                } else {
-                    1.0
-                };
-                paid += (law.states[at][e][0].exp() * retained - h.strike) * law.discounts[at];
+                paid += (law.states[at][e][0].exp() * retained(at) - h.strike) * law.discounts[at];
             }
-            let (value, gradient) = if time < h.maturity {
-                forward_terms(t.prepared, q, time, h.maturity, h.strike)
+            let (value, [log_delta, rate, delta]) = if time < h.maturity {
+                forward_terms(
+                    t.prepared,
+                    law.states[sim][e],
+                    time,
+                    h.maturity,
+                    h.strike,
+                    retained(sim),
+                )
             } else {
                 (T::zero(), [T::zero(); 3])
             };
@@ -733,13 +728,9 @@ fn add_quote_hedges<T: SensitivityImScalar, const F: usize>(
                 .mapping
                 .iter()
                 .map(|f| match f {
-                    ConvertibleImFactorMapping::EquityLogSpot(id) if id == t.equity_id => {
-                        gradient[0]
-                    }
-                    ConvertibleImFactorMapping::EquitySpotDelta(id) if id == t.equity_id => {
-                        gradient[0] / q[0].exp()
-                    }
-                    ConvertibleImFactorMapping::DomesticRateState => gradient[1],
+                    ConvertibleImFactorMapping::EquityLogSpot(id) if id == t.equity_id => log_delta,
+                    ConvertibleImFactorMapping::EquitySpotDelta(id) if id == t.equity_id => delta,
+                    ConvertibleImFactorMapping::DomesticRateState => rate,
                     _ => T::zero(),
                 })
                 .collect();
@@ -1179,7 +1170,11 @@ impl ConvertibleQuoteNovationReport {
             HedgeSearchStatus::InfeasibleGrid
         };
         if self.status != expected_status
-            || self.feasible_points.is_some_and(|n| n > self.priced_leaves)
+            || self
+                .feasible_points
+                .is_some_and(|n| n > self.priced_leaves || (n > 0) != self.winner.is_some())
+            || (self.pruned_points > 0 && (self.winner.is_none() || self.feasible_points.is_some()))
+            || self.priced_leaves == 0
         {
             return Err(netting_input("quote search status/feasibility mismatch"));
         }
@@ -1267,50 +1262,111 @@ impl ConvertibleQuoteNovationReport {
             )
     }
 
-    /// Reconstruct inventory and cash from the canonical mixed-radix winner
-    /// indices.  The displayed winner payload is not an independent source of
-    /// truth for settlement, execution fees or remaining face.
+    /// Reconstruct cash and inventory, then reprice the selected decision
+    /// on the supplied grid, including margin paths and sensitivities.
+    /// This check does not repeat the search for a better decision.
     pub fn validate_against_grid<const F: usize>(
         &self,
         grid: &PreparedConvertibleQuoteNovationGrid<'_, F>,
     ) -> Result<(), AscotXvaError> {
+        self.validate_layout(grid)?;
+        if let Some(winner) = &self.winner {
+            let ns = grid.scenes[0].sets.len();
+            for (i, set) in winner.sets.iter().enumerate() {
+                let expected =
+                    grid.winner_primitive(i / ns, i % ns, &winner.indices, &set.remaining_face)?;
+                if set.primitive != expected {
+                    return Err(netting_input("quote winner differs from selected decision"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_layout<const F: usize>(
+        &self,
+        grid: &PreparedConvertibleQuoteNovationGrid<'_, F>,
+    ) -> Result<(), AscotXvaError> {
         self.validate()?;
+        if self.total_points != grid.total
+            || self.canonical_points != grid.budget
+            || self.legs != grid.legs
+            || self.novations != grid.novations
+            || self.hedges != grid.hedges
+            || self.pullbacks != grid.pullbacks
+        {
+            return Err(netting_input("quote report/grid mismatch"));
+        }
         let Some(winner) = &self.winner else {
             return Ok(());
         };
-        if winner.rank >= grid.budget || winner.indices.len() != grid.radices.len() {
-            return Err(netting_input("quote winner decision index out of range"));
-        }
         let finance = grid.finance(&winner.indices);
-        let hedge_fees = grid
-            .hedges
-            .iter()
-            .enumerate()
-            .map(|(i, h)| {
-                h.hedge
-                    .execution
-                    .at(h.quantities[winner.indices[grid.outer_count() + i]])
-            })
-            .sum::<f64>();
-        if winner.settlement_cash.to_bits() != finance.cash.to_bits()
+        let fees = grid.execution_fees(&winner.indices, finance.fees);
+        if !finance.feasible
+            || !finance.finite
+            || winner.settlement_cash.to_bits() != finance.cash.to_bits()
             || winner.compressed_gross.to_bits() != finance.compressed.to_bits()
             || winner.novated_gross.to_bits() != finance.novated.to_bits()
-            || winner.execution_fees.to_bits() != (finance.fees + hedge_fees).to_bits()
+            || winner.execution_fees.to_bits() != fees.to_bits()
         {
             return Err(netting_input(
                 "quote winner cash/inventory reconstruction mismatch",
             ));
         }
+        let ns = finance.remaining.len();
+        let mut cells = Vec::with_capacity(winner.sets.len());
         for (i, set) in winner.sets.iter().enumerate() {
-            let expected = &finance.remaining[i % finance.remaining.len()];
-            if set
-                .remaining_face
-                .iter()
-                .zip(expected)
-                .any(|(a, b)| a.to_bits() != b.to_bits())
+            let scene = &grid.scenes[i / ns];
+            let cached = &scene.sets[i % ns];
+            let owner = cached.owner;
+            let cfg = &owner.config;
+            let expected = &finance.remaining[i % ns];
+            if set.scene_id != scene.scenario_id
+                || set.counterparty_id != cfg.csa.counterparty_id
+                || set.primitive.netting_set_id != cfg.csa.netting_set_id
+                || set.primitive.factors != cached.factors
+                || set.primitive.times != cfg.horizon_times[..cfg.exposure_horizon_count]
+                || !set
+                    .remaining_face
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(expected.iter().map(|x| x.to_bits()))
+                || set
+                    .original_bindings
+                    .iter()
+                    .zip(&owner.trades)
+                    .any(|(b, t)| !b.matches_trade(t))
             {
-                return Err(netting_input("quote remaining face is not canonical"));
+                return Err(netting_input(
+                    "quote winner legal set or inventory mismatch",
+                ));
             }
+            cells.push(QuoteCell {
+                values: set.primitive.values,
+                posted: set.primitive.expected_posted_im.clone(),
+                gross: expected.iter().map(|x| x.abs()).sum(),
+            });
+        }
+        let mut limits = Vec::new();
+        let (objective, feasible) = grid
+            .score(
+                winner.rank,
+                finance.cash,
+                fees,
+                &mut vec![[0.0; 10]; grid.scenes.len()],
+                &mut limits,
+                |sc, s| Ok(&cells[sc * ns + s]),
+            )
+            .map_err(|e| e.cause)?;
+        if !feasible
+            || objective.to_bits() != winner.objective.to_bits()
+            || !winner
+                .limits
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(limits.iter().map(|x| x.to_bits()))
+        {
+            return Err(netting_input("quote winner objective or limits mismatch"));
         }
         Ok(())
     }
@@ -1419,17 +1475,14 @@ impl<const F: usize> PreparedConvertibleQuoteNovationGrid<'_, F> {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        let mut used = original
-            .iter()
-            .map(|v| vec![0.0; v.len()])
-            .collect::<Vec<_>>();
-        let mut incoming = used.clone();
+        let mut used = empty_orders(&original);
+        let mut incoming = BTreeMap::<_, Vec<f64>>::new();
         let (mut cash, mut fees, mut compressed, mut novated) = (0.0, 0.0, 0.0, 0.0);
         let mut unwinds = Vec::new();
         for (i, l) in self.legs.iter().enumerate() {
             let (s, t) = self.bindings[i];
             let face = indices[i] as f64 * l.face_per_lot * original[s][t].signum();
-            used[s][t] += face;
+            used[s][t].add(face);
             let settlement = face * l.cash_price_per_face;
             cash += settlement;
             fees += l.execution.at(-face);
@@ -1445,34 +1498,24 @@ impl<const F: usize> PreparedConvertibleQuoteNovationGrid<'_, F> {
             let (a, b) = self.routes[i];
             let face =
                 l.face_quantities[indices[self.legs.len() + i]] * original[a.0][a.1].signum();
-            used[a.0][a.1] += face;
-            incoming[b.0][b.1] += face;
+            used[a.0][a.1].add(face);
+            incoming.entry(b).or_default().push(face);
             fees += l.execution.at(face);
             novated += face.abs();
         }
-        let feasible = !used
+        let (mut remaining, capacity) = retained_positions(&used, &original);
+        let feasible = capacity && self.groups.iter().all(|g| preserves_claim(g, &unwinds));
+        // A receipt cannot finance an otherwise infeasible order. Apply
+        // the receipts only after checking outgoing faces against the source.
+        let mut finite = [cash, fees, compressed, novated]
             .iter()
-            .zip(&original)
-            .any(|(u, o)| u.iter().zip(o).any(|(u, o)| u.abs() > o.abs()))
-            && self.groups.iter().all(|g| preserves_claim(g, &unwinds));
-        let remaining = original
-            .iter()
-            .zip(&used)
-            .zip(&incoming)
-            .map(|((o, u), a)| {
-                o.iter()
-                    .zip(u)
-                    .zip(a)
-                    .map(|((o, u), a)| o - u + a)
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let finite = [cash, fees, compressed, novated]
-            .iter()
-            .chain(used.iter().flatten())
-            .chain(incoming.iter().flatten())
-            .chain(remaining.iter().flatten())
-            .all(|x| x.is_finite());
+            .chain(used.iter().flatten().map(|o| &o.total))
+            .all(|v| v.is_finite());
+        for ((s, t), receipts) in incoming {
+            finite &= receipts.iter().sum::<f64>().is_finite();
+            remaining[s][t] = used[s][t].remaining(original[s][t], &receipts);
+        }
+        finite &= remaining.iter().flatten().all(|v| v.is_finite());
         QuoteFinance {
             remaining,
             cash,
@@ -1483,6 +1526,100 @@ impl<const F: usize> PreparedConvertibleQuoteNovationGrid<'_, F> {
             finite,
         }
     }
+    fn execution_fees(&self, indices: &[usize], initial: f64) -> f64 {
+        self.hedges
+            .iter()
+            .enumerate()
+            .fold(initial, |fees, (i, h)| {
+                fees + h
+                    .hedge
+                    .execution
+                    .at(h.quantities[indices[self.outer_count() + i]])
+            })
+    }
+
+    /// Use the same legal-set order to score leaves and reconstruct reports.
+    fn score<'a>(
+        &self,
+        rank: usize,
+        cash: f64,
+        fees: f64,
+        values: &mut [[f64; 10]],
+        limits: &mut Vec<f64>,
+        cell: impl Fn(usize, usize) -> Result<&'a QuoteCell, AscotXvaError>,
+    ) -> Result<(f64, bool), ConvertibleQuoteSearchError> {
+        let g = self;
+        values.fill([0.0; 10]);
+        for (sc, scene) in g.scenes.iter().enumerate() {
+            for (s, _) in scene.sets.iter().enumerate() {
+                let c =
+                    cell(sc, s).map_err(|e| QuoteSearch::<F>::error(rank, Some(sc), Some(s), e))?;
+                for (v, x) in values[sc].iter_mut().zip(c.values) {
+                    *v += x;
+                }
+            }
+            super::cross_factor::identities(&mut values[sc]);
+        }
+        let mut feasible = true;
+        limits.clear();
+        for l in &g.limits {
+            let sc = g
+                .scenes
+                .iter()
+                .position(|s| s.scenario_id == l.scenario_id)
+                .unwrap();
+            let mut v = 0.0;
+            for (s, set) in g.scenes[sc].sets.iter().enumerate().filter(|(_, s)| {
+                l.netting_set_id
+                    .as_ref()
+                    .is_none_or(|id| id == s.owner.config.csa.netting_set_id)
+            }) {
+                let c =
+                    cell(sc, s).map_err(|e| QuoteSearch::<F>::error(rank, Some(sc), Some(s), e))?;
+                v += match l.metric {
+                    ConvertibleStressLimitMetric::TotalXvaCost => c.values[8],
+                    ConvertibleStressLimitMetric::GrossFace => c.gross,
+                    ConvertibleStressLimitMetric::PostedIm { time } => {
+                        c.posted[set
+                            .owner
+                            .config
+                            .horizon_times
+                            .iter()
+                            .position(|x| *x == time)
+                            .unwrap()]
+                    }
+                    _ => unreachable!(),
+                };
+            }
+            if !v.is_finite() {
+                return Err(QuoteSearch::<F>::error(
+                    rank,
+                    Some(sc),
+                    None,
+                    netting_input("quote proposal limit overflow"),
+                ));
+            }
+            feasible &= l.lower.is_none_or(|b| v >= b) && l.upper.is_none_or(|b| v <= b);
+            limits.push(v);
+        }
+        let objective = g
+            .weights
+            .iter()
+            .map(|&(sc, w)| w * (values[sc][8] - values[sc][7]))
+            .sum::<f64>()
+            - cash
+            + 0.0
+            + fees;
+        if !objective.is_finite() {
+            return Err(QuoteSearch::<F>::error(
+                rank,
+                None,
+                None,
+                netting_input("quote proposal objective overflow"),
+            ));
+        }
+        Ok((objective, feasible))
+    }
     fn hedges_for(&self, s: usize, indices: &[usize]) -> Vec<(&ConvertibleAtParQuoteHedge, f64)> {
         self.hedges
             .iter()
@@ -1491,6 +1628,22 @@ impl<const F: usize> PreparedConvertibleQuoteNovationGrid<'_, F> {
             .map(|(i, h)| (&h.hedge, h.quantities[indices[self.outer_count() + i]]))
             .collect()
     }
+
+    fn winner_primitive(
+        &self,
+        scene: usize,
+        s: usize,
+        indices: &[usize],
+        remaining: &[f64],
+    ) -> Result<ConvertibleCrossFactorCurvatureSummary, AscotXvaError> {
+        let set = &self.scenes[scene].sets[s];
+        let hedges = self.hedges_for(s, indices);
+        let report = set.report_augmented(remaining, &[], &|t, l, p| {
+            add_quote_hedges(set, t, l, p, &hedges)
+        })?;
+        Ok(report.to_summary())
+    }
+
     fn tables(&self, envelopes: bool) -> (Vec<QuoteTable>, usize) {
         let mut tables = Vec::new();
         let mut count = 0;
@@ -1548,7 +1701,7 @@ impl<const F: usize> PreparedConvertibleQuoteNovationGrid<'_, F> {
                                     values[k] += row[k] / run.paths.len() as f64;
                                 }
                             }
-                            scalar_identities(&mut values);
+                            super::cross_factor::identities(&mut values);
                             if values.iter().any(|x| !x.is_finite()) {
                                 return Err(netting_input("local quote score overflow"));
                             }
@@ -1585,11 +1738,6 @@ impl<const F: usize> PreparedConvertibleQuoteNovationGrid<'_, F> {
         (tables, count)
     }
 }
-fn scalar_identities(v: &mut [f64; 10]) {
-    v[5] = v[2] - v[3] + v[4];
-    v[8] = v[0] - v[1] + v[5] + v[6];
-    v[9] = v[7] - v[8];
-}
 fn interval_identities(v: &mut [Interval; 10]) {
     v[5] = v[2].minus(v[3]).plus(v[4]);
     v[8] = v[0].minus(v[1]).plus(v[5]).plus(v[6]);
@@ -1605,27 +1753,23 @@ struct QuoteSearch<'g, 'a, const F: usize> {
     values: Vec<[f64; 10]>,
     limit_values: Vec<f64>,
 }
-pub(super) struct QuoteBest {
-    pub(super) rank: usize,
-    pub(super) indices: Vec<usize>,
-    pub(super) objective: f64,
-    pub(super) compressed: f64,
-    pub(super) novated: f64,
-    pub(super) fees: f64,
-    pub(super) limits: Vec<f64>,
+struct QuoteBest {
+    rank: usize,
+    indices: Vec<usize>,
+    objective: f64,
+    compressed: f64,
+    novated: f64,
+    fees: f64,
+    limits: Vec<f64>,
 }
-pub(super) fn quote_improves(
+/// Lower cost, then more compression, less novation and earlier caller rank.
+pub(super) fn quote_order_key(
     objective: f64,
     compressed: f64,
     novated: f64,
     rank: usize,
-    b: &QuoteBest,
-) -> bool {
-    objective < b.objective
-        || (objective == b.objective
-            && (compressed > b.compressed
-                || (compressed == b.compressed
-                    && (novated < b.novated || (novated == b.novated && rank < b.rank)))))
+) -> (f64, f64, f64, usize) {
+    (objective, -compressed, novated, rank)
 }
 impl<const F: usize> QuoteSearch<'_, '_, F> {
     fn error(
@@ -1761,13 +1905,7 @@ impl<const F: usize> QuoteSearch<'_, '_, F> {
         self.report.priced_leaves += 1;
         let g = self.g;
         let ns = g.scenes[0].sets.len();
-        let mut fees = finance.fees;
-        for (i, h) in g.hedges.iter().enumerate() {
-            fees += h
-                .hedge
-                .execution
-                .at(h.quantities[indices[g.outer_count() + i]]);
-        }
+        let fees = g.execution_fees(indices, finance.fees);
         if !finance.finite || !fees.is_finite() {
             return Err(Self::error(
                 rank,
@@ -1779,83 +1917,25 @@ impl<const F: usize> QuoteSearch<'_, '_, F> {
         if !finance.feasible {
             return Ok(None);
         }
-        let values = &mut self.values;
-        values.fill([0.0; 10]);
-        for (sc, scene) in g.scenes.iter().enumerate() {
-            for (s, _) in scene.sets.iter().enumerate() {
-                let table = &self.tables[sc * ns + s];
-                let c = table.cells[table.index(indices)]
-                    .as_ref()
-                    .map_err(|e| Self::error(rank, Some(sc), Some(s), e.clone()))?;
-                for (v, x) in values[sc].iter_mut().zip(c.values) {
-                    *v += x;
-                }
-            }
-            scalar_identities(&mut values[sc]);
-        }
-        let mut feasible = true;
         let limits = &mut self.limit_values;
-        limits.clear();
-        for l in &g.limits {
-            let sc = g
-                .scenes
-                .iter()
-                .position(|s| s.scenario_id == l.scenario_id)
-                .unwrap();
-            let mut v = 0.0;
-            for (s, set) in g.scenes[sc].sets.iter().enumerate().filter(|(_, s)| {
-                l.netting_set_id
-                    .as_ref()
-                    .is_none_or(|id| id == s.owner.config.csa.netting_set_id)
-            }) {
+        let (objective, feasible) = g.score(
+            rank,
+            finance.cash,
+            fees,
+            &mut self.values,
+            limits,
+            |sc, s| {
                 let table = &self.tables[sc * ns + s];
-                let c = table.cells[table.index(indices)].as_ref().unwrap();
-                v += match l.metric {
-                    ConvertibleStressLimitMetric::TotalXvaCost => c.values[8],
-                    ConvertibleStressLimitMetric::GrossFace => c.gross,
-                    ConvertibleStressLimitMetric::PostedIm { time } => {
-                        c.posted[set
-                            .owner
-                            .config
-                            .horizon_times
-                            .iter()
-                            .position(|x| *x == time)
-                            .unwrap()]
-                    }
-                    _ => unreachable!(),
-                };
-            }
-            if !v.is_finite() {
-                return Err(Self::error(
-                    rank,
-                    Some(sc),
-                    None,
-                    netting_input("quote proposal limit overflow"),
-                ));
-            }
-            feasible &= l.lower.is_none_or(|b| v >= b) && l.upper.is_none_or(|b| v <= b);
-            limits.push(v);
-        }
-        let objective = g
-            .weights
-            .iter()
-            .map(|&(sc, w)| w * (values[sc][8] - values[sc][7]))
-            .sum::<f64>()
-            - finance.cash
-            + 0.0
-            + fees;
-        if !objective.is_finite() {
-            return Err(Self::error(
-                rank,
-                None,
-                None,
-                netting_input("quote proposal objective overflow"),
-            ));
-        }
+                table.cells[table.index(indices)]
+                    .as_ref()
+                    .map_err(Clone::clone)
+            },
+        )?;
         if feasible {
             self.feasible += 1;
             let improve = self.best.as_ref().is_none_or(|b| {
-                quote_improves(objective, finance.compressed, finance.novated, rank, b)
+                quote_order_key(objective, finance.compressed, finance.novated, rank)
+                    < quote_order_key(b.objective, b.compressed, b.novated, b.rank)
             });
             if improve {
                 self.best = Some(QuoteBest {
@@ -1896,7 +1976,7 @@ impl<const F: usize> QuoteSearch<'_, '_, F> {
                 let end = (rank + self.g.suffix[depth]).min(self.g.budget);
                 let mut copy = indices.to_vec();
                 for r in rank..end {
-                    decode(r, &self.g.radices, &mut copy);
+                    decode_quote_rank(r, &self.g.radices, &mut copy);
                     let before = self.report.priced_leaves;
                     let objective = self.leaf(r, &copy, finance)?;
                     self.report.priced_leaves = before; // verification is outside timed search
@@ -1928,7 +2008,7 @@ impl<const F: usize> QuoteSearch<'_, '_, F> {
         Ok(())
     }
 }
-fn decode(mut rank: usize, radices: &[usize], indices: &mut [usize]) {
+pub(super) fn decode_quote_rank(mut rank: usize, radices: &[usize], indices: &mut [usize]) {
     for (i, &r) in radices.iter().enumerate().rev() {
         indices[i] = rank % r;
         rank /= r;
@@ -1988,7 +2068,7 @@ fn solve_quote_grid<const F: usize>(
     let width = g.suffix[outer];
     let mut indices = vec![0; g.radices.len()];
     for start in (0..g.budget).step_by(width) {
-        decode(start, &g.radices, &mut indices);
+        decode_quote_rank(start, &g.radices, &mut indices);
         let finance = g.finance(&indices);
         search.visit(start, outer, &mut indices, &finance, bnb)?;
     }
@@ -1997,15 +2077,12 @@ fn solve_quote_grid<const F: usize>(
         let mut sets = Vec::new();
         for (sc, scene) in g.scenes.iter().enumerate() {
             for (s, set) in scene.sets.iter().enumerate() {
-                let hedges = g.hedges_for(s, &best.indices);
                 let error = |e| QuoteSearch::<F>::error(best.rank, Some(sc), Some(s), e);
-                let primitive = set
-                    .report_augmented(&finance.remaining[s], &[], &|t, l, p| {
-                        add_quote_hedges(set, t, l, p, &hedges)
-                    })
+                let primitive = g
+                    .winner_primitive(sc, s, &best.indices, &finance.remaining[s])
                     .map_err(error)?;
                 let map = &g.pullbacks[sc * scene.sets.len() + s];
-                let quotes = map.channels(primitive.channels).map_err(error)?;
+                let quotes = map.summary_channels(&primitive).map_err(error)?;
                 let desk = quotes
                     .iter()
                     .map(|q| q.desk_units(&map.quote_units))
@@ -2019,19 +2096,10 @@ fn solve_quote_grid<const F: usize>(
                         .owner
                         .trades
                         .iter()
-                        .map(|t| ConvertibleNettingTradeBinding {
-                            trade_id: t.trade_id.into(),
-                            issuer_id: t.issuer_id.into(),
-                            equity_id: t.equity_id.into(),
-                            signed_face_notional: t.signed_face_notional,
-                            contract: t.prepared.contract().clone(),
-                            market: t.prepared.market().clone(),
-                            model: *t.prepared.model(),
-                            payoff: t.payoff.clone(),
-                        })
+                        .map(|t| t.binding(t.signed_face_notional))
                         .collect(),
                     remaining_face: finance.remaining[s].clone(),
-                    primitive: primitive.to_summary(),
+                    primitive,
                     quotes,
                     desk_quotes: desk.try_into().unwrap(),
                 });
@@ -2069,11 +2137,7 @@ fn solve_quote_grid<const F: usize>(
     };
     search
         .report
-        .validate()
-        .map_err(|e| QuoteSearch::<F>::error(0, None, None, e))?;
-    search
-        .report
-        .validate_against_grid(g)
+        .validate_layout(g)
         .map_err(|e| QuoteSearch::<F>::error(0, None, None, e))?;
     Ok(search.report)
 }

@@ -1,7 +1,7 @@
 //! Plain in-advance stub coupons selecting one or two actual index deposits.
 //! At-par forecasts and timing/optionlet adjustments are not used here.
-use crate::{IborCouponValue, IndexMarket};
-use ql_ad::{Real, TapeScope};
+use crate::{IborCouponValue, IndexMarket, overnight_coupon::scaled_cash};
+use ql_ad::{RationalJet2Term, RationalJetCoeff, Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_curves::{RateIndex, RateIndexError, YieldTermStructure};
 use ql_time::{BusinessDayConvention, Date, DayCounter, Period, TimeError};
 use std::sync::Arc;
@@ -71,6 +71,7 @@ pub enum StubIborError {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StubIborCoupon {
     components: Vec<StubIborComponent>,
+    day_weights: [u32; 2],
     fixing: Date,
     payment: Date,
     accrual: f64,
@@ -145,14 +146,15 @@ impl StubIborCoupon {
         };
         let base = selected[0].1;
         let fixing = fixing_for(&base.index)?;
-        let weights = match selected {
-            [(short, _), (long, _)] => {
-                let w = f64::from(end.days().abs_diff(short.days()))
-                    / f64::from(long.days().abs_diff(short.days()));
-                [1. - w, w]
-            }
-            _ => [1., 0.],
+        let day_weights = match selected {
+            [(short, _), (long, _)] => [
+                long.days().abs_diff(end.days()),
+                end.days().abs_diff(short.days()),
+            ],
+            _ => [1, 0],
         };
+        let span = f64::from(day_weights[0] + day_weights[1]);
+        let weights = day_weights.map(|n| f64::from(n) / span);
         let mut components = Vec::with_capacity(selected.len());
         for (&(maturity_date, c), weight) in selected.iter().zip(weights) {
             if c.currency != base.currency
@@ -173,6 +175,7 @@ impl StubIborCoupon {
         }
         Ok(Self {
             components,
+            day_weights,
             fixing,
             payment,
             accrual,
@@ -218,13 +221,13 @@ impl StubIborCoupon {
             {
                 return Err(StubIborError::InvalidMarkets);
             }
-            let mut fixing = T::zero();
-            for c in &self.components {
+            let mut observations = [T::zero(); 2];
+            for (slot, c) in observations.iter_mut().zip(&self.components) {
                 let m = markets
                     .iter()
                     .find(|m| m.history.index() == &*c.index)
                     .ok_or(StubIborError::InvalidMarkets)?;
-                let observed = c.index.fixing(
+                *slot = c.index.fixing(
                     self.fixing,
                     m.as_of,
                     m.policy,
@@ -232,10 +235,27 @@ impl StubIborCoupon {
                     m.forward,
                     m.curve_clock,
                 )?;
-                fixing = observed.mul_add(T::from_f64(c.weight), fixing);
             }
+            let fixing = if self.components.len() == 1 {
+                observations[0]
+            } else {
+                // Keep the civil-day ratio until after netting both rates and
+                // their sensitivities. Rounded weights can spoil an exact offset.
+                let [a, b] = self.day_weights.map(|x| Wide::from_f64(f64::from(x)));
+                let span = u64::from(self.day_weights[0] + self.day_weights[1]);
+                let ratio = |w| RationalJetCoeff::new(w, span);
+                let value = ratio(a * observations[0].val() + b * observations[1].val());
+                T::lift_jet2_rational(
+                    &observations,
+                    value.to_f64(),
+                    &RationalJet2Term {
+                        grad: [ratio(a), ratio(b)],
+                        ..RationalJet2Term::zero()
+                    },
+                )
+            };
             let rate = gearing.mul_add(fixing, spread);
-            let amount = rate * self.accrual * notional;
+            let amount = scaled_cash(rate, self.accrual, notional);
             if !fixing.all_lanes_finite() || !rate.all_lanes_finite() || !amount.all_lanes_finite()
             {
                 return Err(StubIborError::InvalidValue);

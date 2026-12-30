@@ -47,3 +47,34 @@ impl From<DatedCashflowError> for DatedSwapVariantError {
         }
     }
 }
+
+// Accrued cash needs the index only if its level or gearing risk is live.
+// Full coupon reports still require the observed or projected index rate.
+fn accrued_cash<T: ql_ad::Real>(
+    fraction: f64,
+    notional: f64,
+    gearing: T,
+    spread: T,
+    matching_index: bool,
+    coupon_rate: impl FnOnce() -> Result<T, DatedSwapVariantError>,
+) -> Result<T, DatedSwapVariantError> {
+    if !notional.is_finite()
+        || notional < 0.
+        || !gearing.all_lanes_finite()
+        || !spread.all_lanes_finite()
+    {
+        return Err(DatedSwapVariantError::InvalidTerms);
+    }
+    if !matching_index {
+        return Err(RateIndexError::WrongHistory.into());
+    }
+    let rate = if gearing.val() == 0. && !gearing.has_nonzero_derivative_lanes() {
+        spread
+    } else {
+        coupon_rate()?
+    };
+    let cash = crate::overnight_coupon::scaled_cash(rate, fraction, notional);
+    cash.all_lanes_finite()
+        .then_some(cash)
+        .ok_or(DatedSwapVariantError::InvalidValue)
+}

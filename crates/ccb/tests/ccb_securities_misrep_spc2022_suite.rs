@@ -519,7 +519,7 @@ fn spc2022_art95_fifty_participating_investor_gate_and_opt_out() {
             .is_err()
     );
 
-    // 52 registered - 2 opt-outs = 50 participating succeeds; a further opt-out to 49 is rejected.
+    // Art. 36 preserves standing when a later withdrawal leaves only 49 participants.
     register_spc2022_special_representative_v17(&c, &mut state, &make_sra("r50", 52, 2)).unwrap();
     assert_eq!(state.representatives.len(), 1);
     let drop_to_49 = Spc2022NodeV17 {
@@ -538,18 +538,24 @@ fn spc2022_art95_fifty_participating_investor_gate_and_opt_out() {
         terminal_marks_fen: BTreeMap::new(),
         terminal: false,
     };
-    assert!(
-        advance_spc2022_v17(
-            &c,
-            &state,
-            &drop_to_49,
-            &[Spc2022ChoiceV17 {
-                stage: 0,
-                action_id: "opt".into(),
-            }],
-        )
-        .is_err()
-    );
+    let choose = [Spc2022ChoiceV17 {
+        stage: 0,
+        action_id: "opt".into(),
+    }];
+    let continued = advance_spc2022_v17(&c, &state, &drop_to_49, &choose)
+        .unwrap()
+        .state;
+    let active = &continued.representatives[0];
+    assert_eq!(active.registered_investors.len() - active.opt_out.len(), 49);
+    validate_spc2022_state_v17(&c, &continued).unwrap();
+    let repeated = Spc2022NodeV17 {
+        at: instant(Date::from_ymd(2024, 1, 12).unwrap()),
+        ..drop_to_49
+    };
+    assert!(advance_spc2022_v17(&c, &continued, &repeated, &choose).is_err());
+    let mut broken = continued;
+    broken.processed_ids.retain(|id| !id.starts_with("optout:"));
+    assert!(validate_spc2022_state_v17(&c, &broken).is_err());
 }
 
 #[test]
@@ -1434,4 +1440,769 @@ fn listed_prereorg_round_two_register_closure_and_creditor_only_cramdown() {
         .collect::<Vec<_>>();
     let ok = advance_listed_prereorg_v16(&creditor_supported, &s_cred, &n_cred_cram, &ch3).unwrap();
     assert_eq!(ok.state.snapshot().phase, ListedReorgPhaseV16::Confirmed);
+}
+fn q(value: u128) -> ExactRatio {
+    ExactRatio::integer(value)
+}
+fn trader(id: &str) -> ActorIdV11 {
+    ActorIdV11(id.into())
+}
+fn when(day: u8) -> InstitutionalInstant {
+    instant(Date::from_ymd(2024, 1, day).unwrap())
+}
+fn trade(id: &str, day: u8, side: Spc2022TradeSideV17, units: u64, price: u128) -> Spc2022TradeV17 {
+    Spc2022TradeV17 {
+        id: id.into(),
+        investor: trader("investor"),
+        account: trader(id),
+        security_or_series: statement().security_or_series,
+        side,
+        at: when(day),
+        units,
+        unit_price_fen: q(price),
+        commission_fen: q(0),
+        stamp_tax_fen: q(0),
+        source: "broker".into(),
+    }
+}
+fn finding(trades: &[Spc2022TradeV17]) -> Spc2022CausationFindingV17 {
+    Spc2022CausationFindingV17 {
+        statement_id: statement().id,
+        investor: trader("investor"),
+        linked_trade_ids: trades.iter().map(|t| t.id.clone()).collect(),
+        transaction_causation: true,
+        exclusion_flags: BTreeSet::new(),
+        loss_causation_evidence: "event".into(),
+        economic_exposure_id: "exposure".into(),
+    }
+}
+fn no_deductions() -> Spc2022ProvedDeductionsV17 {
+    Spc2022ProvedDeductionsV17 {
+        market_deduction_fen: q(0),
+        index_deduction_fen: q(0),
+        industry_deduction_fen: q(0),
+        issuer_event_deduction_fen: q(0),
+        other_cause_deduction_fen: q(0),
+        evidence_source: String::new(),
+    }
+}
+fn loss_for(trades: &[Spc2022TradeV17]) -> Result<Spc2022LossV17, CbPricingError> {
+    let cal = calendar();
+    let mut rows = market(&cal, 10);
+    for row in &mut rows {
+        row.traded_volume_units = 10;
+    }
+    compute_spc2022_loss_v17(
+        &cal,
+        &statement(),
+        &finding(trades),
+        trades,
+        &rows,
+        None,
+        &no_deductions(),
+    )
+}
+#[test]
+fn disclosure_and_benchmark_days_include_sales_and_repurchases() {
+    use Spc2022TradeSideV17::{Buy, Sell};
+    // Jiyuan court example in fen, preserving the published average prices and quantity.
+    let sale = [
+        trade("buy", 8, Buy, 50_000, 1031),
+        trade("sale", 10, Sell, 50_000, 957),
+    ];
+    assert_eq!(loss_for(&sale).unwrap().recoverable_loss_fen, q(3_700_000));
+    let legs = [
+        trade("repurchase", 23, Buy, 3, 121),
+        trade("sale", 9, Sell, 5, 80),
+        trade("late", 24, Buy, 2, 500),
+    ];
+    assert_eq!(
+        loss_for(&legs).unwrap().recoverable_loss_fen,
+        q(3 * 41 + 2 * 20)
+    );
+    let legs = [
+        trade("buy", 9, Buy, 5, 120),
+        trade("sale", 23, Sell, 3, 91),
+        trade("late", 24, Sell, 2, 1),
+    ];
+    assert_eq!(
+        loss_for(&legs).unwrap().recoverable_loss_fen,
+        q(3 * 29 + 2 * 20)
+    );
+}
+#[test]
+fn pre_disclosure_closures_release_average_basis_and_attached_fees() {
+    use Spc2022TradeSideV17::{Buy, Sell};
+    let mut buy = trade("buy", 8, Buy, 4, 125);
+    buy.commission_fen = q(4);
+    let mut close = trade("release", 9, Sell, 2, 400);
+    close.commission_fen = q(12);
+    let mut add = trade("add", 9, Buy, 1, 200);
+    add.at.sequence = 1;
+    let mut sell = trade("sale", 11, Sell, 2, 120);
+    sell.commission_fen = q(1);
+    let l = loss_for(&[add, sell, close, buy]).unwrap();
+    // Two old units and one new unit have a cost of 450. Two sell for 240 and one marks at 100.
+    assert_eq!(l.commission_tax_fen, q(3));
+    assert_eq!(l.recoverable_loss_fen, q(113));
+    assert_eq!(
+        loss_for(&[trade("b", 8, Buy, 2, 120), trade("s", 9, Sell, 2, 100)])
+            .unwrap()
+            .recoverable_loss_fen,
+        q(0)
+    );
+}
+#[test]
+fn profitable_exits_and_unexposed_fees_produce_no_injury() {
+    use Spc2022TradeSideV17::{Buy, Sell};
+    let mut opening = trade("buy", 9, Buy, 2, 101);
+    opening.commission_fen = q(2);
+    let mut exit = trade("sell", 10, Sell, 2, 120);
+    exit.stamp_tax_fen = q(1);
+    let loss = loss_for(&[opening, exit]).unwrap();
+    assert_eq!(loss.recoverable_loss_fen, q(0));
+    assert_eq!(loss.commission_tax_fen, q(0));
+}
+#[test]
+fn benchmark_uses_complete_inclusive_exchange_sessions_only() {
+    let cal = calendar();
+    let mut rows = market(&cal, 12);
+    for row in &mut rows {
+        row.traded_volume_units = 10;
+    }
+    let bench =
+        |rows: &[Spc2022MarketRowV17]| compute_spc2022_benchmark_price(&cal, &statement(), rows);
+    assert!(bench(&rows[1..]).is_err());
+    let mut gap = rows.clone();
+    gap.remove(3);
+    assert!(bench(&gap).is_err());
+    let mut weekend = rows.clone();
+    weekend[3].date = when(13).date;
+    assert!(bench(&weekend).is_err());
+    rows[10].free_float_units = 1234;
+    assert_eq!(bench(&rows).unwrap(), q(100));
+}
+#[test]
+fn duplicate_trades_and_invalid_sessions_cannot_change_a_finding() {
+    use Spc2022TradeSideV17::Buy;
+    let cal = calendar();
+    let t = trade("id", 9, Buy, 1, 200);
+    let f = finding(std::slice::from_ref(&t));
+    assert!(
+        compute_spc2022_loss_v17(
+            &cal,
+            &statement(),
+            &f,
+            &[t.clone(), t],
+            &market(&cal, 30),
+            None,
+            &no_deductions()
+        )
+        .is_err()
+    );
+    assert!(loss_for(&[trade("w", 13, Buy, 1, 200)]).is_err());
+}
+#[test]
+fn constant_high_price_has_a_representable_benchmark() {
+    let cal = calendar();
+    let mut rows = market(&cal, 30);
+    for row in &mut rows {
+        row.close_fen = q(u128::MAX - 3);
+    }
+    assert_eq!(
+        compute_spc2022_benchmark_price(&cal, &statement(), &rows).unwrap(),
+        q(u128::MAX - 3)
+    );
+}
+fn book() -> Spc2022ConfigV17 {
+    let cal = calendar();
+    config(cal.clone(), statement(), market(&cal, 30))
+}
+fn bare_loss(amount: u128) -> Spc2022LossV17 {
+    Spc2022LossV17 {
+        economic_exposure_id: "exposure".into(),
+        gross_investment_difference_fen: q(amount),
+        commission_tax_fen: q(0),
+        market_deduction_fen: q(0),
+        index_deduction_fen: q(0),
+        industry_deduction_fen: q(0),
+        issuer_event_deduction_fen: q(0),
+        other_cause_deduction_fen: q(0),
+        recoverable_loss_fen: q(amount),
+        conversion_credit_fen: q(0),
+        advance_fen: q(0),
+        residual_claim_fen: q(amount),
+    }
+}
+fn participant(id: &str, role: Spc2022LiabilityRoleV17) -> Spc2022LiabilityPartyV17 {
+    Spc2022LiabilityPartyV17 {
+        party: trader(id),
+        role,
+        professional_scope_evidence: "scope".into(),
+        fault_evidence: "finding".into(),
+        diligence_evidence: "record".into(),
+        proportional_fraction: q(1),
+        joint_liability_cap_fen: q(100),
+        recourse_paid_fen: q(0),
+        no_fault_defense_proved: false,
+    }
+}
+fn advance_case(id: &str, amount: u128) -> Spc2022AdvanceV17 {
+    Spc2022AdvanceV17 {
+        advance_id: id.into(),
+        payer: trader("issuer"),
+        investor_protection_institution: trader("ipi"),
+        mandate: "advance agreement".into(),
+        covered_loss_ids: vec!["exposure".into()],
+        offered_at: when(11),
+        accepted_at: Some(when(12)),
+        escrow_account: trader("ipi"),
+        paid_fen: q(amount),
+        subrogated_fen: q(amount),
+        recourse_source: "mandate".into(),
+    }
+}
+fn demand(id: &str, amount: u128) -> Spc2022ClaimV17 {
+    Spc2022ClaimV17 {
+        claim_id: id.into(),
+        debtor: trader("issuer"),
+        origin: Spc2022ClaimOriginV17::OriginalCbDebt,
+        rank: Spc2022ClaimRankV17::OrdinaryCbTort,
+        collateral_id: None,
+        admitted_loss_fen: q(amount),
+        recoverable_loss_fen: q(amount),
+        paid_fen: 0,
+        residual_fen: q(amount),
+        discharged_fen: q(0),
+        receipts_fen: q(0),
+        economic_exposure_id: format!("claim-{id}"),
+        source_claim_id: None,
+    }
+}
+fn rank_pool(amount: u128, claims: Vec<Spc2022ClaimV17>) -> Spc2022WaterfallPoolV17 {
+    Spc2022WaterfallPoolV17 {
+        pool_id: "pool".into(),
+        opening_cash_fen: amount,
+        advance_funding_fen: 0,
+        realised_proceeds_fen: 0,
+        admin_cost_fen: 0,
+        whole_fen_paid: 0,
+        residual_cash_fen: amount,
+        claims,
+    }
+}
+fn spc_node(day: u8, terminal: bool, who: &str, action: Spc2022ActionV17) -> Spc2022NodeV17 {
+    Spc2022NodeV17 {
+        index: 0,
+        at: when(day),
+        stages: vec![Spc2022StageV17 {
+            actor: trader(who),
+            actions: vec![("act".into(), action)],
+        }],
+        successors: vec![],
+        terminal_marks_fen: BTreeMap::new(),
+        terminal,
+    }
+}
+fn spc_step(
+    c: &Spc2022ConfigV17,
+    s: &Spc2022StateV17,
+    node: &Spc2022NodeV17,
+) -> Result<Spc2022TransitionV17, CbPricingError> {
+    advance_spc2022_v17(
+        c,
+        s,
+        node,
+        &[Spc2022ChoiceV17 {
+            stage: 0,
+            action_id: "act".into(),
+        }],
+    )
+}
+fn distribute() -> Spc2022ActionV17 {
+    Spc2022ActionV17::AllocateWaterfall {
+        pool_id: "pool".into(),
+    }
+}
+
+#[test]
+fn pooled_claims_appear_in_rank_residuals_and_cannot_disappear_at_terminal() {
+    let mut c = book();
+    c.pools.push(rank_pool(60, vec![demand("bond", 100)]));
+    let s = initialize_spc2022_v17(&c).unwrap();
+    let node = spc_node(12, false, "administrator", distribute());
+    let t = spc_step(&c, &s, &node).unwrap();
+    let expected = ExactValueV11::from_fen(40).unwrap();
+    assert_eq!(t.claim_residual_fen, expected);
+    assert_eq!(
+        t.rank_residual_fen[&Spc2022ClaimRankV17::OrdinaryCbTort],
+        expected
+    );
+    let node = spc_node(12, true, "administrator", distribute());
+    assert!(spc_step(&c, &s, &node).is_err());
+    assert!(solve_spc2022_game_v17(&c, &s, &[node]).is_err());
+}
+
+#[test]
+fn pool_cash_and_payments_respect_the_cap_after_recovery_elsewhere() {
+    let mut c = book();
+    let mut claim = demand("bond", 100);
+    claim.recoverable_loss_fen = q(80);
+    claim.receipts_fen = q(15);
+    c.pools.push(rank_pool(100, vec![claim]));
+    let s = initialize_spc2022_v17(&c).unwrap();
+    let t = spc_step(&c, &s, &spc_node(12, false, "administrator", distribute())).unwrap();
+    let pool = &t.state.pools[0];
+    assert_eq!(
+        (
+            pool.claims[0].paid_fen,
+            pool.whole_fen_paid,
+            pool.residual_cash_fen
+        ),
+        (65, 65, 35)
+    );
+    assert_eq!(pool.claims[0].residual_fen, q(35));
+    assert!(
+        spc_step(
+            &c,
+            &t.state,
+            &spc_node(15, false, "administrator", distribute())
+        )
+        .is_err()
+    );
+}
+#[test]
+fn administrator_authority_and_pool_accounting_cannot_be_forged() {
+    let mut c = book();
+    c.pools.push(rank_pool(100, vec![demand("bond", 100)]));
+    let s = initialize_spc2022_v17(&c).unwrap();
+    assert!(spc_step(&c, &s, &spc_node(12, false, "stranger", distribute())).is_err());
+    for field in 0..5 {
+        let mut bad = s.clone();
+        let p = &mut bad.pools[0];
+        match field {
+            0 => {
+                p.whole_fen_paid = 40;
+                p.residual_cash_fen = 60;
+            }
+            1 => {
+                p.claims[0].paid_fen = 40;
+                p.claims[0].residual_fen = q(60);
+            }
+            2 => {
+                p.claims[0].debtor = trader("stranger");
+            }
+            3 => {
+                bad.pools.clear();
+            }
+            _ => {
+                bad.cash_fen.insert(trader("stranger"), 100);
+            }
+        }
+        assert!(
+            validate_spc2022_state_v17(&c, &bad).is_err(),
+            "field {field}"
+        );
+    }
+}
+#[test]
+fn duplicate_exposure_across_rank_partitions_cannot_be_paid_twice() {
+    let mut c = book();
+    let a = demand("bond", 100);
+    let b = Spc2022ClaimV17 {
+        claim_id: "duplicate".into(),
+        ..a.clone()
+    };
+    c.pools.push(rank_pool(200, vec![a, b]));
+    assert!(initialize_spc2022_v17(&c).is_err());
+}
+#[test]
+fn advances_reject_malformed_or_ambiguous_evidence_transactionally() {
+    let c = book();
+    let initial = initialize_spc2022_v17(&c).unwrap();
+    for field in 0..7 {
+        let mut s = initial.clone();
+        let mut loss = bare_loss(100);
+        let mut a = advance_case("advance", 20);
+        match field {
+            0 => a.accepted_at = Some(when(10)),
+            1 => a.covered_loss_ids.push("exposure".into()),
+            2 => a.covered_loss_ids.push("ambiguous".into()),
+            3 => a.recourse_source.clear(),
+            4 => loss.gross_investment_difference_fen = q(99),
+            5 => loss.commission_tax_fen.denominator = 0,
+            _ => {
+                loss.advance_fen = q(30);
+                loss.residual_claim_fen = q(70);
+            }
+        }
+        assert!(
+            offer_spc2022_advance_compensation_v17(&c, &mut s, &loss, &a).is_err(),
+            "field {field}"
+        );
+        assert_eq!(s, initial);
+    }
+}
+#[test]
+fn malformed_loss_and_duplicate_liability_roles_cannot_create_recourse() {
+    use Spc2022LiabilityRoleV17 as R;
+    let base = [
+        participant("issuer", R::Issuer),
+        participant("controller", R::Controller),
+    ];
+    let mut wrong = bare_loss(100);
+    wrong.other_cause_deduction_fen = q(20);
+    assert!(allocate_spc2022_liability_v17(&wrong, &base).is_err());
+    let mut duplicate = base.clone();
+    duplicate[1].party = trader("issuer");
+    assert!(allocate_spc2022_liability_v17(&bare_loss(100), &duplicate).is_err());
+    let mut paid = base.clone();
+    paid[0].recourse_paid_fen = q(101);
+    assert!(allocate_spc2022_liability_v17(&bare_loss(100), &paid).is_err());
+    paid[0].recourse_paid_fen = q(70);
+    let q = allocate_spc2022_liability_v17(&bare_loss(100), &paid).unwrap();
+    assert_eq!(q.recourse_fen[&trader("issuer")], ExactRatio::integer(20));
+}
+#[test]
+fn solver_and_transition_share_clock_menu_and_wallet_checks() {
+    let mut c = book();
+    c.opening_cash_fen.insert(trader("outside"), 17);
+    let mut s = initialize_spc2022_v17(&c).unwrap();
+    let node = spc_node(12, true, "issuer", Spc2022ActionV17::Wait);
+    let solved = solve_spc2022_game_v17(&c, &s, std::slice::from_ref(&node)).unwrap();
+    assert_eq!(
+        solved.values_fen.get(&trader("outside")),
+        Some(&ExactValueV11::from_fen(17).unwrap())
+    );
+    let mut duplicate = node.clone();
+    duplicate.stages[0]
+        .actions
+        .push(("act".into(), Spc2022ActionV17::Wait));
+    assert!(spc_step(&c, &s, &duplicate).is_err());
+    s.last_at = Some(node.at.clone());
+    assert!(spc_step(&c, &s, &node).is_err());
+    assert!(solve_spc2022_game_v17(&c, &s, &[node]).is_err());
+}
+fn converted() -> Spc2022ConversionV17 {
+    Spc2022ConversionV17 {
+        bond_id: "cb".into(),
+        holder: trader("investor"),
+        conversion_at: when(12),
+        face_fen: q(100),
+        conversion_price_fen: q(30),
+        whole_shares: 3,
+        cash_tail_fen: q(10),
+        economic_exposure_id: "exposure".into(),
+        cb_acquisition_basis_fen: q(130),
+        conversion_date_cb_mark_fen: q(80),
+        carried_share_basis_per_share_fen: q(40),
+    }
+}
+#[test]
+fn the_cb_mark_replaces_the_benchmark_once_for_a_converted_exposure() {
+    let cal = calendar();
+    let trades = [trade("bond", 9, Spc2022TradeSideV17::Buy, 1, 130)];
+    let calculate = |x: &Spc2022ConversionV17| {
+        compute_spc2022_loss_v17(
+            &cal,
+            &statement(),
+            &finding(&trades),
+            &trades,
+            &market(&cal, 30),
+            Some(x),
+            &no_deductions(),
+        )
+    };
+    let mut x = converted();
+    let l = calculate(&x).unwrap();
+    assert_eq!(l.conversion_credit_fen, q(80));
+    assert_eq!(l.recoverable_loss_fen, q(50));
+    x.conversion_date_cb_mark_fen = q(150);
+    assert_eq!(calculate(&x).unwrap().recoverable_loss_fen, q(0));
+    for field in 0..4 {
+        let mut bad = converted();
+        match field {
+            0 => bad.conversion_at = when(9),
+            1 => {
+                bad.whole_shares = 2;
+                bad.cash_tail_fen = q(40);
+                bad.carried_share_basis_per_share_fen = q(45);
+            }
+            2 => {
+                bad.carried_share_basis_per_share_fen = q(41);
+                bad.cb_acquisition_basis_fen = q(133);
+            }
+            _ => bad.holder = trader("other"),
+        }
+        assert!(calculate(&bad).is_err(), "field {field}");
+    }
+}
+#[test]
+fn advances_bind_the_investor_exact_acceptance_clock_and_one_loss() {
+    let mut c = book();
+    c.advances.push(advance_case("offer", 100));
+    let mut s = initialize_spc2022_v17(&c).unwrap();
+    s.losses.push(bare_loss(100));
+    s.findings.push(finding(&[]));
+    let accept = || Spc2022ActionV17::ElectAcceptAdvance {
+        advance_id: "offer".into(),
+        accept: true,
+    };
+    assert!(spc_step(&c, &s, &spc_node(11, false, "investor", accept())).is_err());
+    assert!(spc_step(&c, &s, &spc_node(12, false, "other", accept())).is_err());
+    let node = spc_node(12, true, "investor", accept());
+    let t = spc_step(&c, &s, &node).unwrap();
+    assert_eq!(t.state.losses[0].advance_fen, q(100));
+    let mut changed = t.state.clone();
+    changed.advances[0].paid_fen = q(99);
+    changed.advances[0].subrogated_fen = q(99);
+    assert!(validate_spc2022_state_v17(&c, &changed).is_err());
+    let mut with_wait = node;
+    with_wait.stages[0]
+        .actions
+        .push(("skip".into(), Spc2022ActionV17::Wait));
+    let solved = solve_spc2022_game_v17(&c, &s, &[with_wait]).unwrap();
+    assert_eq!(solved.policy.choices.values().next().unwrap(), "act");
+}
+#[test]
+fn disclosures_evidence_and_causation_have_distinct_one_shot_identities() {
+    use Spc2022ActionV17 as A;
+    let c = book();
+    let mut s = initialize_spc2022_v17(&c).unwrap();
+    s.findings.push(finding(&[]));
+    let disclosure = || A::DiscloseCorrect {
+        statement_id: "s1".into(),
+    };
+    assert!(spc_step(&c, &s, &spc_node(9, false, "issuer", disclosure())).is_err());
+    let s = spc_step(&c, &s, &spc_node(10, false, "issuer", disclosure()))
+        .unwrap()
+        .state;
+    let s = spc_step(
+        &c,
+        &s,
+        &spc_node(
+            11,
+            false,
+            "court",
+            A::SubmitEvidence {
+                evidence_id: "s1".into(),
+            },
+        ),
+    )
+    .unwrap()
+    .state;
+    let deny = || A::AdmitContestCausation {
+        finding_id: "exposure".into(),
+        admit: false,
+    };
+    assert!(spc_step(&c, &s, &spc_node(12, false, "other", deny())).is_err());
+    let s = spc_step(&c, &s, &spc_node(12, false, "court", deny()))
+        .unwrap()
+        .state;
+    assert!(!s.findings[0].transaction_causation);
+    assert!(spc_step(&c, &s, &spc_node(15, false, "court", deny())).is_err());
+}
+#[test]
+fn declined_or_cancelled_claims_cannot_reappear_through_a_forged_receipt() {
+    let c = book();
+    let s = initialize_spc2022_v17(&c).unwrap();
+    for marker in [
+        "pool:missing",
+        "advance:missing",
+        "optout:10:case:unknown",
+        "liability:unknown",
+        "evidence:unknown",
+    ] {
+        let mut changed = s.clone();
+        changed.processed_ids.insert(marker.into());
+        assert!(
+            validate_spc2022_state_v17(&c, &changed).is_err(),
+            "{marker}"
+        );
+    }
+}
+#[test]
+fn liability_receipts_without_an_explicit_recipient_and_exposure_are_unsupported() {
+    let mut c = book();
+    c.liability_parties
+        .push(participant("auditor", Spc2022LiabilityRoleV17::Auditor));
+    c.opening_cash_fen.insert(trader("auditor"), 90);
+    let s = initialize_spc2022_v17(&c).unwrap();
+    let node = spc_node(
+        12,
+        false,
+        "auditor",
+        Spc2022ActionV17::PostSponsorAuditorPayment {
+            party: trader("auditor"),
+            fen: q(25),
+        },
+    );
+    assert!(matches!(
+        spc_step(&c, &s, &node),
+        Err(CbPricingError::UnsupportedClause(_))
+    ));
+    assert_eq!(s.cash_fen[&trader("auditor")], 90);
+}
+#[test]
+fn processed_authority_and_advance_status_cannot_be_relabelled() {
+    use Spc2022ActionV17 as A;
+    let mut c = book();
+    c.advances.push(advance_case("offer", 60));
+    let mut s = initialize_spc2022_v17(&c).unwrap();
+    s.losses.push(bare_loss(100));
+    s.findings.push(finding(&[]));
+    let decision = |accept| A::ElectAcceptAdvance {
+        advance_id: "offer".into(),
+        accept,
+    };
+    let declined = spc_step(&c, &s, &spc_node(11, false, "investor", decision(false)))
+        .unwrap()
+        .state;
+    assert!(
+        spc_step(
+            &c,
+            &declined,
+            &spc_node(12, false, "investor", decision(true))
+        )
+        .is_err()
+    );
+    let paid = spc_step(&c, &s, &spc_node(12, false, "investor", decision(true))).unwrap();
+    assert_eq!(
+        paid.liability_residual_fen,
+        ExactValueV11::from_fen(40).unwrap()
+    );
+    let mut stale = paid.state.clone();
+    stale.last_at = Some(when(11));
+    assert!(validate_spc2022_state_v17(&c, &stale).is_err());
+    let mut fake = paid.state;
+    fake.advances.clear();
+    fake.losses[0] = bare_loss(100);
+    assert!(validate_spc2022_state_v17(&c, &fake).is_err());
+}
+
+#[test]
+fn resumed_game_retains_history_and_explicit_terminal_marks_override_the_wallet() {
+    let mut c = book();
+    c.opening_cash_fen.insert(trader("agent"), 90);
+    let initial = initialize_spc2022_v17(&c).unwrap();
+    let s = spc_step(
+        &c,
+        &initial,
+        &spc_node(11, false, "issuer", Spc2022ActionV17::Wait),
+    )
+    .unwrap()
+    .state;
+    let mut terminal = spc_node(12, true, "issuer", Spc2022ActionV17::Wait);
+    terminal.terminal_marks_fen.insert(trader("agent"), q(37));
+    terminal.terminal_marks_fen.insert(trader("observer"), q(4));
+    let result = solve_spc2022_game_v17(&c, &s, std::slice::from_ref(&terminal)).unwrap();
+    assert_eq!(
+        result.values_fen[&trader("agent")],
+        ExactValueV11::from_fen(37).unwrap()
+    );
+    assert_eq!(
+        result.values_fen[&trader("observer")],
+        ExactValueV11::from_fen(4).unwrap()
+    );
+    assert!(
+        result
+            .policy
+            .choices
+            .keys()
+            .all(|k| k.history.starts_with(&s.history))
+    );
+    verify_spc2022_deviation_v17(&c, &s, &[terminal], &result.policy).unwrap();
+}
+
+#[test]
+fn a_balanced_pool_cannot_skip_a_payable_senior_rank() {
+    let mut c = book();
+    let mut senior = demand("senior", 20);
+    senior.rank = Spc2022ClaimRankV17::SecuredCbCollateral;
+    senior.collateral_id = Some("asset".into());
+    let mut junior = demand("junior", 30);
+    junior.paid_fen = 10;
+    junior.residual_fen = q(20);
+    let mut pool = rank_pool(10, vec![junior, senior]);
+    pool.whole_fen_paid = 10;
+    pool.residual_cash_fen = 0;
+    c.pools.push(pool);
+    assert!(initialize_spc2022_v17(&c).is_err());
+}
+#[test]
+fn equal_sized_liability_allocations_require_distinct_supported_losses() {
+    use Spc2022LiabilityRoleV17 as R;
+    let mut c = book();
+    c.liability_parties = vec![
+        participant("issuer", R::Issuer),
+        participant("controller", R::Controller),
+    ];
+    let mut s = initialize_spc2022_v17(&c).unwrap();
+    let l = bare_loss(100);
+    let a = allocate_spc2022_liability_v17(&l, &c.liability_parties).unwrap();
+    s.losses.push(l.clone());
+    s.liabilities = vec![a.clone(), a];
+    assert!(validate_spc2022_state_v17(&c, &s).is_err());
+    s.losses.push(Spc2022LossV17 {
+        economic_exposure_id: "exposure-two".into(),
+        ..l
+    });
+    validate_spc2022_state_v17(&c, &s).unwrap();
+}
+#[test]
+fn an_auditor_label_alone_does_not_authorize_an_article_93_advance() {
+    let mut c = book();
+    c.liability_parties
+        .push(participant("audit", Spc2022LiabilityRoleV17::Auditor));
+    let mut s = initialize_spc2022_v17(&c).unwrap();
+    let loss = bare_loss(100);
+    let mut a = advance_case("payment", 40);
+    a.payer = trader("audit");
+    assert!(offer_spc2022_advance_compensation_v17(&c, &mut s, &loss, &a).is_err());
+    a.payer = c.controller.clone();
+    offer_spc2022_advance_compensation_v17(&c, &mut s, &loss, &a).unwrap();
+    validate_spc2022_state_v17(&c, &s).unwrap();
+}
+#[test]
+fn statements_are_disjoint_by_product_and_earliest_correction_even_on_a_weekend() {
+    use Spc2022TradeSideV17::{Buy, Sell};
+    let cal = calendar();
+    let mut stmt = statement();
+    stmt.disclosure_at = Some(when(17));
+    stmt.correction_at = Some(when(13));
+    let rows: Vec<_> = market(&cal, 30)
+        .into_iter()
+        .map(|mut row| {
+            row.traded_volume_units = 10;
+            row
+        })
+        .collect();
+    let mut trades = [
+        trade("one", 9, Buy, 8, 105),
+        trade("sale", 15, Sell, 3, 101),
+        trade("other", 10, Buy, 100, 1000),
+    ];
+    trades[2].investor = trader("other-product");
+    let f = finding(&trades[..2]);
+    let run = |f: &Spc2022CausationFindingV17| {
+        compute_spc2022_loss_v17(&cal, &stmt, f, &trades, &rows, None, &no_deductions())
+    };
+    assert_eq!(run(&f).unwrap().recoverable_loss_fen, q(37));
+    assert!(run(&finding(&trades)).is_err());
+    let mut excluded = f.clone();
+    excluded
+        .exclusion_flags
+        .insert(Spc2022ExclusionFlagV17::KnowledgeOrInsider);
+    assert_eq!(run(&excluded).unwrap().recoverable_loss_fen, q(0));
+}
+#[test]
+fn pre_disclosure_trade_profit_never_consumes_the_remaining_acquisition_basis() {
+    use Spc2022TradeSideV17::{Buy, Sell};
+    let mut a = trade("buy-one", 8, Buy, 2, 130);
+    a.at.sequence = 1;
+    let mut b = trade("buy-two", 8, Buy, 2, 170);
+    b.at.sequence = 2;
+    let exit = trade("close", 9, Sell, 3, 500);
+    let l = loss_for(&[exit, b, a]).unwrap();
+    assert_eq!(l.recoverable_loss_fen, q(50));
 }

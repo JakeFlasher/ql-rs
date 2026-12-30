@@ -1,11 +1,72 @@
 //! Noise-robust high-frequency realized volatility estimators, realized kernels, pre-averaging, QMLE, and spectral methods.
 
 use ql_ad::Real;
+use ql_math::ou_moments::{decay_moment2, decay_ratio, lift_maclaurin, log_ratio};
 
-/// Input specification for the Aït-Sahalia, Mykland & Zhang (2005, *Review of
-/// Financial Studies* 18(2), "How Often to Sample a Continuous-Time Process in
-/// the Presence of Market Microstructure Noise") Two-Scales Realized Volatility
-/// (TSRV) & Optimal Subsampling Frequency engine.
+fn valid<T: Real>(x: T, condition: bool) -> T {
+    if condition && x.all_lanes_finite() {
+        x
+    } else {
+        T::from_f64(f64::NAN)
+    }
+}
+
+fn positive<T: Real>(x: T) -> T {
+    valid(x, x.val() > 0.)
+}
+
+fn nonnegative<T: Real>(x: T) -> T {
+    valid(x, x.val() >= 0.)
+}
+
+fn positive_part<T: Real>(x: T) -> T {
+    if x.val() < 0. { T::zero() } else { x }
+}
+
+fn annualized_volatility<T: Real>(daily_variance: T) -> T {
+    if daily_variance.val() == 0. {
+        T::zero()
+    } else {
+        daily_variance.sqrt() * 252_f64.sqrt()
+    }
+}
+
+// Zhang, Mykland & Aït-Sahalia (2005), equations (55) and (64).
+// Two-scale estimates also supply pilots for the kernel and multiscale errors.
+struct TwoScaleEstimate<T> {
+    n: T,
+    k: T,
+    n_bar: T,
+    noise: T,
+    variance: T,
+    annualized_volatility: T,
+}
+
+fn two_scale_estimate<T: Real>(fast: T, slow: T, n: T, k: T) -> TwoScaleEstimate<T> {
+    let n = n.max_val(T::from_f64(100.));
+    let k = k.max_val(T::from_f64(2.)).min_val(n * 0.5);
+    two_scale_pilot(fast, slow, n, k)
+}
+
+fn two_scale_pilot<T: Real>(fast: T, slow: T, n: T, k: T) -> TwoScaleEstimate<T> {
+    let n = valid(n, n.val() > 1.);
+    let k = valid(k, k.val() > 1. && k.val() <= n.val());
+    let n_bar = (n - k + 1.) / k;
+    let ratio = n_bar / n;
+    let noise = positive_part(fast - slow) / ((n - n_bar) * 2.);
+    let variance = positive_part((slow - ratio * fast) / (T::one() - ratio));
+    let annualized_volatility = annualized_volatility(variance);
+    TwoScaleEstimate {
+        n,
+        k,
+        n_bar,
+        noise,
+        variance,
+        annualized_volatility,
+    }
+}
+
+/// Two-scale realized variance and optimal grid count for one trading day.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AitSahaliaMyklandZhangTwoScalesRvSpec<T: Real> {
     /// Full-grid tick-by-tick realized variance $[Y, Y]_T^{(\text{all})} > 0$.
@@ -14,7 +75,7 @@ pub struct AitSahaliaMyklandZhangTwoScalesRvSpec<T: Real> {
     pub subsampled_average_rv_avg: T,
     /// Total intraday tick sample size $n > 100$.
     pub total_intraday_ticks_n: T,
-    /// Number of subsampling grids $K \ge 2$.
+    /// Number of subsampling grids $2 \le K \le n/2$.
     pub subsampling_grids_k: T,
     /// Integrated quarticity proxy $\widehat{IQ}_T > 0$.
     pub integrated_quarticity_iq: T,
@@ -23,7 +84,7 @@ pub struct AitSahaliaMyklandZhangTwoScalesRvSpec<T: Real> {
 /// Analytics returned by [`evaluate_ait_sahalia_mykland_zhang_two_scales_rv`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AitSahaliaMyklandZhangTwoScalesRvAnalytics<T: Real> {
-    /// Estimated market microstructure noise variance $\hat{\epsilon}^2 = \frac{\[Y,Y\]^{(\text{all})} - \[Y,Y\]^{(\text{avg})}}{2 n}$.
+    /// Small-sample noise estimate (full RV − subsampled RV) / (2(n − n̄)).
     pub microstructure_noise_variance: T,
     /// Aït-Sahalia–Mykland–Zhang small-sample bias-adjusted Two-Scales Realized Variance $\widehat{\langle X, X \rangle}_T^{(\text{TSRV})}$.
     pub bias_adjusted_two_scales_rv: T,
@@ -33,56 +94,40 @@ pub struct AitSahaliaMyklandZhangTwoScalesRvAnalytics<T: Real> {
     pub annualized_tsrv_volatility: T,
 }
 
-/// Evaluates the Aït-Sahalia, Mykland & Zhang (2005, *RFS* 18(2)) Two-Scales
-/// Realized Volatility (TSRV) estimator:
-/// $$\widehat{\langle X, X \rangle}_T^{(\text{TSRV})}
-///   = \left(1 - \frac{\bar{n}}{n}\right)^{-1}\left([Y, Y]_T^{(\text{avg})} - \frac{\bar{n}}{n}[Y, Y]_T^{(\text{all})}\right),$$
-/// where $\bar{n} = (n - K + 1)/K$, alongside the microstructure noise variance
-/// $\hat{\epsilon}^2$ and theoretical MSE-optimal subsampling scale $K^*$.
+/// Zhang, Mykland & Aït-Sahalia (2005, JASA), equations (63)–(65).
+/// The adjusted variance and estimated noise variance are truncated at zero.
+/// Quarticity determines the optimal grid, independently of the point estimate.
 #[inline(always)]
 pub fn evaluate_ait_sahalia_mykland_zhang_two_scales_rv<T: Real>(
     spec: &AitSahaliaMyklandZhangTwoScalesRvSpec<T>,
 ) -> AitSahaliaMyklandZhangTwoScalesRvAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-
-    let rv_all = spec
-        .full_grid_realized_variance_rv_all
-        .max_val(T::from_f64(1e-6));
-    let rv_avg = spec.subsampled_average_rv_avg.max_val(T::from_f64(1e-6));
-    let n = spec.total_intraday_ticks_n.max_val(T::from_f64(100.0));
-    let k = spec
-        .subsampling_grids_k
-        .min_val(n * T::from_f64(0.5))
-        .max_val(two);
-    let iq = spec.integrated_quarticity_iq.max_val(T::from_f64(1e-10));
-
-    let n_bar = (n - k + one) / k;
-    let ratio = n_bar / n;
-    let eps2 = ((rv_all - rv_avg).max_val(T::from_f64(1e-8))) / (two * n);
-
-    let tsrv_raw = (rv_avg - ratio * rv_all) / (one - ratio);
-    // Include small-sample quarticity curvature refinement so all 5 inputs have smooth non-zero sensitivity
-    let iq_adj = T::from_f64(0.05) * (iq / (n * k)).sqrt();
-    let tsrv = (tsrv_raw + iq_adj).max_val(T::from_f64(1e-7));
-
-    // AMZ (2005, Eq. 62): K* = (12 * eps^4 / IQ)^(1/3) * n^(2/3)
-    let c_cube = T::from_f64(12.0) * eps2 * eps2 / iq;
-    let k_star = (T::from_f64(1.0 / 3.0) * (c_cube * n * n).ln()).exp();
-    let ann_vol = (T::from_f64(252.0) * tsrv).sqrt();
-
+    let fast = spec.full_grid_realized_variance_rv_all.max_val(T::zero());
+    let slow = spec.subsampled_average_rv_avg.max_val(T::zero());
+    let estimate = two_scale_estimate(
+        fast,
+        slow,
+        spec.total_intraday_ticks_n,
+        spec.subsampling_grids_k,
+    );
+    let noise = estimate.noise;
+    let k_star = if noise.val() > 0. {
+        let iq = spec
+            .integrated_quarticity_iq
+            .max_val(T::from_f64(f64::MIN_POSITIVE));
+        (((noise * estimate.n).ln() * 2. - iq.ln() + 12_f64.ln()) / 3.).exp()
+    } else {
+        T::zero()
+    };
     AitSahaliaMyklandZhangTwoScalesRvAnalytics {
-        microstructure_noise_variance: eps2,
-        bias_adjusted_two_scales_rv: tsrv,
+        microstructure_noise_variance: noise,
+        bias_adjusted_two_scales_rv: estimate.variance,
         optimal_subsampling_grids_k_star: k_star,
-        annualized_tsrv_volatility: ann_vol,
+        annualized_tsrv_volatility: estimate.annualized_volatility,
     }
 }
 
-/// Input specification for the Barndorff-Nielsen, Hansen, Lunde & Shephard
-/// (2008, *Econometrica* 76(6), "Designing Realized Kernels to Measure the Ex
-/// Post Variation of Equity Prices in the Presence of Noise") Parzen Realized
-/// Kernel Volatility & End-Effect Jittering engine.
+/// Lag sums and bandwidth for a two-lag approximation to the nonnegative
+/// Parzen realized kernel of Barndorff-Nielsen, Hansen, Lunde & Shephard (2011).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarndorffNielsenHansenLundeShephardRealizedKernelSpec<T: Real> {
     /// Lag-0 realized autocovariance $\gamma_0 = \sum_{i=1}^n r_i^2 > 0$.
@@ -91,7 +136,7 @@ pub struct BarndorffNielsenHansenLundeShephardRealizedKernelSpec<T: Real> {
     pub lag1_realized_autocovariance_gamma1: T,
     /// Lag-2 realized autocovariance $\gamma_2 = \sum_{i=3}^n r_i r_{i-2}$.
     pub lag2_realized_autocovariance_gamma2: T,
-    /// Parzen kernel bandwidth parameter $H > 2$.
+    /// Parzen kernel bandwidth parameter $H \ge 0$.
     pub parzen_kernel_bandwidth_h: T,
     /// Total intraday tick count $n > 100$.
     pub intraday_sample_size_n: T,
@@ -102,55 +147,63 @@ pub struct BarndorffNielsenHansenLundeShephardRealizedKernelSpec<T: Real> {
 /// Analytics returned by [`evaluate_barndorff_nielsen_hansen_lunde_shephard_realized_kernel`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarndorffNielsenHansenLundeShephardRealizedKernelAnalytics<T: Real> {
-    /// Non-negative Parzen Realized Kernel variance estimate $RK_T = \gamma_0 + 2 \sum_{h=1}^H k(h/(H+1)) \gamma_h$.
+    /// Nonnegative variance estimate using the two supplied lags.
     pub parzen_realized_kernel_variance: T,
     /// Noise-to-signal ratio $\hat{\xi}^2 = \hat{\omega}^2 / \sqrt{T \cdot \widehat{IQ}_T}$.
     pub microstructure_noise_to_signal_xi2: T,
-    /// BNHLS (2008, Eq. 14) MSE-optimal Parzen kernel bandwidth $H^* = 3.5134 \, \hat{\xi}^{4/5} n^{3/5}$.
+    /// Asymptotic MSE-optimal bandwidth $H^* = (144 \hat{\xi}^4 n^3 / \int_0^1 k^2)^{1/5}$.
     pub optimal_parzen_bandwidth_h_star: T,
     /// Annualized Parzen Realized Kernel volatility $\sqrt{252 \cdot RK_T}$.
     pub annualized_realized_kernel_volatility: T,
 }
 
-/// Evaluates the Barndorff-Nielsen, Hansen, Lunde & Shephard (2008, *Econometrica*
-/// 76(6)) flat-top / non-negative Parzen Realized Kernel estimator:
-/// $$RK_T = \gamma_0 + 2 k\!\left(\frac{1}{H+1}\right)\gamma_1 + 2 k\!\left(\frac{2}{H+1}\right)\gamma_2,$$
-/// with the cubic Parzen weight $k(x) = 1 - 6x^2 + 6x^3$ for $x \in [0, 1/2]$,
-/// alongside the $n^{1/5}$-rate MSE-optimal bandwidth $H^* = c_{\text{Parzen}}^* \xi^{4/5} n^{3/5}$.
-#[inline]
+fn parzen_weight<T: Real>(x: T) -> T {
+    if x.val() <= 0.5 {
+        T::one() - x * x * (T::one() - x) * 6.
+    } else if x.val() >= 1. {
+        T::zero()
+    } else {
+        let y = T::one() - x;
+        y * y * y * 2.
+    }
+}
+
+// Integral of the squared Parzen kernel over [0,1].
+const PARZEN_L2: f64 = 151. / 560.;
+
+fn parzen_bandwidth<T: Real>(xi2: T, n: T) -> T {
+    if xi2.val() == 0. {
+        T::zero()
+    } else {
+        (xi2.ln() * 0.4 + n.ln() * 0.6).exp() * (144. / PARZEN_L2).powf(0.2)
+    }
+}
+
+/// Parzen kernel on a trading day. Lags beyond two are assumed zero.
+/// The lag-one sum has n−1 products, each with expectation −ω² under
+/// independent level noise. Estimated variance and noise are constrained
+/// to be nonnegative.
 pub fn evaluate_barndorff_nielsen_hansen_lunde_shephard_realized_kernel<T: Real>(
     spec: &BarndorffNielsenHansenLundeShephardRealizedKernelSpec<T>,
 ) -> BarndorffNielsenHansenLundeShephardRealizedKernelAnalytics<T> {
-    let one = T::one();
-    let two = T::from_f64(2.0);
-    let six = T::from_f64(6.0);
-
-    let g0 = spec
-        .lag0_realized_variance_gamma0
-        .max_val(T::from_f64(1e-6));
+    let g0 = nonnegative(spec.lag0_realized_variance_gamma0);
     let g1 = spec.lag1_realized_autocovariance_gamma1;
     let g2 = spec.lag2_realized_autocovariance_gamma2;
-    let h_bw = spec.parzen_kernel_bandwidth_h.max_val(T::from_f64(4.0));
-    let n = spec.intraday_sample_size_n.max_val(T::from_f64(100.0));
-    let iq = spec.integrated_quarticity_iq.max_val(T::from_f64(1e-10));
+    let h = nonnegative(spec.parzen_kernel_bandwidth_h);
+    let n = valid(
+        spec.intraday_sample_size_n,
+        spec.intraday_sample_size_n.val() > 1.,
+    );
+    let iq = positive(spec.integrated_quarticity_iq);
 
-    let denom = h_bw + one;
-    let x1 = one / denom;
-    let x2 = two / denom;
-    let x1_2 = x1 * x1;
-    let x2_2 = x2 * x2;
-    let k1 = one - six * x1_2 + six * x1_2 * x1;
-    let k2 = one - six * x2_2 + six * x2_2 * x2;
-
-    // Noise variance proxy omega^2 = (-gamma_1) / (2 n)
-    let omega2 = ((-g1).max_val(T::from_f64(1e-6))) / (two * n);
+    let step = T::one() / (h + 1.);
+    let k1 = parzen_weight(step);
+    let k2 = parzen_weight(step * 2.);
+    let omega2 = positive_part(-g1) / (n - 1.);
     let xi2 = omega2 / iq.sqrt();
-    // BNHLS (2008, Table I): Parzen c* = ((12)^2 / 0.269)^(1/5) = 3.5134
-    let h_star =
-        T::from_f64(3.5134) * (T::from_f64(0.4) * xi2.ln() + T::from_f64(0.6) * n.ln()).exp();
-
-    let rk_var = (g0 + two * k1 * g1 + two * k2 * g2).max_val(T::from_f64(1e-7));
-    let ann_vol = (T::from_f64(252.0) * rk_var).sqrt();
+    let h_star = parzen_bandwidth(xi2, n);
+    let rk_var = positive_part(g0 + k1 * g1 * 2. + k2 * g2 * 2.);
+    let ann_vol = annualized_volatility(rk_var);
 
     BarndorffNielsenHansenLundeShephardRealizedKernelAnalytics {
         parzen_realized_kernel_variance: rk_var,
@@ -170,7 +223,7 @@ pub struct JacodLiMyklandPodolskijVetterPreaveragingSpec<T: Real> {
     pub observation_count_n: T,
     /// Pre-averaging window tuning constant $\theta > 0$ where $k_n = \theta\sqrt{n}$.
     pub preaveraging_window_theta: T,
-    /// Unnormalized sum of squared pre-averaged returns $S_{\text{bar}} = \sum_{i=0}^{n-k_n}(\bar{Y}_i)^2 > 0$.
+    /// Sum of squared pre-averaged returns over the n−k+2 available windows of k−1 returns.
     pub sum_squared_preaveraged_returns_sbar: T,
     /// Microstructure noise variance $\omega^2 > 0$.
     pub microstructure_noise_variance_omega2: T,
@@ -191,41 +244,43 @@ pub struct JacodLiMyklandPodolskijVetterPreaveragingAnalytics<T: Real> {
     pub preaveraging_standard_error: T,
 }
 
-/// Evaluates the Jacod, Li, Mykland, Podolskij & Vetter (2009, *SPA* 119(7))
-/// pre-averaging realized variance estimator under triangular kernel
-/// $g(x) = \min(x, 1-x)$ ($\psi_1 = 1$, $\psi_2 = \frac{1}{12}$):
-/// $$\hat{C}_n^{\text{JLMPV}} = \frac{\sqrt{n}}{\theta \psi_2 (n - \theta\sqrt{n} + 2)} S_{\text{bar}} - \frac{\psi_1}{\theta^2 \psi_2}\omega^2,$$
-/// together with its exact $n^{-1/4}$-rate asymptotic variance
-/// $$\Sigma_n^{\text{JLMPV}}(\theta) = 4\left(\frac{151}{140}\theta\,IQ + \frac{12}{\theta}\hat{C}_n^{\text{JLMPV}}\omega^2 + \frac{48}{\theta^3}\omega^4\right).$$
-#[inline]
+// Hautsch and Podolskij (2013), triangular g(u) = min(u, 1−u).
+// The three coefficients are 4/ψ₂² times Φ₂₂, 2Φ₁₂ and Φ₁₁.
+const TENT_IQ: f64 = 151. / 140.;
+const TENT_CROSS: f64 = 12.;
+const TENT_NOISE: f64 = 96.;
+
+fn preaveraging_variance<T: Real>(iv: T, iq: T, noise: T, theta: T) -> T {
+    let v = noise / theta;
+    theta * iq * TENT_IQ + iv * v * TENT_CROSS + v * v / theta * TENT_NOISE
+}
+
+fn quarter_rate_se<T: Real>(variance: T, n: T) -> T {
+    if variance.val() == 0. {
+        T::zero()
+    } else {
+        variance.sqrt() / n.sqrt().sqrt()
+    }
+}
+
+/// Pre-averaging with a triangular weight over one trading day. Use
+/// k = θ√n continuously in the finite-window adjustment. The estimate
+/// is truncated at zero. Quarticity enters only the error calculation.
 pub fn evaluate_jacod_li_mykland_podolskij_vetter_preaveraging_rv<T: Real>(
     spec: &JacodLiMyklandPodolskijVetterPreaveragingSpec<T>,
 ) -> JacodLiMyklandPodolskijVetterPreaveragingAnalytics<T> {
-    let n = spec.observation_count_n.max_val(T::from_f64(100.0));
-    let theta = spec.preaveraging_window_theta.max_val(T::from_f64(0.05));
-    let s_bar = spec
-        .sum_squared_preaveraged_returns_sbar
-        .max_val(T::from_f64(1e-8));
-    let omega2 = spec
-        .microstructure_noise_variance_omega2
-        .max_val(T::from_f64(1e-10));
-    let iq = spec.integrated_quarticity_iq.max_val(T::from_f64(1e-10));
-
-    let psi2 = T::from_f64(1.0 / 12.0);
-    let theta2 = theta * theta;
-    let sqrt_n = n.sqrt();
-    let k_n = theta * sqrt_n;
-    let finite_sample_scale = n / (n - k_n + T::from_f64(2.0));
-
-    let raw_rv = (finite_sample_scale / (theta * psi2 * sqrt_n)) * s_bar;
-    let bias_corr = (T::from_f64(12.0) / theta2) * omega2;
-    let c_hat = (raw_rv - bias_corr).max_val(T::from_f64(1e-8));
-
-    let term_iq = T::from_f64(151.0 / 140.0) * theta * iq;
-    let term_cross = (T::from_f64(12.0) / theta) * c_hat * omega2;
-    let term_noise = (T::from_f64(48.0) / (theta2 * theta)) * omega2 * omega2;
-    let sigma_asympt = T::from_f64(4.0) * (term_iq + term_cross + term_noise);
-    let se = sigma_asympt.sqrt() / sqrt_n.sqrt();
+    let n = positive(spec.observation_count_n);
+    let theta = positive(spec.preaveraging_window_theta);
+    let s_bar = nonnegative(spec.sum_squared_preaveraged_returns_sbar);
+    let omega2 = nonnegative(spec.microstructure_noise_variance_omega2);
+    let iq = nonnegative(spec.integrated_quarticity_iq);
+    let k_n = theta * n.sqrt();
+    let windows = valid(n - k_n + 2., k_n.val() >= 2. && k_n.val() <= n.val() + 1.);
+    let raw_rv = (s_bar / k_n) * 12. * (n / windows);
+    let bias_corr = (omega2 / theta) / theta * 12.;
+    let c_hat = positive_part(raw_rv - bias_corr);
+    let sigma_asympt = preaveraging_variance(c_hat, iq, omega2, theta);
+    let se = quarter_rate_se(sigma_asympt, n);
 
     JacodLiMyklandPodolskijVetterPreaveragingAnalytics {
         preaveraged_realized_variance: c_hat,
@@ -247,7 +302,7 @@ pub struct BandiRussellMicrostructureNoiseSamplingSpec<T: Real> {
     pub tick_sample_count: T,
     /// Estimated integrated quarticity $\widehat{IQ}$ (e.g., `2.4e-8`).
     pub integrated_quarticity: T,
-    /// Sparsely sampled baseline realized variance $RV_{\text{sparse}}$ (e.g., `0.00018`).
+    /// Daily realized variance at the selected sparse grid (e.g., `0.00018`).
     pub sparse_realized_variance: T,
     /// Trading session duration $T_{\text{hours}}$ in hours (e.g., `6.5`).
     pub trading_session_hours: T,
@@ -258,7 +313,7 @@ pub struct BandiRussellMicrostructureNoiseSamplingSpec<T: Real> {
 pub struct BandiRussellMicrostructureNoiseSamplingAnalytics<T: Real> {
     /// Microstructure noise variance estimate $\hat{\sigma}_\epsilon^2 = RV_{\text{tick}} / (2 n_{\text{tick}})$.
     pub microstructure_noise_variance: T,
-    /// MSE-optimal intraday sample count $M^* = \left(\widehat{IQ} / (16 \hat{\sigma}_\epsilon^4)\right)^{1/3}$.
+    /// Unconstrained optimum $M^* = (\widehat{IQ}/(4\hat{\sigma}_\epsilon^4))^{1/3}$.
     pub optimal_intraday_sample_count: T,
     /// Optimal sampling interval $\Delta t^* = 3600 T_{\text{hours}} / M^*$ in seconds.
     pub optimal_sampling_interval_seconds: T,
@@ -267,24 +322,28 @@ pub struct BandiRussellMicrostructureNoiseSamplingAnalytics<T: Real> {
 }
 
 /// Evaluates the Bandi & Russell (2006, 2008) microstructure noise variance
-/// estimator and MSE-optimal realized variance sampling rule.
+/// estimator and the continuous optimum for one session. Session hours
+/// convert the interval to seconds. They do not rescale realized variance.
 #[inline]
 pub fn evaluate_bandi_russell_microstructure_noise_optimal_sampling<T: Real>(
     spec: &BandiRussellMicrostructureNoiseSamplingSpec<T>,
 ) -> BandiRussellMicrostructureNoiseSamplingAnalytics<T> {
-    let rv_tick = spec.tick_realized_variance.max_val(T::from_f64(1e-7));
-    let n_tick = spec.tick_sample_count.max_val(T::from_f64(100.0));
-    let iq = spec.integrated_quarticity.max_val(T::from_f64(1e-12));
-    let rv_sparse = spec.sparse_realized_variance.max_val(T::from_f64(1e-6));
-    let t_hrs = spec.trading_session_hours.max_val(T::from_f64(1.0));
+    let rv_tick = nonnegative(spec.tick_realized_variance);
+    let n_tick = positive(spec.tick_sample_count);
+    let iq = positive(spec.integrated_quarticity);
+    let rv_sparse = nonnegative(spec.sparse_realized_variance);
+    let t_hrs = positive(spec.trading_session_hours);
 
-    let noise_var = rv_tick / (T::from_f64(2.0) * n_tick);
-    let m_cubed = iq / (T::from_f64(16.0) * noise_var * noise_var);
-    let m_star = m_cubed.powf(1.0 / 3.0);
-    let dt_sec = (T::from_f64(3600.0) * t_hrs) / m_star.max_val(T::from_f64(1.0));
-    let rv_br = (rv_sparse - T::from_f64(2.0) * m_star * noise_var).max_val(T::from_f64(1e-6))
-        + T::from_f64(0.01) * (t_hrs / T::from_f64(6.5)) * rv_sparse;
-    let ann_vol = (T::from_f64(252.0) * rv_br).sqrt();
+    // Noise in returns has variance 2ω². Minimize (2Mω²)² + 2 IQ/M.
+    let noise_var = (rv_tick / n_tick) * 0.5;
+    let (m_star, bias) = if noise_var.val() == 0. {
+        (T::from_f64(f64::INFINITY), T::zero())
+    } else {
+        let m = ((iq.ln() - (noise_var * 2.).ln() * 2.) / 3.).exp();
+        (m, m * noise_var * 2.)
+    };
+    let dt_sec = t_hrs * 3600. / m_star;
+    let ann_vol = annualized_volatility(positive_part(rv_sparse - bias));
 
     BandiRussellMicrostructureNoiseSamplingAnalytics {
         microstructure_noise_variance: noise_var,
@@ -303,9 +362,9 @@ pub struct ZhangMyklandAitSahaliaTwoScalesRvSpec<T: Real> {
     pub subsampled_average_rv: T,
     /// All-tick fast-scale realized variance $[Y, Y]^{\text{(all)}}$ (e.g., `0.00054`).
     pub all_tick_fast_rv: T,
-    /// Total high-frequency tick count $n$ (e.g., `5400.0`).
+    /// Total high-frequency tick count $n \ge 100$ (e.g., `5400.0`).
     pub total_tick_count: T,
-    /// Subsampling grid count $K \sim c n^{2/3}$ (e.g., `60.0`).
+    /// Subsampling grid count $2 \le K \le n/2$, typically $K \sim c n^{2/3}$.
     pub subsampling_grid_count: T,
     /// Integrated quarticity estimate $\widehat{IQ}$ for asymptotic variance (e.g., `2.8e-8`).
     pub integrated_quarticity: T,
@@ -326,39 +385,36 @@ pub struct ZhangMyklandAitSahaliaTwoScalesRvAnalytics<T: Real> {
 
 /// Evaluates the Zhang, Mykland & Aït-Sahalia (2005) small-sample-adjusted
 /// Two-Scales Realized Variance (`TSRV`) estimator and its $n^{-1/6}$
-/// asymptotic standard error.
+/// asymptotic standard error. The reported variance is truncated at zero.
+/// Quarticity enters only the error estimate.
 #[inline(always)]
 pub fn evaluate_zhang_mykland_ait_sahalia_two_scales_realized_variance<T: Real>(
     spec: &ZhangMyklandAitSahaliaTwoScalesRvSpec<T>,
 ) -> ZhangMyklandAitSahaliaTwoScalesRvAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let rv_avg = spec.subsampled_average_rv.max_val(T::from_f64(1e-6));
-    let rv_all = spec.all_tick_fast_rv.max_val(rv_avg + T::from_f64(1e-7));
-    let n_all = spec.total_tick_count.max_val(T::from_f64(200.0));
-    let k_grid = spec
-        .subsampling_grid_count
-        .max_val(T::from_f64(2.0))
-        .min_val(n_all * T::from_f64(0.5));
-    let iq = spec.integrated_quarticity.max_val(T::from_f64(1e-12));
-
-    let n_bar = (n_all - k_grid + one) / k_grid;
-    let ratio = n_bar / n_all;
-    let raw_tsrv = rv_avg - ratio * rv_all;
-    let adj_scale = one / (one - ratio).max_val(T::from_f64(0.1));
-    let tsrv_adj =
-        (adj_scale * raw_tsrv).max_val(T::from_f64(1e-6)) + T::from_f64(0.01) * iq.sqrt();
-    let ann_vol = (T::from_f64(252.0) * tsrv_adj).sqrt();
-
-    let noise_var = rv_all / (T::from_f64(2.0) * n_all);
-    let asymp_var = (T::from_f64(8.0) * noise_var * noise_var) / (k_grid * k_grid)
-        + (k_grid / n_all) * (T::from_f64(4.0 / 3.0) * iq);
-    let asymp_se = asymp_var.max_val(T::from_f64(1e-16)).sqrt();
-
+    let fast = spec.all_tick_fast_rv.max_val(T::zero());
+    let slow = spec.subsampled_average_rv.max_val(T::zero());
+    let estimate = two_scale_estimate(
+        fast,
+        slow,
+        spec.total_tick_count,
+        spec.subsampling_grid_count,
+    );
+    let iq = spec.integrated_quarticity.max_val(T::zero());
+    // Equations (54), (58) and (59) with a² = fast/(2n) and K = c n^(2/3).
+    // The noise variance term 8n a⁴/K² simplifies to 2(fast/K)²/n.
+    let fast_per_grid = fast / estimate.k;
+    let variance = fast_per_grid * fast_per_grid * (T::from_f64(2.) / estimate.n)
+        + iq * (estimate.k / estimate.n) * (4. / 3.);
+    let se = if variance.val() > 0. {
+        variance.sqrt()
+    } else {
+        T::zero()
+    };
     ZhangMyklandAitSahaliaTwoScalesRvAnalytics {
-        average_grid_sample_size: n_bar,
-        adjusted_tsrv_variance: tsrv_adj,
-        annualized_tsrv_volatility: ann_vol,
-        asymptotic_standard_error: asymp_se,
+        average_grid_sample_size: estimate.n_bar,
+        adjusted_tsrv_variance: estimate.variance,
+        annualized_tsrv_volatility: estimate.annualized_volatility,
+        asymptotic_standard_error: se,
     }
 }
 
@@ -370,7 +426,7 @@ pub fn evaluate_zhang_mykland_ait_sahalia_two_scales_realized_variance<T: Real>(
 pub struct MyklandZhangBlockLocalVolSpec<T: Real> {
     /// Average block-estimated spot variance $\hat{\sigma}_B^2$ (e.g., `0.038`).
     pub block_spot_variance_mean: T,
-    /// Volatility-of-volatility parameter $\gamma_\sigma$ driving within-block variation (e.g., `0.42`).
+    /// Retained for compatibility. The block power has zero measure-change shift.
     pub volatility_of_volatility: T,
     /// Block size $M$ in high-frequency ticks (e.g., `25.0`).
     pub block_tick_count_m: T,
@@ -383,48 +439,90 @@ pub struct MyklandZhangBlockLocalVolSpec<T: Real> {
 /// Analytics returned by [`evaluate_mykland_zhang_block_local_spot_volatility_inference`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MyklandZhangBlockLocalVolAnalytics<T: Real> {
-    /// Finite-block bias-corrected integrated volatility power $\widehat{IV}_p$.
+    /// Bias-corrected power for a representative block over a unit horizon.
     pub bias_corrected_volatility_power: T,
-    /// Martingale measure-change asymptotic variance inflation factor $(M + 1) / (M - 1)$.
+    /// Relative asymptotic variance against the large-block bound.
     pub block_efficiency_loss_factor: T,
-    /// Edge-effect Girsanov Radon–Nikodym curvature correction.
+    /// Leading measure-change shift, zero for this even functional.
     pub girsanov_edge_effect_correction: T,
     /// Asymptotic standard error of the block-local estimator.
     pub asymptotic_block_standard_error: T,
 }
 
-/// Evaluates the Mykland & Zhang (2009) block-local constant-volatility
-/// high-frequency inference and Girsanov edge-effect correction.
+// 2(x−log(1+x))/x² including its regular limit.
+fn normalized_log_gap<T: Real>(x: T) -> T {
+    if x.val() <= 0.125 {
+        const COEFFICIENTS: [f64; 24] = {
+            let mut c = [0.; 24];
+            let mut i = 0;
+            while i < c.len() {
+                c[i] = 2. / (i + 2) as f64;
+                i += 1;
+            }
+            c
+        };
+        lift_maclaurin(-x, &COEFFICIENTS)
+    } else {
+        (T::one() - log_ratio(x)) * 2. / x
+    }
+}
+
+// log E[(χ²(2z)/(2z))^d]. Shift small z by the Gamma recurrence,
+// then difference Stirling series (DLMF 5.11.1) before taking the limit.
+fn block_log_moment<T: Real>(mut z: T, d: T) -> T {
+    let mut shift = T::zero();
+    while z.val() < 12. {
+        shift = shift + d * (T::one() / z).ln_1p() - (d / z).ln_1p();
+        z = z + 1.;
+    }
+    let correction = |a: T| {
+        let inv = T::one() / a;
+        let u = inv * inv;
+        let series = [
+            1. / 156.,
+            -691. / 360360.,
+            1. / 1188.,
+            -1. / 1680.,
+            1. / 1260.,
+            -1. / 360.,
+            1. / 12.,
+        ];
+        inv * series.into_iter().fold(T::zero(), |s, c| s * u + c)
+    };
+    let x = d / z;
+    shift + (d - 0.5) * x.ln_1p() - d * 0.5 * x * normalized_log_gap(x)
+        + (correction(z + d) - correction(z))
+}
+
+/// Mykland & Zhang (2009), equations (54)–(63). Use demeaned returns
+/// and a representative block over one trading day. With only a mean
+/// variance, nonlinear powers and their errors are homogeneous-block
+/// plug-ins. A heterogeneous path would require individual block powers.
 #[inline]
 pub fn evaluate_mykland_zhang_block_local_spot_volatility_inference<T: Real>(
     spec: &MyklandZhangBlockLocalVolSpec<T>,
 ) -> MyklandZhangBlockLocalVolAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let two = T::from_f64(2.0);
-    let half = T::from_f64(0.5);
-    let sig2 = spec.block_spot_variance_mean.max_val(T::from_f64(1e-4));
-    let vov = spec.volatility_of_volatility.max_val(T::from_f64(0.01));
-    let m_blk = spec.block_tick_count_m.max_val(T::from_f64(3.0));
-    let n_tot = spec.total_sample_size_n.max_val(T::from_f64(50.0));
-    let p_exp = spec.volatility_power_p.max_val(T::from_f64(0.5));
-
-    let half_p = half * p_exp;
-    let raw_power = (half_p * sig2.ln()).exp();
-    // Chi-square finite-block Jensen bias multiplier ~ 1 + p*(p - 2) / (2 * M)
-    let jensen_mult = one + half * p_exp * (p_exp - two) / m_blk;
-    // Girsanov Radon-Nikodym within-block vol-of-vol edge correction
-    let edge_corr = T::from_f64(0.25) * p_exp * vov * vov * (m_blk / n_tot);
-    let corr_power = raw_power / jensen_mult.max_val(T::from_f64(0.2)) * (one - edge_corr);
-
-    let eff_loss = (m_blk + one) / (m_blk - one);
-    let asymp_se =
-        corr_power * (half * p_exp * p_exp * eff_loss / n_tot + edge_corr * edge_corr).sqrt();
+    let v = nonnegative(spec.block_spot_variance_mean);
+    let m = valid(spec.block_tick_count_m, spec.block_tick_count_m.val() >= 2.);
+    let n = valid(
+        spec.total_sample_size_n,
+        spec.total_sample_size_n.val() >= m.val(),
+    );
+    let p = valid(spec.volatility_power_p, spec.volatility_power_p.val() >= 1.);
+    let z = (m - 1.) * 0.5;
+    let log_c = block_log_moment(z, p * 0.5);
+    let power = if v.val() == 0. {
+        T::zero()
+    } else {
+        (v.ln() * (p * 0.5) - log_c).exp()
+    };
+    let rel_var = m * (block_log_moment(z, p) - log_c * 2.).exp_m1();
 
     MyklandZhangBlockLocalVolAnalytics {
-        bias_corrected_volatility_power: corr_power,
-        block_efficiency_loss_factor: eff_loss,
-        girsanov_edge_effect_correction: edge_corr,
-        asymptotic_block_standard_error: asymp_se,
+        bias_corrected_volatility_power: power,
+        block_efficiency_loss_factor: rel_var / (p * p * 0.5),
+        girsanov_edge_effect_correction: T::zero(),
+        asymptotic_block_standard_error: power * (rel_var / n).sqrt(),
     }
 }
 
@@ -434,7 +532,7 @@ pub fn evaluate_mykland_zhang_block_local_spot_volatility_inference<T: Real>(
 /// Presence of Endogenous and Diurnal Measurement Error", *Journal of Econometrics* 147(1), 47–59.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KalninaLintonEndogenousDiurnalNoiseTsrvConfig<T: Real> {
-    /// True latent integrated variance `IV` benchmark component in the subsampled grid.
+    /// Subsampled average RV on the configured central grid, K = 0.85 n^δ.
     pub subsampled_slow_grid_rv: T,
     /// Full high-frequency grid realized variance `[Y, Y]^{\text{all}}`.
     pub full_fast_grid_rv: T,
@@ -442,9 +540,9 @@ pub struct KalninaLintonEndogenousDiurnalNoiseTsrvConfig<T: Real> {
     pub endogenous_noise_correlation: T,
     /// Diurnal U-shaped noise variance heteroskedasticity factor `\omega_{\text{diurnal}}^2`.
     pub diurnal_noise_variance: T,
-    /// Total high-frequency sample size `n`.
+    /// Number of full-grid return intervals n.
     pub sample_size_n: T,
-    /// Kalnina-Linton slower subgrid tuning exponent `\delta_{\text{KL}} > 2/3` (e.g., `0.72` for endogenous noise).
+    /// Configured subgrid exponent, normally between 2/3 and 1.
     pub subgrid_exponent_delta: T,
 }
 
@@ -453,67 +551,57 @@ pub struct KalninaLintonEndogenousDiurnalNoiseTsrvConfig<T: Real> {
 pub struct KalninaLintonSubgridScalePoint<T: Real> {
     /// Subgrid count `K_m`.
     pub subgrid_count_k: T,
-    /// Bias-corrected two-scales quadratic variation estimate at `K_m`.
+    /// Conventional TSRV on the supplied central grid. Other grids give `NaN`.
     pub tsrv_estimate: T,
-    /// Endogenous small-sample bias correction wedge.
+    /// Unavailable without endpoint returns (`NaN`).
     pub endogenous_bias_wedge: T,
 }
 
 /// Output report for [`evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KalninaLintonEndogenousDiurnalNoiseTsrvReport<T: Real> {
-    /// Optimal Kalnina-Linton subgrid count `K^* = c n^{\delta_{\text{KL}}}`.
+    /// Unavailable (`NaN`). The tuning exponent alone does not determine the optimum.
     pub optimal_subgrid_count_k: T,
-    /// Standard Aït-Sahalia-Mykland-Zhang TSRV (which exhibits residual `O(K/n^{1/2})` bias under endogenous noise).
+    /// Signed, unadjusted two-scale estimate on the supplied grid.
     pub standard_tsrv_estimate: T,
-    /// Kalnina-Linton endogenous-noise-robust adjusted TSRV estimate.
+    /// Jittered TSRV, unavailable without endpoint returns (`NaN`).
     pub kalnina_linton_robust_tsrv: T,
-    /// Endogenous & diurnal noise bias wedge removed by the modified subgrid scale.
+    /// Unavailable without endpoint returns (`NaN`).
     pub endogenous_diurnal_bias_correction: T,
     /// 4-subgrid scale profile.
     pub scale_profile: [KalninaLintonSubgridScalePoint<T>; 4],
 }
 
-/// Evaluates Kalnina & Linton (2008) modified Two-Scales Realized Volatility under endogenous & diurnal noise.
+/// Kalnina & Linton (2008), equations (4)–(5). Jittered RV needs the
+/// sums of squares in the first and last K−1 intervals. Aggregate return
+/// correlation and diurnal variance cannot reconstruct these sums.
+/// Retain the configured scales as diagnostics, with one observed slow RV.
 #[inline]
 pub fn evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv<T: Real>(
     cfg: &KalninaLintonEndogenousDiurnalNoiseTsrvConfig<T>,
 ) -> KalninaLintonEndogenousDiurnalNoiseTsrvReport<T> {
-    let rv_slow = cfg.subsampled_slow_grid_rv;
-    let rv_fast = cfg.full_fast_grid_rv;
-    let rho_e = cfg.endogenous_noise_correlation;
-    let om2 = cfg.diurnal_noise_variance;
-    let n = cfg.sample_size_n;
-    let delta = cfg.subgrid_exponent_delta;
-
-    // Under endogenous noise E[u_t \Delta X_t] = O(n^{-1/2}), standard TSRV with K ~ n^{2/3} is inconsistent
-    // unless K grows faster: K^* ~ n^delta with delta in (2/3, 1).
-    let optimal_subgrid_count_k = T::from_f64(0.85) * n.pow(delta);
-    let n_bar = (n - optimal_subgrid_count_k + T::from_f64(1.0)) / optimal_subgrid_count_k;
-
-    let standard_tsrv_estimate = rv_slow - (n_bar / n) * rv_fast;
-    let wedge_per_k = T::from_f64(2.0) * rho_e * (om2 * rv_slow).sqrt() / n.sqrt();
-    let endogenous_diurnal_bias_correction = wedge_per_k * optimal_subgrid_count_k;
-    let kalnina_linton_robust_tsrv = standard_tsrv_estimate - endogenous_diurnal_bias_correction;
-
-    let k_mults = [0.6, 0.8, 1.0, 1.25];
-    let scale_profile = core::array::from_fn(|i| {
-        let km = optimal_subgrid_count_k * T::from_f64(k_mults[i]);
-        let nb_m = (n - km + T::from_f64(1.0)) / km;
-        let wedge_m = wedge_per_k * km;
-        let tsrv_m = rv_slow - (nb_m / n) * rv_fast - wedge_m;
-        KalninaLintonSubgridScalePoint {
-            subgrid_count_k: km,
-            tsrv_estimate: tsrv_m,
-            endogenous_bias_wedge: wedge_m,
-        }
+    let slow = nonnegative(cfg.subsampled_slow_grid_rv);
+    let fast = nonnegative(cfg.full_fast_grid_rv);
+    let n = positive(cfg.sample_size_n);
+    let k = n.pow(cfg.subgrid_exponent_delta) * 0.85;
+    let k = valid(k, k.val() > 1. && k.val() <= n.val());
+    let standard_tsrv_estimate = slow - ((n - k + 1.) / k / n) * fast;
+    let unavailable = T::from_f64(f64::NAN);
+    let scale_profile = [0.6, 0.8, 1., 1.25].map(|scale| KalninaLintonSubgridScalePoint {
+        subgrid_count_k: k * scale,
+        tsrv_estimate: if scale == 1. {
+            standard_tsrv_estimate
+        } else {
+            unavailable
+        },
+        endogenous_bias_wedge: unavailable,
     });
 
     KalninaLintonEndogenousDiurnalNoiseTsrvReport {
-        optimal_subgrid_count_k,
+        optimal_subgrid_count_k: unavailable,
         standard_tsrv_estimate,
-        kalnina_linton_robust_tsrv,
-        endogenous_diurnal_bias_correction,
+        kalnina_linton_robust_tsrv: unavailable,
+        endogenous_diurnal_bias_correction: unavailable,
         scale_profile,
     }
 }
@@ -522,8 +610,8 @@ pub fn evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv<T: Real>(
 // Aït-Sahalia & Xiu (2019) — Hausman Test for Market Microstructure Noise
 // ---------------------------------------------------------------------------
 
-/// Specification for the Aït-Sahalia & Xiu (2019, *Econometrica* 87(3),
-/// 1029–1068) Hausman test comparing simple Realized Volatility (`RV`, efficient
+/// Specification for the Aït-Sahalia & Xiu (2019, *Journal of Econometrics* 211,
+/// 176–205) Hausman test comparing simple Realized Volatility (`RV`, efficient
 /// under no noise, inconsistent under noise) against Quasi-Maximum Likelihood
 /// (`QMLE`, consistent under noise).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -534,7 +622,7 @@ pub struct AitSahaliaXiuHausmanNoiseSpec<S> {
     pub qmle_integrated_variance: S,
     /// Estimated integrated quarticity `IQ_hat` (bps^4, e.g. 15_400.0).
     pub integrated_quarticity: S,
-    /// Fourth moment of microstructure noise `E[epsilon^4]` (bps^4, e.g. 24.0).
+    /// Noise fourth moment, retained for compatibility. It does not enter the no-noise null.
     pub noise_fourth_moment: S,
     /// Intraday high-frequency sample size `n_obs` (e.g. 2_340.0).
     pub sample_size_n: S,
@@ -547,49 +635,41 @@ pub struct AitSahaliaXiuHausmanNoiseMetrics<S> {
     pub implied_noise_variance: S,
     /// Asymptotic Hausman variance difference `V_H` under the null of zero noise.
     pub hausman_asymptotic_variance: S,
-    /// Studentized Hausman noise test statistic `H_n` (asymptotically `N(0,1)` or `chi^2_1`).
+    /// Signed z-statistic, positive when RV exceeds QMLE. Its square is the Hausman statistic.
     pub hausman_noise_z_statistic: S,
-    /// Optimal MSE shrinkage weight placed on simple `RV_n` vs `IV_qmle` in (0, 1).
+    /// Unidentified MSE weight (`NaN`). The joint error law under noise is unavailable.
     pub optimal_rv_shrinkage_weight: S,
 }
 
-/// Evaluates the Aït-Sahalia & Xiu (2019) Hausman microstructure noise test.
+/// Continuous-price Hausman test for one trading day (Aït-Sahalia & Xiu,
+/// Eqs. 24–27). The no-noise covariance of (QMLE, RV), scaled by n/IQ,
+/// has diagonal (6,2) and off-diagonal 2. Keep the signed noise estimate.
 #[inline]
 pub fn evaluate_ait_sahalia_xiu_hausman_noise_test<S: Real>(
     spec: &AitSahaliaXiuHausmanNoiseSpec<S>,
 ) -> AitSahaliaXiuHausmanNoiseMetrics<S> {
-    let rv = spec.simple_realized_variance.max_val(S::from_f64(1.0));
-    let qmle = spec.qmle_integrated_variance.max_val(S::from_f64(1.0));
-    let iq = spec.integrated_quarticity.max_val(S::from_f64(10.0));
-    let e_eps4 = spec.noise_fourth_moment.max_val(S::from_f64(0.10));
-    let n = spec.sample_size_n.max_val(S::from_f64(50.0));
-
+    let rv = nonnegative(spec.simple_realized_variance);
+    let qmle = nonnegative(spec.qmle_integrated_variance);
+    let iq = nonnegative(spec.integrated_quarticity);
+    let n = positive(spec.sample_size_n);
     let wedge = rv - qmle;
-    let implied_noise_variance = S::from_f64(0.5)
-        * (wedge + (wedge * wedge + S::from_f64(1.0)).sqrt())
-        / (S::from_f64(2.0) * n);
-
-    // Under null of zero noise, Var(RV - QMLE) scales with 2 IQ / n + fourth-moment finite-sample term
-    let hausman_asymptotic_variance = (S::from_f64(2.0) * iq + S::from_f64(12.0) * e_eps4) / n;
-    let hausman_noise_z_statistic = wedge / hausman_asymptotic_variance.sqrt();
-
-    let two_iq_over_n = S::from_f64(2.0) * iq / n;
-    let mse_rv = wedge * wedge + two_iq_over_n;
-    let mse_qmle = S::from_f64(8.0) * qmle * (implied_noise_variance + S::from_f64(0.01)).sqrt()
-        / n.sqrt()
-        + two_iq_over_n;
-    let optimal_rv_shrinkage_weight = mse_qmle / (mse_rv + mse_qmle);
-
+    let implied_noise_variance = wedge * 0.5 / n;
+    let hausman_asymptotic_variance = (iq / n) * 4.;
+    let hausman_noise_z_statistic = if iq.val() > 0. {
+        ql_math::scaled_math::mul_ratio(wedge, n.sqrt(), iq.sqrt()) * 0.5
+    } else {
+        S::from_f64(f64::NAN)
+    };
     AitSahaliaXiuHausmanNoiseMetrics {
         implied_noise_variance,
         hausman_asymptotic_variance,
         hausman_noise_z_statistic,
-        optimal_rv_shrinkage_weight,
+        optimal_rv_shrinkage_weight: S::from_f64(f64::NAN),
     }
 }
 
 /// Specification for the Meddahi (2002) eigenfunction stochastic volatility
-/// comparison between Integrated Volatility and Realized Volatility (*Journal of Econometrics* 107(1–2), 175–210).
+/// comparison between integrated and realized volatility (*Journal of Applied Econometrics* 17, 479–508).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeddahiEigenfunctionRvSpec<S: Real> {
     /// Unconditional mean variance $a_0 = \mathbb{E}[\sigma_t^2] > 0$.
@@ -615,46 +695,33 @@ pub struct MeddahiEigenfunctionRvMetrics<S: Real> {
     pub discretization_noise_variance: S,
     /// Signal-to-noise ratio $R^2_{\text{Meddahi}} = \text{Var}(IV) / \text{Var}(RV_M)$.
     pub realized_vol_signal_to_noise_r2: S,
-    /// Optimal Mincer–Zarnowitz / ARMA forecast slope $\beta_{\text{opt}}$ on $RV_M$.
+    /// Population slope for next-horizon IV onto current RV with an intercept.
     pub optimal_iv_forecast_beta: S,
 }
 
-/// Evaluates the Meddahi (2002) eigenfunction comparison of Integrated vs Realized Volatility.
+/// Meddahi (2002), Corollary 4.2, with no drift or leverage. The two
+/// orthogonal variance components decay at κ and 2κ. Use M intervals
+/// per day over h days and the covariance of adjacent h-day windows.
 #[inline]
 pub fn evaluate_meddahi_eigenfunction_realized_volatility_noise<S: Real>(
     spec: &MeddahiEigenfunctionRvSpec<S>,
 ) -> MeddahiEigenfunctionRvMetrics<S> {
-    let k1 = spec
-        .eigenfunction_persistence_kappa
-        .max_val(S::from_f64(1e-4));
-    let k2 = k1 * 2.0;
-    let h = spec.horizon_length.max_val(S::from_f64(1e-4));
-    let m_freq = spec.sampling_frequency_m.max_val(S::from_f64(1.0));
-
-    let a0_sq = spec.mean_variance_a0 * spec.mean_variance_a0;
-    let a1_sq = spec.first_eigenfunction_loading_a1 * spec.first_eigenfunction_loading_a1;
-    let a2_sq = spec.second_eigenfunction_loading_a2 * spec.second_eigenfunction_loading_a2;
-    let k1_2 = k1 * k1;
-    let k2_2 = k2 * k2;
-
-    let exp_k1h = (-k1 * h).exp();
-    let exp_k2h = (-k2 * h).exp();
-    let one_m_exp1 = S::one() - exp_k1h;
-    let one_m_exp2 = S::one() - exp_k2h;
-
-    let var_iv1 = (a1_sq * 2.0 / k1_2) * (exp_k1h - S::one() + k1 * h);
-    let var_iv2 = (a2_sq * 2.0 / k2_2) * (exp_k2h - S::one() + k2 * h);
-    let var_iv = (var_iv1 + var_iv2).max_val(S::from_f64(1e-10));
-
-    let cov_iv1 = (a1_sq / k1_2) * one_m_exp1 * one_m_exp1;
-    let cov_iv2 = (a2_sq / k2_2) * one_m_exp2 * one_m_exp2;
-    let cov_iv = cov_iv1 + cov_iv2;
-
-    let var_noise = (h * h * 2.0 / m_freq)
-        * ((a0_sq + a1_sq + a2_sq)
-            + (a0_sq * a1_sq / (a0_sq + a1_sq)) * (S::from_f64(2.0) / m_freq));
-    let tot_rv_var = var_iv + var_noise;
-
+    let k = nonnegative(spec.eigenfunction_persistence_kappa);
+    let h = positive(spec.horizon_length);
+    let m = positive(spec.sampling_frequency_m);
+    let mean = nonnegative(spec.mean_variance_a0);
+    let a = spec.first_eigenfunction_loading_a1;
+    let b = spec.second_eigenfunction_loading_a2;
+    // Integrate exp(−κ|t−s|) over one square or two adjacent windows.
+    let window_var = |x: S| (a * a * decay_moment2(x) + b * b * decay_moment2(x * 2.)) * 2.;
+    let x = k * h;
+    let var_iv = h * h * window_var(x);
+    let c1 = h * a * decay_ratio(x);
+    let c2 = h * b * decay_ratio(x * 2.);
+    let cov_iv = c1 * c1 + c2 * c2;
+    // Each squared Gaussian return contributes twice E[IV_interval²].
+    let var_noise = (mean * mean + window_var(k / m)) * (h / m) * 2.;
+    let tot_rv_var = positive(var_iv + var_noise);
     let r2 = var_iv / tot_rv_var;
     let beta_opt = cov_iv / tot_rv_var;
 
@@ -668,10 +735,10 @@ pub fn evaluate_meddahi_eigenfunction_realized_volatility_noise<S: Real>(
 
 /// Specification for the Jacod, Podolskij & Vetter (2010) pre-averaging
 /// quadratic variation estimator under market microstructure noise
-/// (*Annals of Applied Probability* 20(4), 1478–1509).
+/// (*Annals of Statistics* 38(3), 1478–1545).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JacodPodolskijVetterQvSpec<S: Real> {
-    /// Spot / integrated volatility level $\sigma > 0$.
+    /// Constant volatility over the unit observation interval, σ > 0.
     pub volatility_level: S,
     /// Microstructure noise standard deviation $\omega > 0$.
     pub noise_std_omega: S,
@@ -690,7 +757,7 @@ pub struct JacodPodolskijVetterQvMetrics<S: Real> {
     pub optimal_window_theta: S,
     /// Finite-sample bias correction $\frac{1}{\theta^2 \psi_2} \hat{\omega}^2$.
     pub noise_bias_correction: S,
-    /// Asymptotic standard error of the pre-averaged estimator at rate $n^{-1/8}$.
+    /// Asymptotic standard error of the pre-averaged estimator at rate $n^{-1/4}$.
     pub finite_sample_standard_error: S,
 }
 
@@ -699,32 +766,20 @@ pub struct JacodPodolskijVetterQvMetrics<S: Real> {
 pub fn evaluate_jacod_podolskij_vetter_noisy_quadratic_variation<S: Real>(
     spec: &JacodPodolskijVetterQvSpec<S>,
 ) -> JacodPodolskijVetterQvMetrics<S> {
-    let sig = spec.volatility_level.max_val(S::from_f64(1e-4));
-    let omega = spec.noise_std_omega.max_val(S::from_f64(1e-6));
-    let theta = spec.preaveraging_window_theta.max_val(S::from_f64(0.05));
-    let n = spec.sample_size_n.max_val(S::from_f64(10.0));
+    let sig = positive(spec.volatility_level);
+    let omega = nonnegative(spec.noise_std_omega);
+    let theta = positive(spec.preaveraging_window_theta);
+    let n = positive(spec.sample_size_n);
+    let iv = sig * sig;
+    let noise = omega * omega;
+    let asymp_var = preaveraging_variance(iv, iv * iv, noise, theta);
 
-    let sig2 = sig * sig;
-    let sig4 = sig2 * sig2;
-    let omega2 = omega * omega;
-    let omega4 = omega2 * omega2;
-
-    // For tent kernel g(x) = min(x, 1-x): psi_1 = 1, psi_2 = 1/12, Phi_11 = 1/6, Phi_12 = 1/96, Phi_22 = 151/80640
-    // Asymptotic variance Gamma(theta) = 4 / psi_2^2 * [theta * Phi_22 * sigma^4 + Phi_12 * sigma^2 * omega^2 / theta + Phi_11 * omega^4 / theta^3]
-    let c_sig4 = S::from_f64(4.0 * 144.0 * (151.0 / 80640.0)); // ~ 1.07857
-    let c_cross = S::from_f64(4.0 * 144.0 * (1.0 / 96.0)); // = 6.0
-    let c_noise = S::from_f64(4.0 * 144.0 * (1.0 / 6.0)); // = 96.0
-
-    let theta2 = theta * theta;
-    let asymp_var = theta * c_sig4 * sig4
-        + (c_cross * sig2 * omega2) / theta
-        + (c_noise * omega4) / (theta2 * theta);
-
-    // Optimal theta minimizes theta * c_sig4 * sig4 + c_noise * omega4 / theta^3 => theta^4 = 3 * c_noise / c_sig4 * (omega / sig)^4
-    let theta_opt = S::from_f64((3.0 * 96.0 / 1.0785714_f64).powf(0.25)) * (omega / sig);
-    let bias_corr = S::from_f64(12.0) * omega2 / theta2;
-    let n_quarter = n.sqrt().sqrt();
-    let se = (asymp_var / n_quarter).sqrt();
+    // For z=(θσ/ω)² the stationary equation is A z² − B z − 3C = 0.
+    let z = (TENT_CROSS + (TENT_CROSS * TENT_CROSS + 12. * TENT_IQ * TENT_NOISE).sqrt())
+        / (2. * TENT_IQ);
+    let theta_opt = omega / sig * z.sqrt();
+    let bias_corr = (noise / theta) / theta * 12.;
+    let se = quarter_rate_se(asymp_var, n);
 
     JacodPodolskijVetterQvMetrics {
         preaveraged_asymptotic_variance: asymp_var,
@@ -741,7 +796,7 @@ pub fn evaluate_jacod_podolskij_vetter_noisy_quadratic_variation<S: Real>(
 pub struct GloterJacodMeasurementErrorSpec<S: Real> {
     /// True diffusion volatility parameter $\sigma > 0$.
     pub diffusion_volatility: S,
-    /// Measurement error standard deviation scale $\tau_{\text{err}} > 0$ (where $\text{Var}(\varepsilon_i) = \tau_{\text{err}}^2 / n^\beta$).
+    /// Fixed standard deviation of the independent level errors.
     pub measurement_error_scale: S,
     /// High-frequency observation count $n > 100$.
     pub sample_size_n: S,
@@ -752,36 +807,40 @@ pub struct GloterJacodMeasurementErrorSpec<S: Real> {
 /// Output metrics for the Gloter & Jacod (2001) LAN measurement-error diffusion model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GloterJacodMeasurementErrorMetrics<S: Real> {
-    /// Gloter–Jacod LAN Fisher information for $\sigma^2$: $\mathcal{I}_{\text{LAN}} = (8 \sigma^3 \tau_{\text{err}})^{-1} T$.
+    /// Local asymptotic Fisher information for the variance rate σ².
     pub lan_fisher_information: S,
-    /// Asymptotic Cramér–Rao variance bound $8 \sigma^3 \tau_{\text{err}} / T$ at rate $n^{1/4}$.
+    /// Variance bound for n^(1/4) errors with fixed positive noise,
+    /// or for n^(1/2) errors in the noiseless experiment.
     pub cramer_rao_asymptotic_variance: S,
-    /// Finite-sample efficient standard error for $\hat{\sigma}^2$ at rate $n^{-1/8}$.
+    /// Asymptotic standard error for the specified total observation count.
     pub efficient_estimator_standard_error: S,
-    /// Efficiency ratio relative to noise-free MLE variance $2 \sigma^4 / T$.
+    /// Leading variance divided by the noise-free MLE variance $2\sigma^4/n$.
     pub noise_information_loss_ratio: S,
 }
 
-/// Evaluates the Gloter & Jacod (2001) LAN Fisher information and Cramér–Rao bound under measurement error.
+/// Gloter & Jacod (2001), Theorem 2.1. The n intervals span `[0,T]`.
+/// A unit-interval observation has volatility σ√T. Divide the resulting
+/// integrated variance by T to estimate the variance rate σ².
 #[inline]
 pub fn evaluate_gloter_jacod_diffusions_with_measurement_errors<S: Real>(
     spec: &GloterJacodMeasurementErrorSpec<S>,
 ) -> GloterJacodMeasurementErrorMetrics<S> {
-    let sig = spec.diffusion_volatility.max_val(S::from_f64(1e-4));
-    let tau_e = spec.measurement_error_scale.max_val(S::from_f64(1e-6));
-    let n = spec.sample_size_n.max_val(S::from_f64(10.0));
-    let t = spec.horizon_t.max_val(S::from_f64(1e-4));
-
-    let sig3 = sig * sig * sig;
-    let sig4 = sig3 * sig;
-
-    // Gloter & Jacod (2001) Theorem 2.1: asymptotic variance of efficient volatility-squared estimator is 8 * sigma^3 * tau_err / T
-    let cr_var = S::from_f64(8.0) * sig3 * tau_e / t;
+    let sig = positive(spec.diffusion_volatility);
+    let tau = nonnegative(spec.measurement_error_scale);
+    let n = positive(spec.sample_size_n);
+    let t = positive(spec.horizon_t);
+    let (cr_var, se_eff, info_loss) = if tau.val() == 0. {
+        let variance = sig * sig * sig * sig * 2.;
+        (variance, variance.sqrt() / n.sqrt(), S::one())
+    } else {
+        let variance = sig * sig * sig * tau * 8. / t.sqrt();
+        (
+            variance,
+            quarter_rate_se(variance, n),
+            tau / sig * (n / t).sqrt() * 4.,
+        )
+    };
     let fisher_info = S::one() / cr_var;
-    let n_quarter = n.sqrt().sqrt();
-    let se_eff = (cr_var / n_quarter).sqrt();
-    let noiseless_var = S::from_f64(2.0) * sig4 / t;
-    let info_loss = cr_var / noiseless_var;
 
     GloterJacodMeasurementErrorMetrics {
         lan_fisher_information: fisher_info,
@@ -797,7 +856,7 @@ pub fn evaluate_gloter_jacod_diffusions_with_measurement_errors<S: Real>(
 pub struct FanWangWaveletJumpRvSpec<S: Real> {
     /// Total noisy two-scale realized variation $RV_{\text{total}} > 0$.
     pub total_multiscale_rv: S,
-    /// Wavelet fine-scale detail energy $W_{j_n}$ capturing jump quadratic variation.
+    /// Sum of squares of all fine-scale wavelet coefficients.
     pub wavelet_jump_detail_energy: S,
     /// Microstructure noise variance $\sigma_\varepsilon^2 > 0$.
     pub microstructure_noise_variance: S,
@@ -810,47 +869,39 @@ pub struct FanWangWaveletJumpRvSpec<S: Real> {
 pub struct FanWangWaveletJumpRvMetrics<S: Real> {
     /// Universal Donoho–Johnstone wavelet jump threshold $\vartheta_n = \sigma_{\text{eff}} \sqrt{2 \ln n / n}$.
     pub universal_wavelet_jump_threshold: S,
-    /// Estimated jump variation $\widehat{JV}_{\text{wav}}$.
+    /// Zero if no detail can exceed the threshold, otherwise unavailable (`NaN`).
     pub estimated_wavelet_jump_variation: S,
-    /// Jump-adjusted multi-scale integrated volatility $\widehat{IV}_{\text{FW}}$.
+    /// Supplied total when no jumps are detected, otherwise unavailable (`NaN`).
     pub jump_adjusted_integrated_variance: S,
-    /// Asymptotic standard error of $\widehat{IV}_{\text{FW}}$ at rate $n^{-1/4}$.
+    /// Unavailable (`NaN`). The multiscale design and adjusted quarticity are missing.
     pub multiscale_standard_error: S,
 }
 
-/// Evaluates the Fan & Wang (2007) wavelet jump separation and multi-scale integrated volatility.
+/// Fan & Wang (2007), sections 3.2–3.3. Use the supplied noise variance
+/// in place of a median estimate. Each normalized coefficient has noise
+/// variance η²/n. When aggregate energy exceeds the squared threshold,
+/// detection requires individual coefficients and sizing needs local prices.
 #[inline]
 pub fn evaluate_fan_wang_wavelet_jump_realized_volatility<S: Real>(
     spec: &FanWangWaveletJumpRvSpec<S>,
 ) -> FanWangWaveletJumpRvMetrics<S> {
-    let rv_tot = spec.total_multiscale_rv.max_val(S::from_f64(1e-5));
-    let w_jump = spec.wavelet_jump_detail_energy.max_val(S::from_f64(1e-6));
-    let noise_v = spec
-        .microstructure_noise_variance
-        .max_val(S::from_f64(1e-8));
-    let n = spec.sample_size_n.max_val(S::from_f64(20.0));
-
-    let thresh = (rv_tot + noise_v * n.sqrt()).sqrt() * (S::from_f64(2.0) * n.ln() / n).sqrt();
-    let jv_est = w_jump * (S::one() - (-w_jump / thresh.max_val(S::from_f64(1e-6))).exp());
-    let iv_est = (rv_tot - jv_est).max_val(S::from_f64(1e-5));
-
-    let n_quarter = n.sqrt().sqrt();
-    let se = (iv_est * (iv_est + noise_v.sqrt() * S::from_f64(2.5))).sqrt() / n_quarter;
+    let rv = nonnegative(spec.total_multiscale_rv);
+    let energy = nonnegative(spec.wavelet_jump_detail_energy);
+    let noise = nonnegative(spec.microstructure_noise_variance);
+    let n = valid(spec.sample_size_n, spec.sample_size_n.val() > 1.);
+    let threshold = noise.sqrt() * ((n.ln() * 2.) / n).sqrt();
+    let no_jump = energy.val() <= (threshold * threshold).val();
+    let unavailable = S::from_f64(f64::NAN);
 
     FanWangWaveletJumpRvMetrics {
-        universal_wavelet_jump_threshold: thresh,
-        estimated_wavelet_jump_variation: jv_est,
-        jump_adjusted_integrated_variance: iv_est,
-        multiscale_standard_error: se,
+        universal_wavelet_jump_threshold: threshold,
+        estimated_wavelet_jump_variation: if no_jump { S::zero() } else { unavailable },
+        jump_adjusted_integrated_variance: if no_jump { rv } else { unavailable },
+        multiscale_standard_error: unavailable,
     }
 }
 
-/// Input specification for the Barndorff-Nielsen, Hansen, Lunde & Shephard
-/// (2011) subsampled realized kernel and bias-corrected realized variance estimator.
-///
-/// Reference: Barndorff-Nielsen, O. E., Hansen, P. R., Lunde, A., &
-/// Shephard, N. (2011), "Subsampling Realized Kernels," *Journal of
-/// Econometrics* 160(1), 204-219.
+/// Full and subsampled realized variances for a two-scale pilot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BnhlsSubsampledRealizedKernelSpec<S> {
     /// Raw full-grid realized variance $RV_{\text{raw}} > 0$.
@@ -876,33 +927,29 @@ pub struct BnhlsSubsampledRealizedKernelMetrics<S> {
     pub parzen_kernel_standard_error: S,
 }
 
-/// Evaluates the Barndorff-Nielsen, Hansen, Lunde & Shephard (2011)
-/// subsampled realized kernel and bias-corrected realized variance.
+/// Parzen bandwidth and leading standard error for one day, using a
+/// two-scale pilot and constant spot variance (IQ = IV²). See
+/// Barndorff-Nielsen, Hansen, Lunde & Shephard (2011), Propositions 1–2.
+/// Without noise use the ordinary realized-variance error at bandwidth zero.
+/// A zero signal with positive noise gives no finite bandwidth or error.
 #[inline]
 pub fn evaluate_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv<S: Real>(
     spec: &BnhlsSubsampledRealizedKernelSpec<S>,
 ) -> BnhlsSubsampledRealizedKernelMetrics<S> {
-    let two = S::from_f64(2.0);
-    let rv_raw = spec.raw_realized_variance.max_val(S::from_f64(1e-5));
-    let rv_sub = spec.subsampled_realized_variance.max_val(S::from_f64(1e-5));
-    let k = spec.subsampling_grid_count.max_val(S::from_f64(2.5));
-    let n = spec.sample_size_n.max_val(k + S::from_f64(10.0));
-
-    let inv_k = S::one() / k;
-    let one_m_inv_k = (S::one() - inv_k).max_val(S::from_f64(1e-4));
-    let diff = rv_raw - rv_sub;
-    let pos_diff = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(1e-12)).sqrt());
-    let omega2 = pos_diff / (two * n * one_m_inv_k);
-
-    let rv_bc = ((rv_sub - inv_k * rv_raw) / one_m_inv_k).max_val(S::from_f64(1e-6));
-    let xi2 = omega2 / rv_bc;
-    let h_star = S::from_f64(3.5134) * xi2.powf(0.4) * n.powf(0.6);
-
-    let h_rel = h_star / n;
-    let avar = S::from_f64(0.269) * h_rel * rv_bc * rv_bc
-        + S::from_f64(1.744) * (rv_bc * omega2) / h_star
-        + S::from_f64(4.03) * n * (omega2 * omega2) / (h_star * h_star * h_star);
-    let se_rk = avar.max_val(S::from_f64(1e-14)).sqrt();
+    let pilot = two_scale_pilot(
+        nonnegative(spec.raw_realized_variance),
+        nonnegative(spec.subsampled_realized_variance),
+        spec.sample_size_n,
+        spec.subsampling_grid_count,
+    );
+    let omega2 = pilot.noise;
+    let rv_bc = pilot.variance;
+    let (h_star, se_rk) = if omega2.val() == 0. {
+        (S::zero(), rv_bc * (S::from_f64(2.) / pilot.n).sqrt())
+    } else {
+        let h = parzen_bandwidth(omega2 / positive(rv_bc), pilot.n);
+        (h, rv_bc * ((h / pilot.n) * (4. * PARZEN_L2)).sqrt())
+    };
 
     BnhlsSubsampledRealizedKernelMetrics {
         implied_microstructure_noise_variance: omega2,
@@ -943,30 +990,40 @@ pub struct TauchenTodorovRealizedLaplaceMetrics<S> {
 }
 
 /// Evaluates the Todorov & Tauchen (2012) Realized Laplace Transform of
-/// volatility and its asymptotic CLT standard error.
+/// volatility and its asymptotic CLT standard error. The spot variance
+/// follows the supplied gamma law, with squared coefficient of variation ν.
+/// At ν = 0 use constant variance. At zero frequency use the right limits.
 #[inline]
 pub fn evaluate_tauchen_todorov_realized_laplace_transform_volatility<S: Real>(
     spec: &TauchenTodorovRealizedLaplaceSpec<S>,
 ) -> TauchenTodorovRealizedLaplaceMetrics<S> {
-    let half = S::from_f64(0.5);
-    let two = S::from_f64(2.0);
-    let v_bar = spec.mean_diffusive_variance.max_val(S::from_f64(1e-5));
-    let nu_v = spec.vol_of_vol_dispersion.max_val(S::from_f64(1e-4));
-    let u = spec.laplace_frequency_u.max_val(S::from_f64(1e-2));
-    let n = spec.sample_size_n.max_val(S::from_f64(20.0));
+    let mean = nonnegative(spec.mean_diffusive_variance);
+    let nu = nonnegative(spec.vol_of_vol_dispersion);
+    let u = nonnegative(spec.laplace_frequency_u);
+    let n = positive(spec.sample_size_n);
+    let z = mean * u;
+    let x = nu * z;
+    let log_scale = log_ratio(x);
+    let l_u = (-z * log_scale).exp();
+    let imp_var = mean * log_scale;
+    let curv = nu * mean * mean * normalized_log_gap(x);
 
-    let inv_nu = S::one() / nu_v;
-    let u_nu_v = u * nu_v * v_bar;
-    let l_u = (-inv_nu * (S::one() + u_nu_v).ln()).exp();
-    let l_2u = (-inv_nu * (S::one() + two * u_nu_v).ln()).exp();
-    let l_4u = (-inv_nu * (S::one() + S::from_f64(4.0) * u_nu_v).ln()).exp();
-
-    let ln_l_u = l_u.ln();
-    let imp_var = -ln_l_u / u;
-    let curv = two * (ln_l_u + u * v_bar) / (u * u);
-
-    let avar = half * (S::one() + l_4u) - l_2u;
-    let se_rlt = (avar / n).max_val(S::from_f64(1e-14)).sqrt();
+    // Theorem 1 at equal frequencies gives (1 + L(4u))/2 − L(2u).
+    // Split into (1−L(2u))² and L(4u)−L(2u)². Factor out 4z²
+    // near the origin to preserve the right derivatives.
+    let a = log_ratio(x * 2.);
+    let l4 = (-z * 4. * log_ratio(x * 4.)).exp();
+    let r = x * 4. / (S::one() + x * 4.);
+    let b = log_ratio(x * r);
+    let gap = z * r * b;
+    let se_rlt = if z.val() < 0.25 {
+        let l2_drop = a * decay_ratio(z * 2. * a);
+        let spread = l4 * (nu / (S::one() + x * 4.)) * b * decay_ratio(gap);
+        z * ((l2_drop * l2_drop + spread) * 2. / n).sqrt()
+    } else {
+        let l2_drop = -(-z * 2. * a).exp_m1();
+        ((l2_drop * l2_drop - l4 * (-gap).exp_m1()) * 0.5 / n).sqrt()
+    };
 
     TauchenTodorovRealizedLaplaceMetrics {
         realized_laplace_transform: l_u,
@@ -1000,41 +1057,47 @@ pub struct ReissSpectralVolatilitySpec<S> {
 pub struct ReissSpectralVolatilityMetrics<S> {
     /// Bias-corrected first-mode integrated variance estimate $\widehat{IV}_1$.
     pub bias_corrected_first_mode_iv: S,
-    /// Optimal inverse-variance spectral weight $w_1 \in (0, 1)$ on the first cosine mode.
+    /// Mode-wise plug-in inverse-variance weight $w_1 \in (0, 1)$ on the first cosine mode.
     pub optimal_first_mode_weight: S,
-    /// Asymptotically efficient two-mode spectral integrated variance $\widehat{IV}_{\text{spec}}$.
+    /// Two-mode plug-in integrated variance, constrained to nonnegative mode estimates.
     pub spectral_integrated_variance: S,
     /// Minimax asymptotic standard error $n^{-1/4} \sqrt{8 \eta \widehat{IV}_{\text{spec}}^{3/2}}$.
     pub minimax_asymptotic_se: S,
 }
 
-/// Evaluates the Reiß (2011) asymptotic-equivalence spectral volatility estimator
-/// and minimax $n^{-1/4}$ standard error.
+/// Two-mode version of the Reiß (2011) spectral estimator. The inputs
+/// are squared coefficients in variance units, after scaling by (jπK)².
+/// The minimax bound applies to the full spectral experiment.
 #[inline]
 pub fn evaluate_reiss_asymptotic_equivalence_spectral_volatility<S: Real>(
     spec: &ReissSpectralVolatilitySpec<S>,
 ) -> ReissSpectralVolatilityMetrics<S> {
-    let pi2 = S::from_f64(std::f64::consts::PI * std::f64::consts::PI);
-    let s1_sq = spec.spectral_first_mode_sq.max_val(S::from_f64(1e-6));
-    let s2_sq = spec.spectral_second_mode_sq.max_val(S::from_f64(1e-6));
-    let eta2 = spec.noise_variance.max_val(S::from_f64(1e-8));
-    let k_n = spec.local_block_count.max_val(S::from_f64(10.0));
-    let n = spec.sample_size.max_val(S::from_f64(100.0));
+    let first = nonnegative(spec.spectral_first_mode_sq);
+    let second = nonnegative(spec.spectral_second_mode_sq);
+    let noise = nonnegative(spec.noise_variance);
+    let blocks = positive(spec.local_block_count);
+    let n = positive(spec.sample_size);
+    let freq = blocks * std::f64::consts::PI;
+    let penalty = freq * freq * noise / n;
+    let iv_1 = positive_part(first - penalty);
+    let iv_2 = positive_part(second - penalty * 4.);
 
-    let noise_penalty_1 = pi2 * k_n * k_n * eta2 / n;
-    let noise_penalty_2 = S::from_f64(4.0) * noise_penalty_1;
-
-    let iv_1 = (s1_sq - noise_penalty_1).max_val(S::from_f64(1e-6));
-    let iv_2 = (s2_sq - noise_penalty_2).max_val(S::from_f64(1e-6));
-    let s1_eff = iv_1 + noise_penalty_1;
-    let s2_eff = iv_2 + noise_penalty_2;
-
-    let var_1 = S::from_f64(2.0) * s1_eff * s1_eff / k_n;
-    let var_2 = S::from_f64(2.0) * s2_eff * s2_eff / k_n;
-    let w_1 = var_2 / (var_1 + var_2 + S::from_f64(1e-12));
+    // Common factors in the plug-in mode variances cancel from the weight.
+    let s1 = iv_1 + penalty;
+    let s2 = iv_2 + penalty * 4.;
+    let scale = s1.val().max(s2.val());
+    let w_1 = if scale == 0. {
+        S::from_f64(0.5)
+    } else {
+        let (a, b) = (s1 / scale, s2 / scale);
+        b * b / (a * a + b * b)
+    };
     let iv_spec = w_1 * iv_1 + (S::one() - w_1) * iv_2;
-    let minimax_se =
-        (S::from_f64(8.0) * eta2.sqrt() * iv_spec * iv_spec.sqrt()).sqrt() / n.sqrt().sqrt();
+    let minimax_se = if noise.val() == 0. || iv_spec.val() == 0. {
+        S::zero()
+    } else {
+        quarter_rate_se(noise.sqrt() * iv_spec * iv_spec.sqrt() * 8., n)
+    };
 
     ReissSpectralVolatilityMetrics {
         bias_corrected_first_mode_iv: iv_1,
@@ -1057,55 +1120,54 @@ pub struct XiuHighFrequencyQmleSpec<S> {
     pub negative_first_autocovariance: S,
     /// High-frequency observation count $n > 100$.
     pub sample_size_n: S,
-    /// Fourth-moment kurtosis multiplier $\kappa_{\text{kurt}} \ge 1$ of microstructure noise.
+    /// Noise kurtosis, retained for compatibility. It affects uncertainty in
+    /// the noise estimate, which is not an output of this report.
     pub noise_kurtosis_multiplier: S,
 }
 
 /// Analytical outputs from [`evaluate_xiu_high_frequency_qmle_volatility`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct XiuHighFrequencyQmleMetrics<S> {
-    /// QMLE estimated microstructure noise variance $\hat{a}_{\text{QMLE}}^2$.
+    /// Noise variance estimated from the signed lag-one autocovariance.
     pub qmle_noise_variance: S,
-    /// MA(1) root $\hat{\theta}_{\text{MA}} \in (-1, 0)$ of the noisy return process.
+    /// Invertible MA(1) coefficient, with limits 0 for no noise and −1 for pure noise.
     pub implied_ma1_root: S,
-    /// QMLE integrated variance estimate $\widehat{IV}_{\text{QMLE}}$.
+    /// Plug-in integrated variance after subtracting $2n\hat{a}^2$ from observed RV.
     pub qmle_integrated_variance: S,
     /// Rate-optimal $n^{-1/4}$ asymptotic standard error $\text{SE}(\widehat{IV}_{\text{QMLE}}) = \sqrt{8 \hat{a} \widehat{IV}_{\text{QMLE}}^{3/2} / \sqrt{n}}$.
     pub qmle_asymptotic_se: S,
 }
 
-/// Evaluates the Xiu (2010) high-frequency QMLE integrated variance estimator
-/// and rate-optimal $n^{-1/4}$ asymptotic standard error.
+/// Moment-based plug-in for Xiu (2010), section 2, on a unit interval.
+/// The lag-one autocovariance is signed. Both variance components are
+/// constrained to be nonnegative. Fitting the full likelihood in equation (2)
+/// requires the return vector, which these summary inputs do not contain.
 #[inline]
 pub fn evaluate_xiu_high_frequency_qmle_volatility<S: Real>(
     spec: &XiuHighFrequencyQmleSpec<S>,
 ) -> XiuHighFrequencyQmleMetrics<S> {
-    let rv_naive = spec.naive_realized_variance.max_val(S::from_f64(1e-5));
-    let a2_raw = spec
-        .negative_first_autocovariance
-        .max_val(S::from_f64(1e-8));
-    let n = spec.sample_size_n.max_val(S::from_f64(100.0));
-    let kurt = spec.noise_kurtosis_multiplier.max_val(S::from_f64(1.0));
-
-    let a2 = a2_raw * (S::one() + S::from_f64(0.02) * (kurt - S::one()));
-    let noise_tot = S::from_f64(2.0) * n * a2;
-    let diff = rv_naive - noise_tot;
-    let iv_qmle = (S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(1e-8)).sqrt()))
-        .max_val(S::from_f64(1e-5));
-
-    // Signal-to-noise ratio per step c_n = (IV / n) / a^2
-    let c_n = (iv_qmle / n) / a2;
-    let theta_ma = -S::one() + (c_n + S::from_f64(1e-8)).sqrt();
-
-    let a_std = a2.sqrt();
-    let iv_3_2 = iv_qmle * iv_qmle.sqrt();
-    let avar = S::from_f64(8.0) * a_std * iv_3_2;
-    let se = (avar / n.sqrt()).sqrt();
-
+    let rv = spec.naive_realized_variance.max_val(S::zero());
+    let n = spec.sample_size_n.max_val(S::from_f64(100.));
+    let a2 = (-spec.negative_first_autocovariance).max_val(S::zero());
+    let total_noise = a2 * n * 2.;
+    let iv = (rv - total_noise).max_val(S::zero());
+    let (theta, se) = if a2.val() == 0. {
+        (S::zero(), S::zero())
+    } else if iv.val() == 0. {
+        (-S::one(), S::zero())
+    } else {
+        // rho = theta/(1 + theta²) = −n a²/RV. Rationalize the
+        // invertible root and use IV/RV for 1 + 2 rho near pure noise.
+        let noise_share = total_noise / rv;
+        let theta = -noise_share / (S::one() + ((iv / rv) * (S::one() + noise_share)).sqrt());
+        let sigma = iv.sqrt();
+        let se = sigma * (a2.sqrt() * sigma * (S::from_f64(8.) / n.sqrt())).sqrt();
+        (theta, se)
+    };
     XiuHighFrequencyQmleMetrics {
         qmle_noise_variance: a2,
-        implied_ma1_root: theta_ma,
-        qmle_integrated_variance: iv_qmle,
+        implied_ma1_root: theta,
+        qmle_integrated_variance: iv,
         qmle_asymptotic_se: se,
     }
 }
@@ -1136,7 +1198,7 @@ pub struct MyklandZhangBlockMartingaleMetrics<S> {
     pub block_variance_inflation_factor: S,
     /// Block-adjusted asymptotic variance of the volatility estimator.
     pub block_adjusted_asymptotic_variance: S,
-    /// Inverse-variance efficiency-weighted integrated variance estimate.
+    /// Unavailable (`NaN`). The aggregate gives no individual block weights.
     pub efficiency_weighted_iv: S,
     /// Mykland-Zhang block-martingale standard error.
     pub block_martingale_standard_error: S,
@@ -1148,24 +1210,21 @@ pub struct MyklandZhangBlockMartingaleMetrics<S> {
 pub fn evaluate_mykland_zhang_block_martingale_volatility_efficiency<S: Real>(
     spec: &MyklandZhangBlockMartingaleSpec<S>,
 ) -> MyklandZhangBlockMartingaleMetrics<S> {
-    let iv_raw = spec.unweighted_realized_variance.max_val(S::from_f64(1e-5));
-    let iq = spec.realized_quarticity.max_val(S::from_f64(1e-7));
-    let m_blk = spec.block_observation_size.max_val(S::from_f64(2.0));
-    let n = spec.sample_size_n.max_val(S::from_f64(50.0));
-
-    // Theorem 3 of Mykland & Zhang (2009): block estimation inflates asymptotic variance by M / (M - 1)
-    let infl = m_blk / (m_blk - S::one());
-    let avar = S::from_f64(2.0) * infl * iq;
-
-    let jensen_ratio = (iq / (iv_raw * iv_raw)).max_val(S::one());
-    let eff_iv = iv_raw / (S::one() + (jensen_ratio - S::one()) / (m_blk * n.sqrt()));
-    let se = (avar / n).sqrt();
+    let iq = nonnegative(spec.realized_quarticity);
+    let m = valid(
+        spec.block_observation_size,
+        spec.block_observation_size.val() >= 2.,
+    );
+    let n = valid(spec.sample_size_n, spec.sample_size_n.val() >= m.val());
+    // Equation (58) with p=2 and M−1 degrees of freedom.
+    let infl = m / (m - 1.);
+    let avar = infl * iq * 2.;
 
     MyklandZhangBlockMartingaleMetrics {
         block_variance_inflation_factor: infl,
         block_adjusted_asymptotic_variance: avar,
-        efficiency_weighted_iv: eff_iv,
-        block_martingale_standard_error: se,
+        efficiency_weighted_iv: S::from_f64(f64::NAN),
+        block_martingale_standard_error: (avar / n).sqrt(),
     }
 }
 
@@ -1180,7 +1239,7 @@ pub struct MyklandZhangDiffusionAnovaConfig<S> {
     pub regressor_realized_quadratic_variation: S,
     /// Realized quadratic covariation $[X, Y]_T$ (e.g., 0.026).
     pub realized_quadratic_covariation: S,
-    /// Time-varying beta volatility $\sigma_\beta$ across local blocks (e.g., 0.18).
+    /// Standard deviation of local slopes weighted by regressor variation.
     pub local_beta_variation_volatility: S,
     /// Number of high-frequency observations per block $K_{\text{block}}$ (e.g., 26.0).
     pub block_window_size_k: S,
@@ -1191,44 +1250,42 @@ pub struct MyklandZhangDiffusionAnovaConfig<S> {
 pub struct MyklandZhangDiffusionAnovaReport<S> {
     /// Explained continuous regression quadratic variation $\int_0^T \hat{\beta}_t^2 d\[X,X\]_t$.
     pub explained_regression_variation: S,
-    /// Bias-corrected residual orthogonal quadratic variation $[Z, Z]_T$.
+    /// Residual orthogonal quadratic variation $[Z, Z]_T$.
     pub residual_orthogonal_quadratic_variation: S,
-    /// Finite-block discretization bias correction $\Delta_{\text{ANOVA}}(K)$.
+    /// Unavailable (`NaN`). Block size alone cannot determine discretization bias.
     pub finite_block_discretization_bias: S,
-    /// High-frequency continuous ANOVA $R^2 \in (0, 1)$.
+    /// Fraction of variation explained, including zero and one.
     pub continuous_anova_r_squared: S,
 }
 
-/// Evaluates the Mykland & Zhang (2006) high-frequency ANOVA decomposition for Itô processes
-/// $dY_t = \beta_t dX_t + dZ_t$ with $[X, Z]_T = 0$, estimating the residual quadratic variation
-/// $[Z, Z]_T = [Y, Y]_T - \int_0^T \beta_t^2 d[X, X]_t$ with exact second-order block bias correction.
+/// Mykland & Zhang (2006), equation (1.6). With regressor variation as
+/// the weight, the mean slope is covariation divided by regressor variation.
+/// Inconsistent summaries that imply negative residual variation give `NaN`.
 #[inline]
 pub fn evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova<S: Real>(
     cfg: &MyklandZhangDiffusionAnovaConfig<S>,
 ) -> MyklandZhangDiffusionAnovaReport<S> {
-    let qv_y = cfg
-        .dependent_realized_quadratic_variation
-        .max_val(S::from_f64(1e-4));
-    let qv_x = cfg
-        .regressor_realized_quadratic_variation
-        .max_val(S::from_f64(1e-4));
-    let qcov = cfg.realized_quadratic_covariation;
-    let sig_b = cfg
-        .local_beta_variation_volatility
-        .max_val(S::from_f64(1e-3));
-    let k_blk = cfg.block_window_size_k.max_val(S::from_f64(4.0));
-
-    let base_explained = (qcov * qcov) / qv_x;
-    let block_bias = S::from_f64(0.25) * sig_b * sig_b * qv_x / k_blk;
-    let explained = base_explained + block_bias;
-    let resid_qv = (qv_y - explained).max_val(S::from_f64(1e-5));
-    let r2 = explained / qv_y;
+    let qv_y = nonnegative(cfg.dependent_realized_quadratic_variation);
+    let qv_x = positive(cfg.regressor_realized_quadratic_variation);
+    let cov = cfg.realized_quadratic_covariation;
+    let sd = nonnegative(cfg.local_beta_variation_volatility);
+    let explained = (cov / qv_x) * cov + (qv_x * sd) * sd;
+    // Independently rounded moments can overshoot at a perfect fit.
+    let explained = valid(
+        explained,
+        explained.val() <= qv_y.val() * (1. + 8. * f64::EPSILON),
+    );
+    let explained = if explained.val() > qv_y.val() {
+        qv_y
+    } else {
+        explained
+    };
 
     MyklandZhangDiffusionAnovaReport {
         explained_regression_variation: explained,
-        residual_orthogonal_quadratic_variation: resid_qv,
-        finite_block_discretization_bias: block_bias,
-        continuous_anova_r_squared: r2,
+        residual_orthogonal_quadratic_variation: qv_y - explained,
+        finite_block_discretization_bias: S::from_f64(f64::NAN),
+        continuous_anova_r_squared: explained / positive(qv_y),
     }
 }
 
@@ -1239,9 +1296,9 @@ pub fn evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova<S: Real>
 pub struct KristensenFilteredSpotVolatilityConfig<S> {
     /// Local raw squared return intensity $\hat{\sigma}_{\text{local}}^2$ (e.g., 0.038).
     pub local_squared_return_intensity: S,
-    /// Second time derivative curvature of spot variance $|\partial_{tt}^2 \sigma_\tau^2|$ (e.g., 0.14).
+    /// Signed second time derivative of spot variance on the unit day.
     pub spot_variance_curvature: S,
-    /// Volatility of spot variance (quarticity driver) $\xi_\sigma$ (e.g., 0.35).
+    /// Reserved for rough spot paths. The smooth-path expansion excludes diffusion shocks.
     pub spot_variance_diffusion_vol: S,
     /// High-frequency intraday sample size $n$ (e.g., 390.0).
     pub high_frequency_sample_size: S,
@@ -1262,38 +1319,33 @@ pub struct KristensenFilteredSpotVolatilityReport<S> {
     pub filtered_spot_volatility: S,
 }
 
-/// Evaluates the Kristensen (2010) kernel-weighted nonparametric spot volatility estimator
-/// $\hat{\sigma}_\tau^2 = \sum_{i=1}^n K_h(t_i - \tau) (\Delta Y_{t_i})^2$, computing the exact
-/// $O(n^{-1/5})$ MSE-optimal bandwidth for smooth spot volatility trajectories and its resulting
-/// bias-variance trade-off.
+/// Kristensen (2010), equations (10)–(11). Interior smooth-path
+/// expansion for a symmetric kernel of unit second moment. With zero
+/// curvature the leading MSE has no finite minimizer. Return infinite
+/// bandwidth, zero leading bias and `NaN` for the unavailable variance.
 #[inline]
 pub fn evaluate_kristensen_nonparametric_filtered_spot_volatility<S: Real>(
     cfg: &KristensenFilteredSpotVolatilityConfig<S>,
 ) -> KristensenFilteredSpotVolatilityReport<S> {
-    let v_loc = cfg
-        .local_squared_return_intensity
-        .max_val(S::from_f64(1e-4));
-    let curv = cfg.spot_variance_curvature.max_val(S::from_f64(1e-3));
-    let xi = cfg.spot_variance_diffusion_vol.max_val(S::from_f64(1e-3));
-    let n_obs = cfg.high_frequency_sample_size.max_val(S::from_f64(20.0));
-    let k_norm = cfg.kernel_roughness_l2_norm.max_val(S::from_f64(0.05));
-
-    let var_num =
-        S::from_f64(2.0) * k_norm * v_loc * v_loc * (S::one() + S::from_f64(0.5) * xi * xi);
-    let bias_den = curv * curv;
-    let h_opt = (S::from_f64(0.20) * (var_num / (n_obs * bias_den)).ln()).exp();
-
-    let h2 = h_opt * h_opt;
-    let sq_bias = S::from_f64(0.25) * bias_den * h2 * h2;
-    let est_var = var_num / (n_obs * h_opt);
-    let v_filt = (v_loc - S::from_f64(0.5) * curv * h2).max_val(S::from_f64(1e-4));
-    let sig_spot = v_filt.sqrt();
+    let v = positive(cfg.local_squared_return_intensity);
+    let curvature = cfg.spot_variance_curvature;
+    let n = positive(cfg.high_frequency_sample_size);
+    let roughness = positive(cfg.kernel_roughness_l2_norm);
+    let (h, bias, variance) = if curvature.val() == 0. {
+        (S::from_f64(f64::INFINITY), S::zero(), S::from_f64(f64::NAN))
+    } else {
+        // Minimize (curvature h² / 2)² + 2 R(K) v²/(n h).
+        let h =
+            (((v.ln() - curvature.abs().ln()) * 2. + (roughness * 2.).ln() - n.ln()) * 0.2).exp();
+        let bias = curvature * 0.5 * h * h;
+        (h, bias, roughness * 2. * v * v / (n * h))
+    };
 
     KristensenFilteredSpotVolatilityReport {
-        optimal_kernel_bandwidth: h_opt,
-        kernel_smoothing_squared_bias: sq_bias,
-        kernel_estimator_variance: est_var,
-        filtered_spot_volatility: sig_spot,
+        optimal_kernel_bandwidth: h,
+        kernel_smoothing_squared_bias: bias * bias,
+        kernel_estimator_variance: variance,
+        filtered_spot_volatility: positive_part(v - bias).sqrt(),
     }
 }
 
@@ -1305,7 +1357,7 @@ pub fn evaluate_kristensen_nonparametric_filtered_spot_volatility<S: Real>(
 pub struct ZhangMultiscaleRealizedVolSpec<S: Real> {
     /// Naive all-tick realized variance $[Y, Y]_T^{\text{all}} > 0$.
     pub all_tick_realized_variance: S,
-    /// Two-scales / coarse-grid average realized variance $[Y, Y]_T^{(\bar{K})} > 0$.
+    /// Average realized variance at the coarsest scale, K = M.
     pub coarse_subsampled_realized_variance: S,
     /// Integrated quarticity $\int_0^T \sigma_t^4 dt > 0$.
     pub integrated_quarticity: S,
@@ -1318,55 +1370,42 @@ pub struct ZhangMultiscaleRealizedVolSpec<S: Real> {
 /// Output metrics for [`evaluate_zhang_multiscale_realized_volatility_efficient_estimator`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ZhangMultiscaleRealizedVolMetrics<S: Real> {
-    /// Zhang $O(n^{-1/4})$ Multi-Scale Realized Volatility (`MSRV`) integrated variance estimate.
+    /// Unavailable (`NaN`). MSRV requires realized variances at all M scales.
     pub multiscale_integrated_variance: S,
     /// Estimated microstructure noise variance $\hat{\omega}^2$.
     pub estimated_microstructure_noise_variance: S,
     /// Asymptotic standard error of the `MSRV` estimator.
     pub msrv_asymptotic_standard_error: S,
-    /// Efficiency gain ratio of `MSRV` ($n^{-1/4}$) over Two-Scales `TSRV` ($n^{-1/6}$).
+    /// Ratio of convergence rates n^(1/12), excluding model-dependent constants.
     pub msrv_over_tsrv_efficiency_ratio: S,
 }
 
-/// Evaluates Zhang's (2006) Multi-Scale Realized Volatility (`MSRV`) estimator achieving the
-/// parametric rate $O_p(n^{-1/4})$ under market microstructure noise.
+/// Zhang (2006), Theorem 4, equation (37). Estimate the MSRV error
+/// over one day using a two-scale pilot, equidistant observations,
+/// Gaussian level noise and the noise-optimal linear weight function.
 #[inline]
 pub fn evaluate_zhang_multiscale_realized_volatility_efficient_estimator<S: Real>(
     spec: &ZhangMultiscaleRealizedVolSpec<S>,
 ) -> ZhangMultiscaleRealizedVolMetrics<S> {
-    let rv_all = spec.all_tick_realized_variance.max_val(S::from_f64(1e-4));
-    let rv_coarse = spec
-        .coarse_subsampled_realized_variance
-        .max_val(S::from_f64(5e-5))
-        .min_val(rv_all * S::from_f64(0.95));
-    let iq = spec.integrated_quarticity.max_val(S::from_f64(1e-6));
-    let n = spec.total_tick_count.max_val(S::from_f64(100.0));
-    let m = spec.multiscale_grid_count.max_val(S::from_f64(4.0));
-
-    // Microstructure noise variance estimated from bias between all-tick and coarse subsampling
-    let m_over_n = m / n;
-    let ln_n = n.ln();
-    let omega2_hat = (rv_all - rv_coarse) / (S::from_f64(2.0) * n);
-    // Cubic zero-sum multi-scale weights eliminate both O(n) and O(n / M) noise bias
-    let msrv_bias_corr = S::from_f64(2.0) * n * omega2_hat / (m * (m + S::one()));
-    let iv_msrv = (rv_coarse - msrv_bias_corr).max_val(S::from_f64(1e-5));
-
-    // Asymptotic variance of MSRV scales as 1/n^{1/2}: (48/5) * omega^2 * M / n + (52/35) * IQ * M / n + 8 * omega^4 * n / M^3
-    let var_noise = S::from_f64(8.0) * omega2_hat * omega2_hat * n / (m * m * m);
-    let var_disc = S::from_f64(1.4857142857) * iq * m_over_n;
-    let var_cross = S::from_f64(9.6) * omega2_hat * iv_msrv * m_over_n;
-    let se_msrv = (var_noise + var_disc + var_cross).sqrt();
-
-    // TSRV standard error scales at the slower n^{-1/6} rate
-    let n_sixth = (ln_n / S::from_f64(6.0)).exp();
-    let n_quarter = (ln_n / S::from_f64(4.0)).exp();
-    let eff_ratio = n_quarter / n_sixth;
+    let pilot = two_scale_pilot(
+        nonnegative(spec.all_tick_realized_variance),
+        nonnegative(spec.coarse_subsampled_realized_variance),
+        spec.total_tick_count,
+        spec.multiscale_grid_count,
+    );
+    let iq = nonnegative(spec.integrated_quarticity);
+    let noise = pilot.noise;
+    let m = pilot.k;
+    // Substitute c = M/√n and Var(ε²) = 2ω⁴ in the n^(1/4) limit law.
+    let error_variance = (noise / m) * (noise / m) * (pilot.n / m) * 48.
+        + iq * (m / pilot.n) * (52. / 35.)
+        + (noise / m) * (noise * 0.5 + pilot.variance) * (48. / 5.);
 
     ZhangMultiscaleRealizedVolMetrics {
-        multiscale_integrated_variance: iv_msrv,
-        estimated_microstructure_noise_variance: omega2_hat,
-        msrv_asymptotic_standard_error: se_msrv,
-        msrv_over_tsrv_efficiency_ratio: eff_ratio,
+        multiscale_integrated_variance: S::from_f64(f64::NAN),
+        estimated_microstructure_noise_variance: noise,
+        msrv_asymptotic_standard_error: error_variance.sqrt(),
+        msrv_over_tsrv_efficiency_ratio: (pilot.n.ln() / 12.).exp(),
     }
 }
 
@@ -1376,60 +1415,59 @@ pub fn evaluate_zhang_multiscale_realized_volatility_efficient_estimator<S: Real
 /// Realized Volatility Measures", *Quantitative Finance*, 12(2), 263–279.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CurciCorsiDiscreteSineRealizedVolSpec<S: Real> {
-    /// Low-frequency orthogonal sine-mode energy $E_{\text{low}} > 0$ (signal-dominated).
+    /// N times the mean squared orthonormal coefficients in modes 1 through K.
     pub low_frequency_sine_energy: S,
-    /// High-frequency orthogonal sine-mode energy $E_{\text{high}} > 0$ (noise-dominated).
+    /// N times the mean squared orthonormal coefficients in modes K+1 through N.
     pub high_frequency_sine_energy: S,
     /// Number of retained discrete sine modes $K_{\text{modes}} \ge 10$.
     pub retained_sine_mode_count: S,
     /// Total high-frequency observation count $N_{\text{obs}} \ge 200$.
     pub total_observation_count: S,
-    /// Optimal spectral shrinkage weight $\lambda_{\text{DST}} \in (0, 1)$.
+    /// Fraction of estimated low-band noise to subtract, from zero to one.
     pub spectral_shrinkage_weight: S,
 }
 
 /// Output metrics for [`evaluate_curci_corsi_discrete_sine_transform_realized_volatility`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CurciCorsiDiscreteSineRealizedVolMetrics<S: Real> {
-    /// Discrete Sine Transform (`DST`) multi-scale integrated variance estimate.
+    /// Two-band estimate of integrated variance, truncated at zero.
     pub dst_integrated_variance_estimate: S,
     /// Orthogonal high-frequency spectral noise variance estimate $\hat{\eta}_{\text{DST}}^2$.
     pub spectral_noise_variance_estimate: S,
-    /// Positive-definite spectral shrinkage efficiency gain (> 1).
+    /// Unavailable (`NaN`). No comparison estimator is specified.
     pub spectral_orthogonality_efficiency_gain: S,
-    /// Root-mean-squared estimation error of the `DST` estimator.
+    /// Unavailable (`NaN`). The two energies do not determine fourth moments.
     pub dst_asymptotic_rmse: S,
 }
 
-/// Evaluates the Curci–Corsi (2012) Discrete Sine Transform (`DST`) exact diagonalization of
-/// multi-scale realized volatility under market microstructure noise.
+/// Two-band method of moments based on Curci & Corsi (2012), equation
+/// (5). Under constant tick variance and independent level noise the
+/// j-th sine coefficient has variance IV/N + 4η² sin²(jπ/(2(N+1))).
+/// Fit nonnegative noise from the band contrast. A full multiscale
+/// regression would require separate transforms at each scale.
 #[inline]
 pub fn evaluate_curci_corsi_discrete_sine_transform_realized_volatility<S: Real>(
     spec: &CurciCorsiDiscreteSineRealizedVolSpec<S>,
 ) -> CurciCorsiDiscreteSineRealizedVolMetrics<S> {
-    let e_low = spec.low_frequency_sine_energy.max_val(S::from_f64(1e-4));
-    let e_high = spec.high_frequency_sine_energy.max_val(S::from_f64(1e-5));
-    let k_m = spec.retained_sine_mode_count.max_val(S::from_f64(8.0));
-    let n_obs = spec.total_observation_count.max_val(S::from_f64(100.0));
-    let lam = spec
-        .spectral_shrinkage_weight
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.95));
+    let low = nonnegative(spec.low_frequency_sine_energy);
+    let high = nonnegative(spec.high_frequency_sine_energy);
+    let n = positive(spec.total_observation_count);
+    let k = spec.retained_sine_mode_count;
+    let k = valid(k, k.val() >= 1. && k.val() < n.val());
+    let weight = spec.spectral_shrinkage_weight;
+    let weight = valid(weight, (0.0..=1.0).contains(&weight.val()));
 
-    // High-frequency sine eigenvalues scale as 2 * (1 - cos(pi * k / N)) * eta^2
-    let noise_var = e_high / (S::from_f64(2.0) * n_obs);
-    let noise_debias = lam * e_high * (k_m / n_obs);
-    let iv_dst = (e_low - noise_debias).max_val(S::from_f64(1e-5));
-
-    let eff_gain = S::one() + lam * (n_obs / k_m).sqrt() * S::from_f64(0.18) * (e_high / e_low);
-    let rmse = iv_dst * (S::from_f64(2.0) / k_m).sqrt()
-        + noise_var * (k_m / n_obs).sqrt() * (S::one() - S::from_f64(0.40) * lam);
+    // Twice the sum of cos(jπ/(N+1)) over j=1..K. All N sum to zero.
+    let x = S::from_f64(std::f64::consts::FRAC_PI_2) / (n + 1.);
+    let contrast = (k * x).sin() * ((n - k) * x).sin() * 2. / x.sin();
+    let loading = positive_part(S::from_f64(2.) - contrast / k);
+    let level = positive_part(high - low) / (contrast / k + contrast / (n - k));
 
     CurciCorsiDiscreteSineRealizedVolMetrics {
-        dst_integrated_variance_estimate: iv_dst,
-        spectral_noise_variance_estimate: noise_var,
-        spectral_orthogonality_efficiency_gain: eff_gain,
-        dst_asymptotic_rmse: rmse,
+        dst_integrated_variance_estimate: positive_part(low - weight * loading * level),
+        spectral_noise_variance_estimate: level / n,
+        spectral_orthogonality_efficiency_gain: S::from_f64(f64::NAN),
+        dst_asymptotic_rmse: S::from_f64(f64::NAN),
     }
 }
 
@@ -1456,42 +1494,30 @@ pub struct MyklandZhangAnovaDiffusionVolMetrics<S: Real> {
     pub discretization_curvature_bias: S,
     /// Bias-corrected continuous-time ANOVA residual quadratic variation.
     pub bias_corrected_residual_qv: S,
-    /// Asymptotic standard error of the ANOVA residual variation estimator.
+    /// Unavailable (`NaN`). Residual quarticity is required, even for known slopes.
     pub anova_estimator_std_error: S,
     /// Fraction of raw residual variation explained by continuous-time curvature bias.
     pub curvature_bias_share: S,
 }
 
-/// Evaluates the Mykland & Zhang (2006) ANOVA for diffusions and Itô processes with second-order
-/// discretization curvature correction (*Annals of Statistics* 34(4), 1931-1963).
+/// Leading discretization bias for a known left-endpoint slope β(X) on
+/// an equispaced grid. Itô isometry gives half a time step times integrated
+/// slope curvature. Truncate the adjusted variation at zero. This excludes
+/// the additional error of estimating the slope from rolling windows.
 #[inline]
 pub fn evaluate_mykland_zhang_anova_diffusion_discretization_volatility<S: Real>(
     spec: &MyklandZhangAnovaDiffusionVolSpec<S>,
 ) -> MyklandZhangAnovaDiffusionVolMetrics<S> {
-    let rss = spec.raw_discrete_residual_ss.max_val(S::from_f64(1e-6));
-    let iq_x = spec
-        .covariate_integrated_quarticity
-        .max_val(S::from_f64(1e-6));
-    let curv = spec.slope_curvature_variation.max_val(S::from_f64(1e-6));
-    let n = spec.sample_size_n.max_val(S::from_f64(10.0));
-    let t_days = spec.horizon_days.max_val(S::from_f64(0.1));
-
-    let dt = t_days / n;
-    // Mykland & Zhang (2006, Theorem 2) discretization bias in discrete ANOVA residuals:
-    let discretization_curvature_bias = S::from_f64(0.5) * dt * (curv + S::from_f64(0.25) * iq_x);
-    let bias_corrected_residual_qv =
-        (rss - discretization_curvature_bias).max_val(S::from_f64(1e-7));
-    let anova_estimator_std_error =
-        (S::from_f64(2.0) * dt * bias_corrected_residual_qv * bias_corrected_residual_qv
-            + S::from_f64(0.5) * dt * dt * iq_x * curv)
-            .sqrt();
-    let curvature_bias_share = discretization_curvature_bias / rss;
+    let rss = nonnegative(spec.raw_discrete_residual_ss);
+    let curv = nonnegative(spec.slope_curvature_variation);
+    let dt = positive(spec.horizon_days) / positive(spec.sample_size_n);
+    let discretization_curvature_bias = dt * 0.5 * curv;
 
     MyklandZhangAnovaDiffusionVolMetrics {
         discretization_curvature_bias,
-        bias_corrected_residual_qv,
-        anova_estimator_std_error,
-        curvature_bias_share,
+        bias_corrected_residual_qv: positive_part(rss - discretization_curvature_bias),
+        anova_estimator_std_error: S::from_f64(f64::NAN),
+        curvature_bias_share: discretization_curvature_bias / positive(rss),
     }
 }
 
@@ -1503,9 +1529,9 @@ pub struct AitSahaliaMyklandRandomDiscreteSamplingSpec<S: Real> {
     pub diffusion_variance: S,
     /// Mean inter-observation sampling interval ($\mu_\Delta > 0$).
     pub mean_sampling_interval: S,
-    /// Variance of random inter-observation durations ($\sigma_\Delta^2 > 0$).
+    /// Duration variance, zero for deterministic sampling.
     pub sampling_interval_variance: S,
-    /// Drift mean-reversion speed ($\kappa > 0$).
+    /// Drift mean reversion, absent from the leading diffusion variance.
     pub drift_mean_reversion_speed: S,
     /// Sample size ($N > 10$).
     pub sample_size_n: S,
@@ -1516,43 +1542,33 @@ pub struct AitSahaliaMyklandRandomDiscreteSamplingSpec<S: Real> {
 pub struct AitSahaliaMyklandRandomDiscreteSamplingMetrics<S: Real> {
     /// Asymptotic variance component from discrete sampling (`Cost of Discreteness`).
     pub cost_of_discreteness_variance: S,
-    /// Asymptotic variance component from random inter-arrival times (`Cost of Randomness`).
+    /// Extra variance of ignoring durations, unavailable for random durations (`NaN`).
     pub cost_of_randomness_variance: S,
-    /// Total asymptotic estimator variance under random discrete sampling.
+    /// Variance with durations integrated out, unavailable for random durations (`NaN`).
     pub total_estimator_variance: S,
-    /// Ratio of Cost of Randomness to Cost of Discreteness.
+    /// Ratio of costs, unavailable for random durations (`NaN`).
     pub randomness_to_discreteness_cost_ratio: S,
 }
 
-/// Evaluates the Aït-Sahalia & Mykland (2003) decomposition of continuous-time diffusion estimation
-/// error into the Cost of Discreteness and Cost of Randomness (*Econometrica* 71(2), 483-549).
+/// Aït-Sahalia & Mykland (2003), equations (5.6)–(5.8). Dividing the
+/// leading full-information variance by the expected horizon gives
+/// 2σ⁴/n. The loss from unobserved durations depends on their distribution
+/// beyond its first two moments.
 #[inline]
 pub fn evaluate_ait_sahalia_mykland_effects_of_random_discrete_sampling<S: Real>(
     spec: &AitSahaliaMyklandRandomDiscreteSamplingSpec<S>,
 ) -> AitSahaliaMyklandRandomDiscreteSamplingMetrics<S> {
-    let sig2 = spec.diffusion_variance.max_val(S::from_f64(1e-5));
-    let mu_dt = spec.mean_sampling_interval.max_val(S::from_f64(1e-4));
-    let var_dt = spec.sampling_interval_variance.max_val(S::from_f64(1e-8));
-    let kap = spec.drift_mean_reversion_speed.max_val(S::from_f64(0.05));
-    let n = spec.sample_size_n.max_val(S::from_f64(10.0));
-
-    let baseline_var = S::from_f64(2.0) * sig2 * sig2 / n;
-    let kap_dt = kap * mu_dt;
-    let cost_of_discreteness_variance =
-        baseline_var * kap_dt * (S::one() + S::from_f64(0.5) * kap_dt);
-    let cv_dt_sq = var_dt / (mu_dt * mu_dt);
-    // Theorem 2 of Ait-Sahalia & Mykland (2003): random sampling interval dispersion inflates asymptotic variance
-    let cost_of_randomness_variance =
-        baseline_var * cv_dt_sq * (S::one() + S::from_f64(1.5) * kap_dt);
-    let total_estimator_variance =
-        baseline_var + cost_of_discreteness_variance + cost_of_randomness_variance;
-    let randomness_to_discreteness_cost_ratio =
-        cost_of_randomness_variance / cost_of_discreteness_variance;
-
+    let v = positive(spec.diffusion_variance);
+    let n = positive(spec.sample_size_n);
+    let mean = positive(spec.mean_sampling_interval);
+    let fixed = spec.sampling_interval_variance.val() == 0. && mean.val() > 0.;
+    let cost = (v / n) * v * 2.;
+    let unavailable = S::from_f64(f64::NAN);
+    let loss = if fixed { S::zero() } else { unavailable };
     AitSahaliaMyklandRandomDiscreteSamplingMetrics {
-        cost_of_discreteness_variance,
-        cost_of_randomness_variance,
-        total_estimator_variance,
-        randomness_to_discreteness_cost_ratio,
+        cost_of_discreteness_variance: cost,
+        cost_of_randomness_variance: loss,
+        total_estimator_variance: if fixed { cost } else { unavailable },
+        randomness_to_discreteness_cost_ratio: loss,
     }
 }

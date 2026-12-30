@@ -299,6 +299,100 @@ fn gamma_cdf_jets_survive_underflow_and_subnormal_arguments() {
 }
 
 #[test]
+fn noncentral_chi_square_tails_keep_subtraction_free_quantiles_and_shape_risk() {
+    // At one degree of freedom X = (Z + m)^2.
+    let tail = ql_math::try_noncentral_chi_square_sf_f64(39. * 39., 1., 4.).unwrap();
+    assert_close(
+        tail / 5.725_571_222_524_577e-300,
+        1.,
+        5e-13,
+        "37-sigma tail",
+    );
+    let quantile = inv_noncentral_chi_square_cdf(1_f64.next_down(), 1., 100., 1e-12, 100).unwrap();
+    assert_close(quantile, 331.587_206_856_477_85, 2e-12, "one-ulp tail");
+
+    // Differentiate the individual regularized gamma integrals at 120 digits,
+    // then sum with Poisson weights. Columns are F_df, F_df,df, F_x,df, F_df,ncp.
+    let v = Dual2::<3>::variable;
+    for (x, df, ncp, expected) in [
+        (
+            5.2,
+            3.5,
+            2.8,
+            [
+                -0.10346445616835474,
+                0.003531394984631334,
+                0.003969494724549352,
+                0.00943530108975094,
+            ],
+        ),
+        (
+            0.2,
+            0.25,
+            0.,
+            [
+                -0.7844281627778429,
+                0.5342244623686037,
+                1.3702937073501638,
+                0.3447793160055429,
+            ],
+        ),
+        (
+            110.,
+            1.,
+            1.,
+            [
+                -1.4175478560822787e-21,
+                -1.6787352767060321e-21,
+                6.456841109812721e-22,
+                -6.488740739792241e-21,
+            ],
+        ),
+    ] {
+        let p = noncentral_chi_square_cdf(v(x, 0), v(df, 1), v(ncp, 2));
+        let q = ql_math::noncentral_chi_square_sf(v(x, 0), v(df, 1), v(ncp, 2));
+        assert_eq!((p + q).into_parts(), Dual2::from_value(1.).into_parts());
+        for (actual, reference) in [p.d1[1], p.d2[1][1], p.d2[0][1], p.d2[1][2]]
+            .into_iter()
+            .zip(expected)
+        {
+            assert_close(actual / reference, 1., 2e-12, "analytic shape derivative");
+        }
+    }
+}
+
+#[test]
+fn noncentral_chi_square_lower_tail_and_common_shift() {
+    // At small x and df=1, F ~ sqrt(2x/pi) exp(-ncp/2).
+    let c = Dual2::<1>::from_value;
+    for x in [1e-180, 1e-300, f64::from_bits(1)] {
+        let arg = Dual2::variable(1., 0) * x;
+        let p = noncentral_chi_square_cdf(arg, c(1.), c(3.));
+        let ref_p = x.sqrt() * std::f64::consts::FRAC_2_PI.sqrt() * (-1.5_f64).exp();
+        assert_close(p.val / ref_p, 1., 1e-13, "lower tail");
+        assert_close(p.d1[0] / ref_p, 0.5, 1e-13, "relative delta");
+        assert_close(p.d2[0][0] / ref_p, -0.25, 1e-13, "relative gamma");
+    }
+    for (p, df, ncp) in [(0.45, 0.008, 1.), (1e-100, 1., 2.), (1e-300, 3., 1.)] {
+        let x = inv_noncentral_chi_square_cdf(p, df, ncp, 1e-13, 100).unwrap();
+        assert_close(
+            noncentral_chi_square_cdf(x, df, ncp) / p,
+            1.,
+            3e-13,
+            "inverse",
+        );
+    }
+    // At df=3 and x=ncp=m², F=Φ(0)-Φ(-2m)-(φ(0)-φ(2m))/m.
+    // The terms at 2m are negligible here.
+    let x = Dual2::variable(1., 0) * 1e7;
+    let p = noncentral_chi_square_cdf(x, c(3.), x);
+    let d = 1. / (std::f64::consts::TAU * x.val).sqrt();
+    assert_close(p.val, 0.5 - d, 4e-14, "common shift");
+    assert_close(p.d1[0], 0.5 * d, 4e-14, "common slope");
+    assert_close(p.d2[0][0], -0.75 * d, 4e-14, "common curvature");
+}
+
+#[test]
 fn chi_square_extreme_tails_and_large_noncentrality() {
     for p in [1e-12, 1e-6, 0.01] {
         for df in [0.5, 1., 2., 3.5, 20., 200.] {
@@ -424,6 +518,152 @@ fn poisson_masses_keep_zero_jets_and_representable_tails() {
         assert_eq!(poisson_cdf(0, x).d1[0], -1.);
         assert_eq!(poisson_cdf(1, x).d2[0][0], -1.);
     }
+}
+
+#[test]
+fn adjacent_integer_poisson_counts_above_f64_precision_remain_distinct() {
+    let k = 1_000_000_000_000_000_000_u64;
+    let x = k as f64;
+    let p = poisson_pmf(k, x);
+    for j in [k - 1, k, k + 1] {
+        let increment = poisson_cdf(j, x) - poisson_cdf(j - 1, x);
+        assert_close(increment, p, 2e-16, "adjacent CDF cells");
+    }
+    let shifted = x + x.sqrt();
+    let ratio = poisson_pmf(k + 1, shifted) / poisson_pmf(k, shifted);
+    assert_close(ratio, shifted / x, 1e-15, "adjacent mass ratio");
+}
+
+#[test]
+fn nested_poisson_risk_retains_the_shifted_counts_and_tail_scale() {
+    use ql_ad::Jet1;
+    for rate in [0., 1e-310, 1e-22, 0.125, 3.2, 20.] {
+        let x: Jet1<Jet1<Dual2<1>>> = Jet1::variable(Jet1::variable(Dual2::variable(rate, 0)));
+        // dP_k/dλ = P_{k-1} − P_k, dF_k/dλ = −P_k.
+        let mut previous = Jet1::zero();
+        for k in 0..=24 {
+            let p = poisson_pmf(k, x);
+            let f = poisson_cdf(k, x);
+            for (slope, target) in [(p.dv, (previous - p).v), (f.dv, -p.v)] {
+                assert_close(slope.v.d2[0][0], target.v.d2[0][0], 3e-14, "third");
+                assert_close(slope.dv.d2[0][0], target.dv.d2[0][0], 3e-14, "fourth");
+            }
+            previous = p;
+        }
+    }
+    let rate = Dual2::<1> {
+        val: 800.,
+        d1: [1e200],
+        d2: [[0.]],
+    };
+    for p in [poisson_cdf(0, rate), poisson_pmf(0, rate)] {
+        assert_eq!(p.val, 0.);
+        let slope = (-800. + 1e200_f64.ln()).exp();
+        assert_close(p.d1[0] / slope, -1., 1e-13, "scaled tail slope");
+        assert_close(
+            p.d2[0][0] / (slope * 1e200),
+            1.,
+            1e-13,
+            "scaled tail Hessian",
+        );
+    }
+}
+
+#[test]
+fn nested_modified_bessel_jets_match_adjacent_orders_and_exponential_weighting() {
+    use ql_ad::Jet1;
+    let t = Jet1::<Jet1<Dual2<1>>>::variable(Jet1::variable(Dual2::variable(1., 0)));
+    // Independent 84-digit adjacent-order derivatives, with x scaled by t.
+    for (out, third, fourth) in [
+        (
+            modified_bessel_k(1., t),
+            -6.4993555945407095,
+            25.155373501681424,
+        ),
+        (
+            modified_bessel_k(1.3, t),
+            -11.331798258142511,
+            47.91356162899697,
+        ),
+        (
+            modified_bessel_i_exp_weighted(20., t * 50.),
+            -0.01268258438718067,
+            -0.004800551069498949,
+        ),
+        (modified_bessel_i(3., t - 1.), 0.125, 0.),
+        (modified_bessel_i_exp_weighted(0., t - 1.), -2.5, 4.375),
+    ] {
+        assert!(out.all_lanes_finite());
+        assert_close(out.v.dv.d2[0][0], third, 2e-11, "third derivative");
+        assert_close(out.dv.dv.d2[0][0], fourth, 2e-11, "fourth derivative");
+    }
+}
+
+#[test]
+fn modified_bessel_derivatives_keep_the_input_scale_through_the_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let t = Dual2::<1>::variable(1., 0);
+    // K_{1/2}(x) = sqrt(π/(2x)) exp(−x) and the large-x limit of
+    // exp(−x) I_{1/2}(x) is 1/sqrt(2πx).
+    // Equal large argument and order decay exponentially.
+    assert_eq!(modified_bessel_k(1e20, 1e20), 0.);
+    let tiny = modified_bessel_k(0.5, t * 1e-160);
+    let huge = modified_bessel_i_exp_weighted(0.5, t * 1e160);
+    for a in [tiny, huge] {
+        assert_close(a.d2[0][0] / a.val, 0.75, 2e-13, "relative curvature");
+    }
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|g| g.input(1.));
+    let y: TapeVar = modified_bessel_k(0.5, x * 1e-160);
+    let (_, g, h) = guard.stop().unwrap().value_grad_and_hessian(&y, &[x]);
+    assert_close(g[0] / tiny.val, -0.5, 2e-13, "scaled adjoint");
+    assert_close(h[0][0] / tiny.val, 0.75, 2e-13, "scaled Hessian");
+    let far = modified_bessel_k(0.5, (t - 1.) * 1e95 + 820.);
+    assert_eq!(far.val, 0.);
+    assert_close(
+        far.d2[0][0] / 3.312894761935822e-168,
+        1.,
+        2e-13,
+        "underflowed K",
+    );
+    // At 84 decimal digits, the seed contracts K' and K'' back into
+    // range even though K itself is greater than f64::MAX.
+    let k = modified_bessel_k(80., (t - 1.) * 1e-250 + 1e-4);
+    assert_eq!(k.val, f64::INFINITY);
+    assert_close(k.d1[0] / -4.326108225817927e216, 1., 2e-13, "large K");
+    assert_close(k.d2[0][0] / 3.5041476629151905e-28, 1., 2e-13, "large K");
+    // Reflection brings the value back into range near an integer order.
+    let i = modified_bessel_i(-56_f64.next_up(), t * 1e-4);
+    assert_close(i.val / 6.500558516778183e299, 1., 2e-13, "reflected I");
+    assert_close(
+        i.d2[0][0] / 2.0749782785621562e303,
+        1.,
+        2e-13,
+        "reflected I",
+    );
+}
+
+#[test]
+fn modified_bessel_transition_preserves_large_order_slopes_and_curvature() {
+    use ql_ad::Jet1;
+    // Near the zero of the Debye exponent both I and K remain finite.
+    // In the last case one binary64 spacing exceeds one order.
+    for x in [4096., 1e12, 1e16] {
+        let order = 1.508_879_561_538_32 * x;
+        let z = Dual2::<1>::variable(x, 0);
+        let i = modified_bessel_i(order, z);
+        let k = modified_bessel_k(order, z);
+        assert_close(
+            x * (i.d1[0] * k.val - i.val * k.d1[0]),
+            1.,
+            3e-13,
+            "Wronskian",
+        );
+    }
+    let z = Jet1::<Dual2<1>>::variable(Dual2::variable(4096., 0));
+    // 84-digit differentiated power series.
+    let i = modified_bessel_i(6180.370684060958, z);
+    assert_close(i.dv.d2[0][0], 0.027471272259174697, 1e-14, "large-order I");
 }
 
 #[test]
@@ -935,4 +1175,484 @@ fn temme_large_a_incomplete_gamma_and_boundary_ad_jets() {
         1e-13,
         "d/dp binomial_cdf(49, 50, p) at p=1",
     );
+}
+
+#[test]
+fn lower_bound_keeps_binary_support_and_agrees_across_copulas() {
+    use ql_math::GaussianCopula;
+    let u = 0.5_f64.next_up();
+    let v = 0.5_f64.next_down();
+    for (a, b, exact) in [
+        (1e-200, 1., 1e-200),
+        (u, v, 2_f64.powi(-54)),
+        (v, u, 2_f64.powi(-54)),
+    ] {
+        assert_eq!(MinCopula.try_cdf(a, b), Ok(exact));
+        assert_eq!(MinCopula.cdf(a, b), exact);
+        assert_eq!(GaussianCopula { rho: -1. }.try_cdf(a, b), Ok(exact));
+        assert_eq!(PlackettCopula { theta: 0. }.try_cdf(a, b), Ok(exact));
+    }
+    let seed = Dual2::<1>::variable(0.5, 0);
+    // The lower support is the closed, active side of max(u+v-1,0).
+    for (v, slope) in [(v, 0.), (0.5, 1.), (u, 1.)] {
+        let q = MinCopula.try_cdf(seed, Dual2::from_value(v)).unwrap();
+        assert_eq!(q.d1, [slope]);
+    }
+}
+
+#[test]
+fn amh_and_fgm_retain_rare_joint_mass_and_mixed_risk() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_math::FarlieGumbelMorgensternCopula;
+    for (u, v) in [(0.001, 1.), (1., 0.001)] {
+        assert_eq!(AliMikhailHaqCopula { theta: 1. }.cdf(u, v), 0.001);
+        assert_eq!(
+            FarlieGumbelMorgensternCopula { theta: -1. }.cdf(u, v),
+            0.001
+        );
+    }
+    let tiny = FarlieGumbelMorgensternCopula { theta: 1. }.cdf(1.5e-162, 1.5e-162);
+    assert_eq!(tiny, f64::from_bits(1));
+    let p = 1e-200;
+    let variable = Dual2::<3>::variable;
+    let amh = AliMikhailHaqCopula {
+        theta: variable(1., 0),
+    };
+    let out = amh.try_cdf(variable(p, 1), variable(p, 2)).unwrap();
+    // At theta=1, C(p,p)=p/(2-p), C_theta=(1-p)^2/(2-p)^2.
+    assert_eq!(out.val, p * 0.5);
+    assert_eq!(out.d1, [0.25, 0.25, 0.25]);
+    for (x, y) in [
+        (out.d2[0][0] * p, 0.25),
+        (out.d2[0][1], -0.125),
+        (out.d2[1][1] * p, -0.25),
+        (out.d2[1][2] * p, 0.25),
+    ] {
+        assert_close(x, y, 1e-15, "AMH Hessian");
+    }
+    let _guard = TapeScope::guard_with_capacity(128);
+    let t = TapeScope::with_active(|t| t.input(1.));
+    let r = AliMikhailHaqCopula { theta: t }
+        .try_cdf(TapeVar::from_f64(p), TapeVar::from_f64(p))
+        .unwrap();
+    assert_eq!(TapeScope::gradient_from(r).gradient(t), 0.25);
+    let p = 1e-80;
+    let f = FarlieGumbelMorgensternCopula {
+        theta: variable(-1., 0),
+    }
+    .cdf(variable(p, 1), variable(p, 2));
+    assert_close(f.val / 2e-240, 1., 1e-15, "FGM tail");
+    assert_close(f.d1[1] / 3e-160, 1., 1e-15, "FGM slope");
+    assert_close(f.d2[1][2] / 4e-80, 1., 1e-15, "FGM density");
+}
+
+#[test]
+fn clayton_coincident_logs_keep_the_raw_margin_gap() {
+    use ql_math::ClaytonCopula;
+    let t = Dual2::<1>::variable(1e16, 0);
+    let c = Dual2::<1>::from_value;
+    for (u, h, dh, d2h) in [
+        (
+            0.1_f64,
+            0.8002374013812725,
+            2.2184685035095502e-17,
+            -1.848707904927604e-33,
+        ),
+        (
+            1e-200,
+            0.8100627193172923,
+            2.2316288663641743e-17,
+            -2.0072183866723884e-33,
+        ),
+    ] {
+        let v = u.next_up();
+        let cp = ClaytonCopula { theta: t };
+        let got = cp.try_conditional_cdf_v_given_u(c(u), c(v)).unwrap();
+        assert!(cp.try_cdf(c(u), c(v)).unwrap().val <= u);
+        // High-precision evaluation of [1+(u/v)^theta*(1-v^theta)]^(-1-1/theta).
+        assert_close(got.val, h, 5e-15, "Clayton conditional");
+        assert_close(got.d1[0] / dh, 1., 2e-13, "Clayton theta risk");
+        assert_close(got.d2[0][0] / d2h, 1., 2e-13, "Clayton theta curvature");
+        let flipped = ClaytonCopula { theta: 1e18 }
+            .try_conditional_cdf_v_given_u(v, u)
+            .unwrap();
+        assert!(flipped > 0. && flipped < 1e-60);
+    }
+}
+
+#[test]
+fn frank_extreme_dependence_resolves_the_transition_in_both_orientations() {
+    use ql_math::FrankCopula;
+    let x = Dual2::<2>::variable(0.5, 0);
+    let y = Dual2::<2>::variable(0.5, 1);
+    for t in [1e12, 1e16, 1e100, 1.7e308] {
+        for theta in [t, -t] {
+            let f = FrankCopula {
+                theta: Dual2::<2>::from_value(theta),
+            };
+            let q = f.cdf(x, y);
+            let h = f.conditional_cdf_v_given_u(x, y);
+            assert!(
+                q.all_lanes_finite() && h.all_lanes_finite(),
+                "{theta} {q:?} {h:?}"
+            );
+            assert_eq!(h.val, 0.5);
+            assert_close(q.d1[0], h.val, 1e-15, "Frank marginal");
+            assert_close(q.d2[0][1] / t, 0.25, 1e-15, "Frank density");
+            assert_close(h.d1[0] / theta, -0.25, 1e-15, "Frank diagonal slope");
+            assert_eq!(h.d2[0][0], 0.);
+        }
+    }
+    let f = FrankCopula { theta: -1.7e308 };
+    assert_close(f.cdf(0.8, 0.9), 0.7, 2e-16, "negative Frank upper quadrant");
+    assert_eq!(f.conditional_cdf_v_given_u(0.8, 0.9), 1.);
+    let f = FrankCopula { theta: -1e16 };
+    let delta = 1e16 * 2_f64.powi(-54);
+    let (u, v) = (0.5_f64.next_up(), 0.5_f64.next_down());
+    assert_close(
+        f.conditional_cdf_v_given_u(u, v),
+        1. / (1. + (-delta).exp()),
+        2e-15,
+        "negative Frank off the lower support",
+    );
+}
+
+#[test]
+fn gamma_shape_jets_match_expansion_and_preserve_both_tails() {
+    // Independent high-precision differentiation of the regularized upper integral.
+    for (a, x, q, da, daa, dax) in [
+        (
+            1e-20,
+            0.1,
+            1.8229239584193907e-20,
+            1.8229239584193906,
+            -1.8661373277379083,
+            -9.048374180359597,
+        ),
+        (
+            1e-20,
+            2.,
+            4.890051070806112e-22,
+            0.04890051070806112,
+            0.1527724554343462,
+            -0.06766764161830635,
+        ),
+        (
+            0.01,
+            0.1,
+            0.018135316050987345,
+            1.8040788041768872,
+            -1.902407544397261,
+            -8.737980451010339,
+        ),
+        (
+            1.,
+            1.,
+            0.36787944117144233,
+            0.4317297106348987,
+            -0.033618035299959194,
+            -0.21234577623937842,
+        ),
+        (
+            1.,
+            2.,
+            0.1353352832366127,
+            0.2208254262118595,
+            0.14856186245701777,
+            -0.17192491550379838,
+        ),
+        (
+            5.,
+            15.,
+            0.0008566412107753004,
+            0.0010983446891486262,
+            0.0012232898572016513,
+            -0.0007755622400331172,
+        ),
+    ] {
+        let arg = Dual2::<2>::variable(a, 0);
+        let point = Dual2::variable(x, 1);
+        let out = incomplete_gamma_q(arg, point);
+        assert_close(out.val / q, 1., 2e-13, "upper gamma");
+        assert_close(out.d1[0] / da, 1., 2e-12, "shape gradient");
+        assert_close(out.d2[0][0] / daa, 1., 2e-12, "shape curvature");
+        assert_close(out.d2[0][1] / dax, 1., 2e-12, "mixed derivative");
+        let sum = out + incomplete_gamma_p(arg, point);
+        assert_close(sum.val, 1., 1e-15, "gamma mass");
+        assert_eq!(sum.d1, [0.; 2]);
+        assert_eq!(sum.d2, [[0.; 2]; 2]);
+    }
+    for a in [1e12, 1e30, 1e308] {
+        let q = incomplete_gamma_q(Dual2::<1>::variable(a, 0), Dual2::from_value(a));
+        assert!(q.all_lanes_finite(), "{a} {q:?}");
+        if a < 1e100 {
+            let scaled = (q.d2[0][0] * a) * a * (a.sqrt() * std::f64::consts::TAU.sqrt());
+            assert_close(scaled, -1. / 12., 1e-12, "central shape curvature");
+        }
+        assert_close(
+            q.d1[0] * (a.sqrt() * std::f64::consts::TAU.sqrt()),
+            1.,
+            2e-12,
+            "central shape slope",
+        );
+    }
+}
+
+#[test]
+fn gamma_shape_curvature_retains_the_diagonal_cancellation() {
+    // Differentiate the normalized integral twice in a at fixed x.
+    for (a, expected) in [
+        (1e4, 3.3246021083087075e-12),
+        (1e5, 1.05130784574611e-14),
+        (110000., 8.284152668510772e-15),
+    ] {
+        let p = incomplete_gamma_p(Dual2::<1>::variable(a, 0), Dual2::from_value(a));
+        assert_close(p.d2[0][0] / expected, 1., 2e-12, "central shape curvature");
+    }
+}
+
+#[test]
+fn large_gamma_and_chi_square_jets_follow_the_moving_mean() {
+    use ql_ad::Jet1;
+    let t = Jet1::<Jet1<Dual2<1>>>::variable(Jet1::variable(Dual2::variable(1., 0)));
+    let a = t * 1e6;
+    let p = incomplete_gamma_p(a, a - 1. / 3.);
+    let median = inv_chi_square_cdf(Jet1::from_f64(0.5), a);
+    // Independent 112-digit integration in standard-deviation units,
+    // differentiating at the exact binary64 displacement x−a.
+    for (out, second, fourth) in [
+        (p, -2.9562929370372436e-11, -4.6553520957186656e-10),
+        (median, 1.5802503750747392e-7, 1.896303219286534e-6),
+    ] {
+        assert_close(out.v.v.d2[0][0] / second, 1., 1e-8, "joint curvature");
+        assert_close(out.dv.dv.d2[0][0] / fourth, 1., 1e-8, "fourth derivative");
+    }
+    let back = chi_square_cdf(median, a);
+    assert_close(back.dv.dv.d2[0][0], 0., 1e-12, "inverse round trip");
+    let shape = Dual2::<2>::variable(1e30, 0);
+    let fixed = incomplete_gamma_p(shape, Dual2::variable(shape.val, 1));
+    let scaled = fixed.d2[0][0] * 1e75 * std::f64::consts::TAU.sqrt();
+    assert_close(scaled, 1. / 12., 1e-13, "fixed observation");
+}
+
+#[test]
+fn nested_gamma_derivatives_cover_moving_shape_and_integer_fraction_termination() {
+    use ql_ad::Jet1;
+    let t = Jet1::<Jet1<Dual2<1>>>::variable(Jet1::variable(Dual2::variable(0., 0)));
+    // Independent 114-digit regularized incomplete gamma evaluations.
+    for (a, x, da, dx, third, fourth) in [
+        (
+            0.6,
+            2.4,
+            0.15,
+            0.25,
+            -0.0004397909727315159,
+            0.0001690730759756271,
+        ),
+        (1., 2., 1., 1., -0.0699001053812459, 0.11386624923137033),
+        (0.1, 0.2, 0.3, 0.5, -2.2609575676981173, 14.499064902376562),
+        (1., 2., 0., 1., (-2_f64).exp(), -(-2_f64).exp()),
+        (1., 1e-250, 0., 1., 1., -1.),
+        (3., 0., 0., 1., 1., -3.),
+    ] {
+        let (shape, point) = (t * da + a, t * dx + x);
+        for (f, s) in [
+            (incomplete_gamma_p(shape, point), 1.),
+            (incomplete_gamma_q(shape, point), -1.),
+        ] {
+            assert!(f.all_lanes_finite());
+            assert_close(f.v.dv.d2[0][0] / third, s, 3e-11, "gamma third derivative");
+            assert_close(
+                f.dv.dv.d2[0][0] / fourth,
+                s,
+                3e-11,
+                "gamma fourth derivative",
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_chi_square_quantile_preserves_boundaries_and_joint_inverse_risk() {
+    use ql_ad::Jet1;
+    type J = Jet1<Jet1<Dual2<1>>>;
+    let t = J::variable(Jet1::variable(Dual2::variable(0., 0)));
+    let c = J::from_f64;
+    let (p, df) = (t * 0.075 + 0.27, t * 1.71 + 5.7);
+    let x = inv_chi_square_cdf(p, df);
+    assert_close(
+        x.v.dv.d2[0][0],
+        -0.1079121182733184,
+        2e-12,
+        "inverse third derivative",
+    );
+    assert_close(
+        x.dv.dv.d2[0][0],
+        0.09871433289012951,
+        2e-12,
+        "inverse fourth derivative",
+    );
+    let r = chi_square_cdf(x, df) - p;
+    assert!(r.v.dv.d2[0][0].abs() < 2e-12 && r.dv.dv.d2[0][0].abs() < 2e-12);
+    // F⁻¹(p) = −2 log(1−p) at df=2. At df=1 the p⁴ term survives
+    // even when the p² term underflows.
+    for (df, d3, d4) in [(2., 4., 12.), (1., 0., 2. * std::f64::consts::PI.powi(2))] {
+        let y = inv_chi_square_cdf(t + 1e-250, c(df));
+        assert_close(y.v.dv.d2[0][0], d3, 1e-13, "tiny-p third derivative");
+        assert_close(y.dv.dv.d2[0][0], d4, 1e-13, "tiny-p fourth derivative");
+    }
+    assert_eq!(inv_chi_square_cdf(t, df).val(), 0.);
+    assert_eq!(inv_chi_square_cdf(t + 1., df).val(), f64::INFINITY);
+    assert!(inv_chi_square_cdf(t - 1., df).val().is_nan());
+    assert!(inv_chi_square_cdf(p, -df).val().is_nan());
+}
+
+#[test]
+fn chi_square_inverse_keeps_tiny_and_mixed_shape_jets() {
+    for (df, first, second) in [
+        (1.2, 2.763007779394197e-200, 1.842005186262798e100),
+        (1.5, 2.382843267780425e-100, 7.942810892601417e199),
+    ] {
+        let out = inv_chi_square_cdf(Dual2::<1>::variable(1e-300, 0), Dual2::from_value(df));
+        assert_eq!(out.val, 0.);
+        assert_close(out.d1[0] / first, 1., 5e-13, "tiny inverse slope");
+        assert_close(out.d2[0][0] / second, 1., 5e-13, "tiny inverse curvature");
+    }
+    // A rerounded chi-square root has lost all quantile information.
+    // Cornish–Fisher gives the finite limiting probability derivatives.
+    for df in [1e40, f64::MAX] {
+        let v = Dual2::<2>::variable;
+        let y = inv_chi_square_cdf(v(0.9, 0), v(df, 1));
+        assert_eq!(y.val, df);
+        assert!(y.all_lanes_finite());
+        let phi = ql_math::norm_pdf(ql_math::inv_norm_cdf_f64(0.9));
+        let scale = df.sqrt() * std::f64::consts::SQRT_2;
+        assert_close(y.d1[0] / scale * phi, 1., 2e-14, "large inverse slope");
+        assert_close(y.d2[0][1] * scale * phi, 1., 2e-14, "large inverse mixed");
+        let median = inv_chi_square_cdf(v(0.5, 0), v(df, 1));
+        assert_close(
+            median.d2[0][0],
+            8. * std::f64::consts::PI / 3.,
+            2e-14,
+            "median curvature",
+        );
+    }
+    for (p, df) in [(0.8, 0.04), (0.85, 2.), (0.35, 4.5), (0.6, 2e12)] {
+        let d = Dual2::<2>::variable(df, 1);
+        let x = inv_chi_square_cdf(Dual2::variable(p, 0), d);
+        let back = chi_square_cdf(x, d);
+        assert_close(back.d1[0], 1., 5e-13, "inverse slope");
+        assert_close(back.d1[1], 0., 5e-13, "inverse shape");
+        for row in back.d2 {
+            for y in row {
+                assert_close(y, 0., 1e-9, "inverse curvature");
+            }
+        }
+    }
+}
+
+#[test]
+fn binomial_large_counts_preserve_the_poisson_limit_and_central_mass() {
+    use ql_math::try_incomplete_beta_f64;
+    let tiny = Dual2::<1>::variable(1e-310, 0);
+    let pk = binomial_pmf(1, 100, tiny);
+    assert_eq!((pk.d1[0], pk.d2[0][0]), (100., -19800.));
+    assert_eq!(binomial_cdf(1, 100, tiny).d2[0][0], -9900.);
+    let small = binomial_pmf(2, 32, Dual2::<1>::variable(1e-162, 0));
+    assert_eq!(small.val, 496. * 1e-162 * 1e-162);
+    assert_eq!(small.d2[0][0], 992.);
+    let n = 1_000_000_000_000_000_000_u64;
+    let nf = n as f64;
+    let p = Dual2::<1>::variable(1. / nf, 0);
+    let p1 = binomial_pmf(1, n, p);
+    let c0 = binomial_cdf(0, n, p);
+    let c1 = binomial_cdf(1, n, p);
+    let e = (-1_f64).exp();
+    for x in [
+        c0.val,
+        p1.val,
+        0.5 * c1.val,
+        -c0.d1[0] / nf,
+        c0.d2[0][0] / (nf * nf),
+        -p1.d2[0][0] / (nf * nf),
+    ] {
+        assert_close(x, e, 2e-14, "Poisson limit");
+    }
+    assert!(p1.d1[0].abs() / nf < 1e-14);
+    for a in [1e6, 1e12, 1e18, 1e308] {
+        assert_eq!(try_incomplete_beta_f64(a, a, 0.5).unwrap(), 0.5);
+    }
+    // Resolve the mean offset in the supplied binary64 value of 1/3.
+    let skewed = try_incomplete_beta_f64(1e12, 2e12, 1. / 3.).unwrap();
+    assert_close(skewed, 0.500_000_054_262_045_1, 1e-14, "large skewed beta");
+    // I_x(1/2,b) / b → 2 atanh(sqrt(x)).
+    for b in [1e-20, 1e-300] {
+        let q = try_incomplete_beta_f64(0.5, b, 0.75).unwrap();
+        assert_close(q / b, 2. * 0.75_f64.sqrt().atanh(), 2e-14, "beta tail");
+    }
+    // Even n has a central atom. Odd n has none even above 2^53.
+    let pk = binomial_pmf(n / 2, n, 0.5);
+    assert_close(
+        pk * (nf * std::f64::consts::FRAC_PI_2).sqrt(),
+        1.,
+        1e-13,
+        "central binomial mass",
+    );
+    assert_close(
+        binomial_cdf(n / 2, n, 0.5),
+        0.5 + 0.5 * pk,
+        2e-15,
+        "even CDF",
+    );
+    assert_close(binomial_cdf(n / 2, n + 1, 0.5), 0.5, 2e-15, "odd CDF");
+    assert_close(
+        binomial_cdf(n / 2 - 1, n, 0.5),
+        0.5 - 0.5 * pk,
+        2e-15,
+        "left CDF",
+    );
+}
+
+#[test]
+fn log_beta_edge_handles_concentrated_and_small_shapes() {
+    use ql_math::{MathError, try_log_beta_edge_f64 as edge};
+    for (a, b, x, expected) in [
+        (1., 1., 0.1, 0.09),
+        (3., 2., 0.25, 12. * 0.25_f64.powi(3) * 0.75_f64.powi(2)),
+        (1e-20, 1., 0.5, 5e-21),
+        (1., 1e-20, 0.5, 5e-21),
+    ] {
+        let value = edge(a, b, x).unwrap().exp();
+        assert!((value / expected - 1.).abs() < 1e-14, "{a} {b} {x} {value}");
+    }
+    // At the symmetric peak the duplication formula gives
+    // Gamma(a+1/2)/(2 sqrt(pi) Gamma(a)), with relative error O(1/a)
+    // in the square-root limit.
+    for a in [1.25e19, 1e100, 1e308] {
+        let expected = 0.5 * (a / std::f64::consts::PI).sqrt();
+        let value = edge(a, a, 0.5).unwrap().exp();
+        assert!((value / expected - 1.).abs() < 2e-13, "{a:e} {value:e}");
+    }
+    for x in [0., 1., -0.5] {
+        assert_eq!(edge(1., 1., x), Err(MathError::NotBracketed));
+    }
+    assert_eq!(edge(0., 1., 0.5), Err(MathError::NotBracketed));
+    assert_eq!(edge(1., f64::NAN, 0.5), Err(MathError::NonFiniteEvaluation));
+}
+
+#[test]
+fn incomplete_beta_pair_retains_sub_ulp_upper_and_lower_probabilities() {
+    use ql_math::try_incomplete_beta_tails_f64 as pair;
+    for (x, expected) in [(0., (0., 1.)), (1., (1., 0.))] {
+        assert_eq!(pair(1e-20, 2., x).unwrap(), expected);
+    }
+    // I_x(a,2) = x^a [1 + a (1-x)]. At a = 1e-20 the linear term
+    // of the complement is accurate to better than one rounding unit.
+    let tail = 1e-20 * (2_f64.ln() - 0.5);
+    for (a, b, upper) in [(1e-20, 2., true), (2., 1e-20, false)] {
+        let (lo, hi) = pair(a, b, 0.5).unwrap();
+        let (tiny, large) = if upper { (hi, lo) } else { (lo, hi) };
+        assert_eq!(large, 1.);
+        assert!((tiny / tail - 1.).abs() < 1e-13, "{tiny:e}");
+    }
 }

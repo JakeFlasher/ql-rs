@@ -7,7 +7,7 @@
 use crate::{
     CertifiedCosConfig, Complex, ComplexUnitLogCharFunc, ModelsError, try_certified_cos_price_strip,
 };
-use ql_ad::{Real, TapeScope};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
 use ql_math::ou_moments::decay_ratio;
 use ql_vol::black_scholes_price;
 
@@ -151,20 +151,50 @@ impl<T: Real> QrhLiftedRiccati<T> {
         })
     }
 
-    fn average_variance(&self, t: T) -> T {
+    fn variance_and_integral(&self, t: T) -> (T, T) {
+        if crate::cos::passive_zero(t) {
+            return (self.initial_variance, T::zero());
+        }
         if t.val() == 0. {
-            return self.initial_variance;
+            // The rough correction is O(t^(2+2H)) after integration.
+            // Retain the OU slope in the second derivative at expiry.
+            let slope = self
+                .weights
+                .iter()
+                .zip(&self.gammas)
+                .fold(T::zero(), |acc, (&w, &g)| acc + w * g);
+            let avg = self.initial_variance * (T::one() - t * slope * 0.5);
+            return (avg, avg * t);
         }
-        let mut variance = T::zero();
+        let mut average = T::zero();
+        let mut saturated = T::zero();
         for (&w, &g) in self.weights.iter().zip(&self.gammas) {
-            variance += w * self.initial_variance * decay_ratio(g * t);
+            if (g.val() * t.val()).is_infinite() {
+                // exp(-gt) has vanished. Keep the integral in time units
+                // since dividing by a very long expiry can underflow.
+                saturated += w * self.initial_variance / g;
+            } else {
+                average += w * self.initial_variance * decay_ratio(g * t);
+            }
         }
-        variance * (T::one() + self.eta * self.eta * t.pow(self.hurst * 2. + 1.) * 0.5)
+        let rough = if crate::cos::passive_zero(self.eta) {
+            T::one()
+        } else {
+            T::one() + self.eta * self.eta * t.pow(self.hurst * 2. + 1.) * 0.5
+        };
+        if crate::cos::passive_zero(saturated) {
+            let avg = average * rough;
+            (avg, avg * t)
+        } else {
+            (
+                (average + saturated / t) * rough,
+                (average * t + saturated) * rough,
+            )
+        }
     }
 
     pub fn integrated_variance(&self, expiry: T) -> T {
-        let t = expiry.max_val(T::zero());
-        self.average_variance(t) * t
+        self.variance_and_integral(expiry.max_val(T::zero())).1
     }
 
     // Each upper-triangle cell follows x <- exp(-g*dt) x + forcing*dt.
@@ -179,8 +209,11 @@ impl<T: Real> QrhLiftedRiccati<T> {
         for (i, (&wi, &gi)) in factors().enumerate() {
             for (j, (&wj, &gj)) in factors().enumerate().skip(i) {
                 let x = (gi * 0.5 + gj * 0.5) * t;
-                let coefficient =
-                    wi * wj * self.initial_variance * t * decay_ratio(x) / decay_ratio(x / steps);
+                let coefficient = if x.val().is_infinite() {
+                    wi * wj * self.initial_variance * (t / steps)
+                } else {
+                    wi * wj * self.initial_variance * t * decay_ratio(x) / decay_ratio(x / steps)
+                };
                 if i == j {
                     trace += coefficient;
                 }
@@ -258,10 +291,13 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for QrhLiftedRiccati<T> {
 }
 
 fn vix2_moments<T: Real>(spec: &QrhLiftedRiccatiSpec<T>) -> Result<(T, T), ModelsError> {
-    let sum = |xs: &[T]| xs.iter().fold(T::zero(), |a, &b| a + b);
+    let one = ScaledJetCoeff::from_f64(1.);
     let v = spec.initial_variance;
-    let mean = spec.vix_alpha + sum(&spec.vix_beta) * v + sum(&spec.vix_gamma) * v * v;
-    let variance = spec.eta * spec.eta * mean * spec.expiry;
+    let mut terms = vec![(one, [spec.vix_alpha, T::one(), T::one()])];
+    terms.extend(spec.vix_beta.iter().map(|&b| (one, [b, v, T::one()])));
+    terms.extend(spec.vix_gamma.iter().map(|&g| (one, [g, v, v])));
+    let mean = T::sum_products(&terms);
+    let variance = T::sum_products(&[(one, [spec.eta, spec.eta, mean, spec.expiry])]);
     if mean.val() < 0. || !mean.all_lanes_finite() || !variance.all_lanes_finite() {
         return Err(ModelsError::InvalidInput("invalid QRH VIX² moments"));
     }
@@ -274,8 +310,7 @@ pub fn try_price_qrh_spx<T: Real>(
     TapeScope::rollback_on_err(|| {
         let model = QrhLiftedRiccati::new(spec)?;
         let t = spec.expiry;
-        let variance = model.average_variance(t);
-        let integrated_variance = variance * t;
+        let (variance, integrated_variance) = model.variance_and_integral(t);
         let iv = variance.sqrt();
         let price = black_scholes_price(
             spec.spot,

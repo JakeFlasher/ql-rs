@@ -2,6 +2,7 @@
 //! numerical path grid, determine when a name is retired or a return is locked.
 use ql_ad::ScaledJetCoeff as Wide;
 use ql_instruments::{DatedEquityIndex, EquityFixings, EquityReturnType};
+use ql_math::scaled_math::{scaled_exp, scaled_exp_m1};
 use ql_time::Date;
 use std::collections::BTreeSet;
 
@@ -263,7 +264,6 @@ struct SimFix<'a> {
     base: &'a [Wide],
     logs: &'a [Wide],
     period: &'a [Wide],
-    step_logs: &'a [f64],
     // On the first projected period the preceding contractual fixing can
     // differ from the market starting spot.
     before_reset: Option<&'a [Wide]>,
@@ -275,11 +275,7 @@ impl SimFix<'_> {
     }
     fn net(&self, i: usize) -> Wide {
         let one = Wide::from_f64(1.);
-        if self.logs[i].to_f64().abs() < 0.5 {
-            (self.base[i] - one) + self.base[i] * growth_two(self.logs[i]).1
-        } else {
-            self.gross(i) - one
-        }
+        grown_difference(self.base[i], self.logs[i], one)
     }
     fn compare(&self, i: usize, j: usize) -> std::cmp::Ordering {
         compare_growth(
@@ -300,12 +296,30 @@ fn compare_growth(left: Wide, right: Wide, g: Wide) -> std::cmp::Ordering {
     if b.is_zero() {
         return sign(g);
     }
-    if g.to_f64().abs() < 0.5 {
-        sign(b + left * growth_two(g).1)
-    } else if g.hi > 0. {
-        sign(left - right * growth_two(-g).0)
+    if g.hi > 0. {
+        sign(-grown_difference(right, -g, left))
     } else {
-        sign(left * growth_two(g).0 - right)
+        sign(grown_difference(left, g, right))
+    }
+}
+
+// Most comparisons are far apart. Re-evaluate the exponential with its
+// low part only when cancellation can change the ranking or locked cash.
+fn grown_difference(base: Wide, log: Wide, reference: Wide) -> Wide {
+    let (gross, net) = growth_two(log);
+    if log.to_f64().abs() < 0.5 {
+        let move_amount = base * net;
+        let diff = (base - reference) + move_amount;
+        if !log.is_zero() && (diff.is_zero() || diff.exp2 < move_amount.exp2 - 26) {
+            return (base - reference) + base * scaled_exp_m1(log);
+        }
+        diff
+    } else {
+        let diff = base * gross - reference;
+        if !reference.is_zero() && (diff.is_zero() || diff.exp2 < reference.exp2 - 26) {
+            return base * scaled_exp(log) - reference;
+        }
+        diff
     }
 }
 
@@ -388,15 +402,20 @@ impl<'a> MountainState<'a> {
     /// for the first row, and from the preceding simulated fixing thereafter.
     /// A contractual observation today has zero elapsed log growth.
     pub fn observe_log_step(&mut self, date: Date, log_step: &[f64]) -> Result<()> {
+        self.check_row(date, log_step, false)?;
         self.observe_step(date, log_step, None)
     }
     pub(crate) fn observe_step(
         &mut self,
         date: Date,
-        log_step: &[f64],
+        rows: &[f64],
         contrast: Option<&dyn Fn(usize, usize) -> Wide>,
     ) -> Result<()> {
-        self.check_row(date, log_step, false)?;
+        if self.remaining_dates().first() != Some(&date)
+            || !rows.len().is_multiple_of(self.live.len())
+        {
+            return Err(MountainError::Path);
+        }
         let mut p = self.projection.take().ok_or(MountainError::Path)?;
         let result = (|| {
             let mut next = Vec::with_capacity(p.levels.len());
@@ -404,17 +423,33 @@ impl<'a> MountainState<'a> {
             let mut returns = Vec::with_capacity(p.levels.len());
             let anchor = self.next == 0;
             let mut direct = !self.prev.is_empty();
-            for (i, &g) in log_step.iter().enumerate() {
-                if !self.live[i] {
+            let reset = matches!(
+                self.trade.payoff,
+                MountainPayoff::HimalayaReturn {
+                    reference: HimalayaReference::Previous,
+                    ..
+                }
+            );
+            for (i, &live) in self.live.iter().enumerate() {
+                if !live {
                     next.push(Wide::ZERO);
                     returns.push(Wide::ZERO);
                     logs.push(Wide::ZERO);
                     continue;
                 }
-                if date == self.as_of && g != 0. {
+                let g = if rows.len() == self.live.len() {
+                    Wide::from_f64(rows[i])
+                } else {
+                    rows.chunks_exact(self.live.len())
+                        .fold(Wide::ZERO, |s, row| s + Wide::from_f64(row[i]))
+                };
+                if !g.hi.is_finite() {
+                    return Err(MountainError::Value);
+                }
+                if date == self.as_of && !g.is_zero() {
                     return Err(MountainError::Path);
                 }
-                let (factor, net) = growth(g);
+                let (factor, net) = growth_two(g);
                 let old = p.levels[i];
                 let level = old * factor;
                 if !level.hi.is_finite() || level.hi <= 0. {
@@ -423,8 +458,10 @@ impl<'a> MountainState<'a> {
                 next.push(level);
                 logs.push(if anchor {
                     Wide::ZERO
+                } else if reset {
+                    g
                 } else {
-                    p.logs[i] + Wide::from_f64(g)
+                    p.logs[i] + g
                 });
                 // A seasoned first period starts at its published reset, not
                 // valuation spot. Subsequent tiny returns come from the step.
@@ -434,18 +471,13 @@ impl<'a> MountainState<'a> {
                     net
                 } else {
                     direct = false;
-                    if g.abs() < 0.5 {
-                        (old - self.prev[i]) / self.prev[i] + (old / self.prev[i]) * net
-                    } else {
-                        (level - self.prev[i]) / self.prev[i]
-                    }
+                    grown_difference(old, g, self.prev[i]) / self.prev[i]
                 });
             }
             let sim = (!anchor).then_some(SimFix {
                 base: &p.base,
                 logs: &logs,
                 period: &returns,
-                step_logs: log_step,
                 before_reset: (!direct).then_some(p.levels.as_slice()),
                 contrast,
             });
@@ -507,7 +539,15 @@ impl<'a> MountainState<'a> {
                 lock = Some(j);
                 // Sum excess prices directly, so a nearby strike is not lost
                 // inside a rounded mean of large absolute levels.
-                sum = sum + (levels[j] - of(strike));
+                let excess = levels[j] - of(strike);
+                let excess = if let Some(p) = &sim
+                    && (excess.is_zero() || excess.exp2 < levels[j].exp2 - 26)
+                {
+                    grown_difference(self.anchor[j] * p.base[j], p.logs[j], of(strike))
+                } else {
+                    excess
+                };
+                sum = sum + excess;
                 last.then(|| positive(sum) / (self.next as f64) * units)
             }
             MountainPayoff::HimalayaReturn {
@@ -529,13 +569,9 @@ impl<'a> MountainState<'a> {
                     HimalayaReference::Previous => {
                         let j = select(&self.live, true, |i, j| match &sim {
                             Some(p) => {
-                                let log = p.contrast.map_or_else(
-                                    || {
-                                        Wide::from_f64(p.step_logs[i])
-                                            - Wide::from_f64(p.step_logs[j])
-                                    },
-                                    |f| f(i, j),
-                                );
+                                let log = p
+                                    .contrast
+                                    .map_or_else(|| p.logs[i] - p.logs[j], |f| f(i, j));
                                 match p.before_reset {
                                     None => sign(log),
                                     Some(o) => compare_growth(
@@ -570,10 +606,17 @@ impl<'a> MountainState<'a> {
                 guarantee,
             } => {
                 let j = anchor_winner(false);
-                let g = sim
-                    .as_ref()
-                    .map_or_else(|| levels[j] / self.anchor[j], |p| p.gross(j));
-                Some((g + of(guarantee)) * notional)
+                let funded = sim.as_ref().map_or_else(
+                    || levels[j] / self.anchor[j] + of(guarantee),
+                    |p| {
+                        if guarantee < 0. {
+                            grown_difference(p.base[j], p.logs[j], of(-guarantee))
+                        } else {
+                            p.gross(j) + of(guarantee)
+                        }
+                    },
+                );
+                Some(funded * notional)
             }
             MountainPayoff::Pagoda {
                 roof,
@@ -627,7 +670,17 @@ fn growth(g: f64) -> (Wide, Wide) {
 }
 fn growth_two(g: Wide) -> (Wide, Wide) {
     let h = g.to_f64();
+    if g.is_zero() {
+        return (Wide::from_f64(1.), Wide::ZERO);
+    }
+    if h.abs() < 1e-16 {
+        let r = scaled_exp_m1(g);
+        return (Wide::from_f64(1.) + r, r);
+    }
     let (f, net) = growth(h);
+    if g.lo == 0. && h.is_normal() {
+        return (f, net);
+    }
     if !h.is_finite() || f.is_zero() || !f.hi.is_finite() {
         return (f, net);
     }

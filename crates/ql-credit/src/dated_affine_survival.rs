@@ -5,8 +5,10 @@ mod time_change;
 pub use time_change::AffineClockSide;
 use time_change::TimeChange;
 
-use crate::{DefaultProbabilityTermStructure, SurvivalProbabilityCurve};
-use ql_ad::{Real, ScaledJetCoeff as Wide};
+use crate::{
+    DefaultProbabilityTermStructure, SurvivalProbabilityCurve, credit_curves::RateIntegral,
+};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_math::{CirRiccati, CirRiccatiError, cir_riccati, ou_moments::log_ratio};
 use ql_time::{Date, DayCounter};
 
@@ -66,7 +68,7 @@ impl<T: Real> AffineDefaultInterval<T> {
         {
             return Err(AffineSurvivalError::Input);
         }
-        self.discounted_mass(T::zero(), weight, Wide::from_f64(1.))
+        TapeScope::rollback_on_err(|| self.discounted_mass(T::zero(), weight, Wide::from_f64(1.)))
     }
     pub(crate) fn discounted_mass(self, log_df: T, weight: T, scale: Wide) -> Result<T> {
         weighted_cash(
@@ -77,6 +79,43 @@ impl<T: Real> AffineDefaultInterval<T> {
             scale,
         )
     }
+}
+
+// weight * exp(dx) * (a + b * expm1(dy)) for centered log increments.
+// Keep factors separate until they meet the cash scale, including when a
+// small interval mass or a survival probability rounds to zero on its own.
+pub(super) fn nested_exp_cash<T: Real>(weight: T, a: Wide, dx: T, b: Wide, dy: T) -> T {
+    let order = T::derivative_order();
+    let nx = if dx.has_nonzero_derivative_lanes() {
+        order
+    } else {
+        0
+    };
+    let ny = if dy.has_nonzero_derivative_lanes() && !b.is_zero() {
+        order
+    } else {
+        0
+    };
+    let mut terms = Vec::new();
+    let mut y = [T::one(); 4];
+    let mut cy = b;
+    for j in 0..=ny {
+        if j != 0 {
+            cy = cy / j as f64;
+            y[(j - 1) % y.len()] *= dy;
+        }
+        let mut factors = y;
+        let mut coeff = if j == 0 { a } else { cy };
+        for i in 0..=nx.min(order - j) {
+            if i != 0 {
+                coeff = coeff / i as f64;
+                factors[(i + j - 1) % factors.len()] *= dx;
+            }
+            let [p, q, r, s] = factors;
+            terms.push((coeff, [weight, p, q, r, s]));
+        }
+    }
+    T::sum_products(&terms)
 }
 
 /// scale * weight * exp(log_q + log_df), optionally multiplied by the
@@ -94,6 +133,11 @@ pub(crate) fn weighted_cash<T: Real>(
     let (a, b) = log_step.map_or((e, Wide::ZERO), |m| {
         (e * -scaled_exp_m1(w(m.val())), -e * exponential(m))
     });
+    if T::derivative_order() > 2 {
+        let dx = (log_q - log_q.val()) + (log_df - log_df.val());
+        let dy = log_step.map_or(T::zero(), |m| m - m.val());
+        return finite(nested_exp_cash(weight, a, dx, b, dy));
+    }
     let v = a * weight.val();
     let bm = b * weight.val();
     finite(T::lift_jet2_fn(
@@ -169,6 +213,47 @@ pub struct DatedAffineSurvival<T: Real = f64> {
     tail: AffineTail,
     shift: Shift<T>,
 }
+// Use each absolute knot once. Differences of already rounded elapsed
+// times can double or erase a narrow hazard bucket. Dated and quadrature
+// queries can supply their own elapsed time even when the endpoints round.
+fn bucket_spans(times: &[f64], s: f64, t: f64, d: f64) -> impl Iterator<Item = (usize, f64, Wide)> {
+    let w = Wide::from_f64;
+    let mut remaining = if d == t - s { w(t) - w(s) } else { w(d) };
+    let mut i = times.partition_point(|&v| v <= s);
+    let mut left = s;
+    std::iter::from_fn(move || {
+        if remaining.hi <= 0. {
+            return None;
+        }
+        let end = times.get(i).copied().filter(|&v| v < t);
+        let width = end
+            .map(|v| w(v) - w(left))
+            .filter(|&x| (x - remaining).hi < 0.)
+            .unwrap_or(remaining);
+        let bucket = (i, left, width);
+        remaining = remaining - width;
+        left = end.unwrap_or(t);
+        i += 1;
+        Some(bucket)
+    })
+}
+
+fn market_integral<T: Real>(
+    market: &SurvivalProbabilityCurve<T>,
+    s: f64,
+    t: f64,
+    d: f64,
+) -> RateIntegral<T> {
+    let mut total = RateIntegral::zero();
+    for (i, _, dt) in bucket_spans(&market.pillar_times, s, t, d) {
+        total.add(
+            market.hazard_rates[i.min(market.hazard_rates.len() - 1)],
+            dt,
+        );
+    }
+    total
+}
+
 fn positive<T: Real>(x: T) -> bool {
     x.all_lanes_finite() && x.val() >= 0.
 }
@@ -188,9 +273,28 @@ fn probability<T: Real>(log: T, e: Wide, loss: bool) -> T {
     } else {
         (log.val().exp(), e)
     };
+    if T::derivative_order() > 2 {
+        return nested_exp_cash(
+            T::one(),
+            Wide::from_f64(value),
+            T::zero(),
+            slope,
+            log - log.val(),
+        );
+    }
     T::lift_jet2_fn(&[log], value, |_| slope, |_, _| slope)
 }
+pub(super) fn weighted_exp<T: Real>(log: T, weight: T) -> T {
+    if log.val() < -700. {
+        density(log, weight, exponential(log))
+    } else {
+        log.exp() * weight
+    }
+}
 fn density<T: Real>(log: T, hazard: T, e: Wide) -> T {
+    if T::derivative_order() > 2 {
+        return nested_exp_cash(hazard, e, log - log.val(), Wide::ZERO, T::zero());
+    }
     let v = e * hazard.val();
     T::lift_jet2_fn(
         &[log, hazard],
@@ -546,21 +650,23 @@ impl<T: Real> DatedAffineSurvival<T> {
         market
             .validate_nodes()
             .map_err(|_| AffineSurvivalError::Input)?;
-        let mut peaks = Vec::with_capacity(market.pillar_times.len() + 1);
-        let mut lo = 0.;
-        for (&hi, &m) in market.pillar_times.iter().zip(&market.hazard_rates) {
-            peaks.push(cir.peak(m, lo, Some(hi))?);
-            lo = hi;
-        }
-        if tail == AffineTail::Flat {
-            peaks.push(cir.peak(*market.hazard_rates.last().unwrap(), lo, None)?);
-        }
-        Ok(Self {
-            origin: market.reference_date,
-            clock,
-            cir,
-            tail,
-            shift: Shift::Fitted { market, peaks },
+        TapeScope::rollback_on_err(|| {
+            let mut peaks = Vec::with_capacity(market.pillar_times.len() + 1);
+            let mut lo = 0.;
+            for (&hi, &m) in market.pillar_times.iter().zip(&market.hazard_rates) {
+                peaks.push(cir.peak(m, lo, Some(hi))?);
+                lo = hi;
+            }
+            if tail == AffineTail::Flat {
+                peaks.push(cir.peak(*market.hazard_rates.last().unwrap(), lo, None)?);
+            }
+            Ok(Self {
+                origin: market.reference_date,
+                clock,
+                cir,
+                tail,
+                shift: Shift::Fitted { market, peaks },
+            })
         })
     }
     /// Original marginal, for product engines that specifically require a
@@ -578,10 +684,15 @@ impl<T: Real> DatedAffineSurvival<T> {
     pub fn day_counter(&self) -> &DayCounter {
         &self.clock
     }
-    pub(crate) fn relaxation_geometry(&self, left: f64, right: f64) -> Result<(f64, f64, bool)> {
+    pub(crate) fn relaxation_geometry(
+        &self,
+        left: f64,
+        right: f64,
+        duration: f64,
+    ) -> Result<(f64, f64, bool)> {
         let d = match &self.shift {
-            Shift::TimeChanged(tc) => tc.primal_span(left, right, right - left)?,
-            _ => right - left,
+            Shift::TimeChanged(tc) => tc.primal_span(left, right, duration)?,
+            _ => duration,
         };
         Ok((
             d,
@@ -595,6 +706,7 @@ impl<T: Real> DatedAffineSurvival<T> {
         &self,
         left: f64,
         right: f64,
+        duration: f64,
         z: f64,
         span: f64,
     ) -> Result<(f64, f64)> {
@@ -606,11 +718,11 @@ impl<T: Real> DatedAffineSurvival<T> {
         }
         let width = right - left;
         let u = width.mul_add(z, left);
-        let first = tc.primal_span(left, u, z * width)? / span;
+        let first = tc.primal_span(left, u, z * duration)? / span;
         if first <= 0.5 {
             Ok((first, 1. - first))
         } else {
-            let last = tc.primal_span(u, right, (1. - z) * width)? / span;
+            let last = tc.primal_span(u, right, (1. - z) * duration)? / span;
             Ok((1. - last, last))
         }
     }
@@ -631,15 +743,24 @@ impl<T: Real> DatedAffineSurvival<T> {
         right: f64,
         condition: AffineCondition<T>,
     ) -> Result<AffineDefaultInterval<T>> {
-        let (l, _) = self.window([anchor, anchor, left, 0., left - anchor], condition, false)?;
-        let (m, _) = self.window(
+        self.interval(
             [anchor, left, right, left - anchor, right - left],
             condition,
-            false,
-        )?;
-        Ok(AffineDefaultInterval {
-            log_survival_to_left: l,
-            log_survival_over_interval: m,
+        )
+    }
+    pub(crate) fn interval(
+        &self,
+        window: [f64; 5],
+        condition: AffineCondition<T>,
+    ) -> Result<AffineDefaultInterval<T>> {
+        TapeScope::rollback_on_err(|| {
+            let [anchor, left, _, age, _] = window;
+            let (l, _) = self.window([anchor, anchor, left, 0., age], condition, false)?;
+            let (m, _) = self.window(window, condition, false)?;
+            Ok(AffineDefaultInterval {
+                log_survival_to_left: l,
+                log_survival_over_interval: m,
+            })
         })
     }
     pub fn interval_dates(
@@ -658,13 +779,7 @@ impl<T: Real> DatedAffineSurvival<T> {
             time(self.origin, left),
             time(self.origin, right),
         );
-        let age = time(anchor, left);
-        let (l, _) = self.window([s, s, a, 0., age], condition, false)?;
-        let (m, _) = self.window([s, a, b, age, time(left, right)], condition, false)?;
-        Ok(AffineDefaultInterval {
-            log_survival_to_left: l,
-            log_survival_over_interval: m,
-        })
+        self.interval([s, a, b, time(anchor, left), time(left, right)], condition)
     }
     pub(crate) fn log_survival_span(
         &self,
@@ -711,14 +826,16 @@ impl<T: Real> DatedAffineSurvival<T> {
         d: f64,
         condition: AffineCondition<T>,
     ) -> Result<AffineSurvivalPoint<T>> {
-        let (log, hazard) = self.log_hazard(s, t, d, condition)?;
-        let e = exponential(log);
-        Ok(AffineSurvivalPoint {
-            log_survival: log,
-            survival: finite(probability(log, e, false))?,
-            default_probability: finite(probability(log, e, true))?,
-            hazard_rate: hazard,
-            default_density: finite(density(log, hazard, e))?,
+        TapeScope::rollback_on_err(|| {
+            let (log, hazard) = self.log_hazard(s, t, d, condition)?;
+            let e = exponential(log);
+            Ok(AffineSurvivalPoint {
+                log_survival: log,
+                survival: finite(probability(log, e, false))?,
+                default_probability: finite(probability(log, e, true))?,
+                hazard_rate: hazard,
+                default_density: finite(density(log, hazard, e))?,
+            })
         })
     }
     fn log_hazard(&self, s: f64, t: f64, d: f64, condition: AffineCondition<T>) -> Result<(T, T)> {
@@ -735,6 +852,10 @@ impl<T: Real> DatedAffineSurvival<T> {
         if !anchor.is_finite()
             || anchor < 0.
             || s < anchor
+            || !age.is_finite()
+            || age < 0.
+            || !d.is_finite()
+            || d < 0.
             || !s.is_finite()
             || !t.is_finite()
             || s < 0.
@@ -750,24 +871,7 @@ impl<T: Real> DatedAffineSurvival<T> {
             return tc.evaluate(self.cir, self.tail, window, condition, need_hazard);
         }
         let c = self.cir;
-        // Clip each bucket locally: dates supply their own elapsed time.
-        let visit = |f: &mut dyn FnMut(usize, f64, f64) -> Result<T>| -> Result<T> {
-            let (mut sum, mut elapsed) = (T::zero(), 0.);
-            let mut i = times.partition_point(|&v| v <= s);
-            while elapsed < d {
-                let end = if i < times.len() && times[i] < t {
-                    (times[i] - s).min(d)
-                } else {
-                    d
-                };
-                if end > elapsed {
-                    sum += f(i, s + elapsed, end - elapsed)?;
-                    elapsed = end;
-                }
-                i += 1;
-            }
-            Ok(sum)
-        };
+        let spans = || bucket_spans(times, s, t, d);
         let (h, hazard) = match &self.shift {
             Shift::TimeChanged(_) => unreachable!(),
             Shift::Linear { rates, .. } => {
@@ -791,7 +895,9 @@ impl<T: Real> DatedAffineSurvival<T> {
                 };
                 // A linear function integrates exactly at the local midpoint.
                 // Apply the span before rounding any subnormal midpoint rate.
-                let add = visit(&mut |i, a, z| Ok(linear(i, a, Wide::from_f64(z) * 0.5, z)))?;
+                let add = spans().fold(T::zero(), |sum, (i, a, z)| {
+                    sum + linear(i, a, z * 0.5, z.to_f64())
+                });
                 let shift = linear(times.partition_point(|&x| x < t), t, Wide::ZERO, 1.);
                 match condition {
                     AffineCondition::State(x) => {
@@ -819,8 +925,7 @@ impl<T: Real> DatedAffineSurvival<T> {
                     .partition_point(|&v| if s == t { v <= t } else { v < t })
                     .min(peaks.len() - 1);
                 let market_rate = market.hazard_rates[ix.min(times.len() - 1)];
-                let market_h =
-                    visit(&mut |i, _, z| Ok(market.hazard_rates[i.min(times.len() - 1)] * z))?;
+                let market_h = market_integral(market, s, t, d).resolved();
                 match condition {
                     AffineCondition::Alive => (market_h, market_rate),
                     AffineCondition::State(x) => {
@@ -844,8 +949,9 @@ impl<T: Real> DatedAffineSurvival<T> {
                             if correction.val() >= 0. || integrated.val() > 0.02 * market_h.val() {
                                 integrated
                             } else {
-                                visit(&mut |i, a, z| c.shift_area(peaks[i], a, z))?
-                                    + c.base(r)
+                                spans().try_fold(T::zero(), |sum, (i, a, z)| {
+                                    c.shift_area(peaks[i], a, z.to_f64()).map(|v| sum + v)
+                                })? + c.base(r)
                                     + mu * r.b
                             };
                         let horizon = age + d;
@@ -873,6 +979,10 @@ impl<T: Real> DatedAffineSurvival<T> {
         Ok((-h, hazard))
     }
 }
+fn marginal<T: Real>(evaluate: impl FnOnce() -> Result<T>) -> T {
+    TapeScope::rollback_on_err(evaluate).unwrap_or_else(|_| T::from_f64(f64::NAN))
+}
+
 /// The trait is a spot marginal, not a conditioned market view. Its infallible
 /// methods return NaN outside the supported range; use at_times for checked calls.
 impl<T: Real> DefaultProbabilityTermStructure<T> for DatedAffineSurvival<T> {
@@ -880,28 +990,34 @@ impl<T: Real> DefaultProbabilityTermStructure<T> for DatedAffineSurvival<T> {
         self.origin
     }
     fn survival_probability(&self, t: f64) -> T {
-        self.window([0., 0., t, 0., t], AffineCondition::Alive, false)
-            .and_then(|(l, _)| finite(probability(l, exponential(l), false)))
-            .unwrap_or_else(|_| T::from_f64(f64::NAN))
+        marginal(|| {
+            self.window([0., 0., t, 0., t], AffineCondition::Alive, false)
+                .and_then(|(l, _)| finite(probability(l, exponential(l), false)))
+        })
     }
     fn hazard_rate(&self, t: f64) -> T {
-        self.log_hazard(0., t, t, AffineCondition::Alive)
-            .map_or_else(|_| T::from_f64(f64::NAN), |(_, h)| h)
+        marginal(|| {
+            self.log_hazard(0., t, t, AffineCondition::Alive)
+                .map(|(_, h)| h)
+        })
     }
     fn default_density(&self, t: f64) -> T {
-        self.log_hazard(0., t, t, AffineCondition::Alive)
-            .and_then(|(l, h)| finite(density(l, h, exponential(l))))
-            .unwrap_or_else(|_| T::from_f64(f64::NAN))
+        marginal(|| {
+            self.log_hazard(0., t, t, AffineCondition::Alive)
+                .and_then(|(l, h)| finite(density(l, h, exponential(l))))
+        })
     }
     fn default_probability(&self, lo: f64, hi: f64) -> T {
-        self.interval_times(0., lo, hi, AffineCondition::Alive)
-            .and_then(AffineDefaultInterval::mass)
-            .unwrap_or_else(|_| T::from_f64(f64::NAN))
+        marginal(|| {
+            self.interval_times(0., lo, hi, AffineCondition::Alive)?
+                .mass()
+        })
     }
     fn conditional_default_probability(&self, lo: f64, hi: f64) -> T {
-        self.window([lo, lo, hi, 0., hi - lo], AffineCondition::Alive, false)
-            .and_then(|(l, _)| finite(probability(l, exponential(l), true)))
-            .unwrap_or_else(|_| T::from_f64(f64::NAN))
+        marginal(|| {
+            self.window([lo, lo, hi, 0., hi - lo], AffineCondition::Alive, false)
+                .and_then(|(l, _)| finite(probability(l, exponential(l), true)))
+        })
     }
 }
 
@@ -912,12 +1028,13 @@ impl DatedAffineSurvival<f64> {
         &self,
         s: f64,
         e: f64,
+        elapsed: f64,
         condition: AffineCondition<f64>,
     ) -> Result<(CirIntensity, f64, f64, Wide, Wide)> {
         let (raw, d) = match condition {
             AffineCondition::Alive => (self.cir.x0, self.operational_time(e)?),
             AffineCondition::State(x) if x.is_finite() && x >= 0. => {
-                (x, self.operational_span(s, e)?)
+                (x, self.operational_span_over(s, e, elapsed)?)
             }
             _ => return Err(AffineSurvivalError::Input),
         };

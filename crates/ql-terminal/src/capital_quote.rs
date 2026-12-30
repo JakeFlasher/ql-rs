@@ -1,7 +1,6 @@
 //! Owned, installable SA-CCR/capital quote snapshots.
 
 use crate::{MarketSnapshot, ScenarioKind};
-use ql_ad::Real;
 use ql_portfolio::{
     CapitalCertifiedIntervalV15, CapitalMarginReportV15, CapitalMarginSearchStatusV15,
 };
@@ -36,6 +35,7 @@ pub struct CapitalQuoteSnapshotV15 {
     pub kva: f64,
     pub mva: f64,
     pub total_rwa: f64,
+    /// V15 search proxy, EAD + DRC + RRAO. The snapshot contains no LEV30 calculation.
     pub leverage_exposure: f64,
     pub total_rc: f64,
     pub total_pfe: f64,
@@ -94,68 +94,11 @@ impl CapitalQuoteSnapshotV15 {
             quote_hessians,
             spec_key,
         } = input;
-        report
-            .validate()
+        let kva = report
+            .try_per_csa_kva()
             .map_err(|_| "invalid capital source report")?;
-        if report.winning_rank.is_none()
-            || !finite_nonnegative(report.frtb_drc_capital)
-            || !finite_nonnegative(report.frtb_rrao_capital)
-            || (report.required_capital == 0.0 && report.kva_charge != 0.0)
-            || report
-                .scalar_leaf_capital
-                .is_none_or(|x| !near(x, report.required_capital))
-            || report
-                .objective_total
-                .is_none_or(|objective| !report.interval_proof.contains(objective))
-            || report.per_csa_capital.len() != report.netting_sets.len()
-            || report
-                .per_csa_capital
-                .iter()
-                .zip(&report.netting_sets)
-                .any(|(capital, set)| {
-                    !near(*capital, set.ccr_rwa * report.capital_ratio_requirement)
-                })
-            || !near(report.cva_rwa, report.ba_cva_capital * 12.5)
-            || !near(
-                report.market_rwa,
-                (report.frtb_drc_capital + report.frtb_rrao_capital) * 12.5,
-            )
-            || !near(
-                report.leverage_exposure,
-                report.total_ead + report.frtb_drc_capital + report.frtb_rrao_capital,
-            )
-            || report.netting_sets.iter().any(|set| {
-                !set.net_mtm_v.all_lanes_finite() || !set.net_collateral_c.all_lanes_finite()
-            })
-        {
+        if report.winning_rank.is_none() {
             return Err("invalid capital source objective or totals");
-        }
-        let bases: Vec<f64> = report
-            .netting_sets
-            .iter()
-            .enumerate()
-            .map(|(i, set)| {
-                set.ccr_rwa
-                    + 12.5 * (report.per_csa_cva_capital[i] + report.per_csa_frtb_capital[i])
-            })
-            .collect();
-        if bases.iter().any(|x| !finite_nonnegative(*x)) {
-            return Err("invalid KVA attribution base");
-        }
-        let maximum = bases.iter().copied().fold(0.0, f64::max);
-        let mut kva = vec![0.0; bases.len()];
-        if maximum > 0.0 {
-            let scaled: Vec<_> = bases.iter().map(|x| x / maximum).collect();
-            let sum: f64 = scaled.iter().sum();
-            let residual = scaled.iter().position(|x| *x == 1.0).unwrap();
-            let mut remaining = report.kva_charge;
-            for (i, weight) in scaled.into_iter().enumerate() {
-                if i != residual {
-                    kva[i] = (report.kva_charge * (weight / sum)).min(remaining);
-                    remaining -= kva[i];
-                }
-            }
-            kva[residual] = remaining;
         }
         let netting_sets = report
             .netting_sets
@@ -163,12 +106,12 @@ impl CapitalQuoteSnapshotV15 {
             .enumerate()
             .map(|(idx, set)| CapitalNettingSetSnapshotV15 {
                 netting_set_id: set.netting_set_id.clone(),
-                replacement_cost: set.replacement_cost.val(),
-                addon_aggregate: set.addon_aggregate.val(),
-                multiplier: set.multiplier.val(),
-                pfe: set.pfe.val(),
-                ead: set.ead.val(),
-                ccr_rwa: set.ccr_rwa.val(),
+                replacement_cost: set.replacement_cost,
+                addon_aggregate: set.addon_aggregate,
+                multiplier: set.multiplier,
+                pfe: set.pfe,
+                ead: set.ead,
+                ccr_rwa: set.ccr_rwa,
                 cva: report.per_csa_cva_capital[idx],
                 frtb: report.per_csa_frtb_capital[idx],
                 kva: kva[idx],
@@ -314,8 +257,7 @@ impl CapitalQuoteSnapshotV15 {
                 || !near(set.pfe, set.multiplier * set.addon_aggregate)
                 || !finite_nonnegative(set.replacement_cost)
                 || !finite_nonnegative(set.addon_aggregate)
-                || !finite_nonnegative(set.multiplier)
-                || set.multiplier > 1.0 + 1e-12
+                || !(self.profile.pfe_floor()..=1.0).contains(&set.multiplier)
                 || !finite_nonnegative(set.pfe)
                 || !finite_nonnegative(set.ead)
                 || !finite_nonnegative(set.ccr_rwa)
@@ -327,7 +269,13 @@ impl CapitalQuoteSnapshotV15 {
                 return Err("invalid capital netting-set identity");
             }
         }
-        if !self.interval_proof.is_certified() {
+        // The objective includes a nonnegative execution cost. A detached
+        // snapshot only retains the capital part and the objective enclosure.
+        if self
+            .interval_proof
+            .hi()
+            .is_none_or(|hi| hi < self.required_capital)
+        {
             return Err("capital quote interval is uncertified");
         }
         Ok(())

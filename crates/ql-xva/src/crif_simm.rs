@@ -1,11 +1,14 @@
-//! ISDA SIMM (`v2.6`, `v2.7`, `v2.8`) CRIF portfolio margin calculator and
+//! ISDA SIMM (2.6, 2.7+2412, 2.8+2512) CRIF portfolio margin calculator and
 //! regulatory IM Schedule calculator (`OREAnalytics` `orea/simm`).
 //!
 //! All numerical outputs are generic over `T: Real` so sensitivities pass cleanly
 //! through forward (`Dual`, `Dual2`) and reverse (`TapeVar`) automatic differentiation,
 //! including zero-sensitivity and concentration-threshold regimes.
 
+use crate::sa_cva::net_sensitivities;
 use ql_ad::Real;
+use ql_math::sample_moments::OrderedRiskSum;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
@@ -74,6 +77,23 @@ impl CrifRiskType {
             Self::ProductClassMultiplier | Self::AddOnNotionalFactor
         )
     }
+
+    pub(crate) fn has_currency_qualifier(self) -> bool {
+        matches!(
+            self,
+            Self::IRCurve
+                | Self::XCcyBasis
+                | Self::Inflation
+                | Self::IRVol
+                | Self::InflationVol
+                | Self::FX
+        )
+    }
+
+    // Same-name tenors in these buckets have correlation one.
+    fn nets_vega_tenors(self) -> bool {
+        matches!(self, Self::EquityVol | Self::CommodityVol | Self::FXVol)
+    }
 }
 
 /// ISDA SIMM product class silo.
@@ -100,7 +120,9 @@ impl SimmProductClass {
     }
 }
 
-/// Supported ISDA SIMM calibration versions.
+/// Historical 10-day ISDA SIMM calibrations. Callers select the edition
+/// applicable to their valuation date and agreement. This enum does not
+/// include 2.9+2606, effective 5 December 2026.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SimmVersion {
     /// ISDA SIMM v2.6 (10-day MPOR).
@@ -194,6 +216,8 @@ pub struct CrifSimmProductClassReport<T: Real = f64> {
     pub commodity: CrifSimmRiskClassBreakdown<T>,
     pub fx: CrifSimmRiskClassBreakdown<T>,
     pub base_margin: T,
+    /// For a multi-set breakdown this is the base-margin-weighted multiplier,
+    /// or one when the combined base margin vanishes.
     pub multiplier: T,
     pub scaled_margin: T,
 }
@@ -208,6 +232,86 @@ pub struct CrifSimmSideReport<T: Real = f64> {
     pub notional_factor_addon: T,
     pub fixed_addon: T,
     pub total_im: T,
+}
+
+impl<T: Real> CrifSimmSideReport<T> {
+    /// MGN20.14–15 permits offsets only inside one legal netting set.
+    pub(crate) fn aggregate_sets(sets: &[Self], side: SimmSide) -> Result<Self, CrifSimmError> {
+        fn sum<T: Real>(terms: impl Iterator<Item = T>) -> Result<T, CrifSimmError> {
+            let mut total = OrderedRiskSum::default();
+            for x in terms {
+                total.add(x);
+            }
+            let value = total.uncompensated_value();
+            if !value.all_lanes_finite() {
+                return Err(CrifSimmError::NonFiniteInput("SIMM netting-set sum".into()));
+            }
+            Ok(value)
+        }
+
+        fn class<'a, T: Real + 'a>(
+            amounts: impl Iterator<Item = &'a CrifSimmRiskClassBreakdown<T>> + Clone,
+        ) -> Result<CrifSimmRiskClassBreakdown<T>, CrifSimmError> {
+            Ok(CrifSimmRiskClassBreakdown {
+                delta: sum(amounts.clone().map(|r| r.delta))?,
+                vega: sum(amounts.clone().map(|r| r.vega))?,
+                curvature: sum(amounts.clone().map(|r| r.curvature))?,
+                base_corr: sum(amounts.clone().map(|r| r.base_corr))?,
+                total: sum(amounts.map(|r| r.total))?,
+            })
+        }
+
+        let mut product_classes = BTreeMap::new();
+        for pc in SimmProductClass::ALL {
+            let rows: Vec<_> = sets
+                .iter()
+                .filter_map(|s| s.product_classes.get(&pc))
+                .collect();
+            let Some(&first) = rows.first() else { continue };
+            if rows.len() == 1 {
+                product_classes.insert(pc, first.clone());
+                continue;
+            }
+            let base_margin = sum(rows.iter().map(|r| r.base_margin))?;
+            let scaled_margin = sum(rows.iter().map(|r| r.scaled_margin))?;
+            let multiplier = if base_margin.val() == 0. {
+                T::one()
+            } else {
+                scaled_margin / base_margin
+            };
+            if !multiplier.all_lanes_finite() {
+                return Err(CrifSimmError::NonFiniteInput(
+                    "SIMM netting-set multiplier".into(),
+                ));
+            }
+            product_classes.insert(
+                pc,
+                CrifSimmProductClassReport {
+                    product_class: pc,
+                    interest_rate: class(rows.iter().map(|r| &r.interest_rate))?,
+                    credit_qualifying: class(rows.iter().map(|r| &r.credit_qualifying))?,
+                    credit_non_qualifying: class(rows.iter().map(|r| &r.credit_non_qualifying))?,
+                    equity: class(rows.iter().map(|r| &r.equity))?,
+                    commodity: class(rows.iter().map(|r| &r.commodity))?,
+                    fx: class(rows.iter().map(|r| &r.fx))?,
+                    base_margin,
+                    scaled_margin,
+                    multiplier,
+                },
+            );
+        }
+        Ok(Self {
+            side,
+            product_classes,
+            simm_base_total: sum(sets.iter().map(|r| r.simm_base_total))?,
+            product_class_multiplier_addon: sum(sets
+                .iter()
+                .map(|r| r.product_class_multiplier_addon))?,
+            notional_factor_addon: sum(sets.iter().map(|r| r.notional_factor_addon))?,
+            fixed_addon: sum(sets.iter().map(|r| r.fixed_addon))?,
+            total_im: sum(sets.iter().map(|r| r.total_im))?,
+        })
+    }
 }
 
 /// Portfolio-level CRIF SIMM report covering both `Call` (Collect) and `Post` sides.
@@ -499,6 +603,9 @@ const SIMM_V2_8: SimmParams = SimmParams {
     fx_vol_corr: 0.50, base_corr_corr: 0.10,
 };
 
+// ISDA SIMM v2.6, section K, paragraph 88. Shared with the supplied-weight proxies.
+pub(crate) const SIMM_V26_PSI: [[f64; 6]; 6] = SIMM_V2_6.psi;
+
 #[inline]
 fn params_for(version: SimmVersion) -> &'static SimmParams {
     match version {
@@ -519,9 +626,60 @@ pub fn simm_cross_risk_class_psi(version: SimmVersion) -> [[f64; 6]; 6] {
 // AD-Safe Scalar Helpers & Label/Bucket Parsers
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn safe_pos_sqrt<T: Real>(x: T) -> T {
-    if x.val() > 0.0 { x.sqrt() } else { T::zero() }
+/// SIMM uses K_i² for diagonal terms and 2ρ_ij S_i S_j for cross terms.
+/// Preserve the summation order for ordinary weights. For extreme weights,
+/// lift the K and S blocks together with the scaled SA-CVA norm.
+fn simm_norm<T: Real>(
+    n: usize,
+    terms: impl Fn(usize) -> (T, T),
+    cross: impl Fn(usize, usize, T, T) -> Result<T, CrifSimmError>,
+) -> Result<T, CrifSimmError> {
+    let overflow = || CrifSimmError::NonFiniteInput("SIMM quadratic margin".into());
+    // At a nonzero single exposure the norm is linear on each side.
+    // Squaring and taking a square root can manufacture large curvature.
+    if n == 1 {
+        let k = terms(0).0;
+        if k.val() != 0. {
+            return k.all_lanes_finite().then(|| abs_ad(k)).ok_or_else(overflow);
+        }
+    }
+    if crate::saccr::wide_weights((0..n).map(|i| terms(i).0.val())) {
+        let mut corr = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut row = Vec::with_capacity(i);
+            for j in 0..i {
+                row.push(cross(i, j, T::one(), T::from_f64(0.5))?);
+            }
+            corr.push(row);
+        }
+        return crate::sa_cva::quadratic_norm_v16(
+            2 * n,
+            |i| if i < n { terms(i).0 } else { terms(i - n).1 },
+            |i, j| {
+                if i == j && i < n {
+                    T::one()
+                } else if i != j && i >= n && j >= n {
+                    corr[i.max(j) - n][i.min(j) - n]
+                } else {
+                    T::zero()
+                }
+            },
+        )
+        .map_err(|_| overflow());
+    }
+    let mut q = T::zero();
+    for i in 0..n {
+        let (k, s) = terms(i);
+        q += k * k;
+        for j in 0..i {
+            q += cross(i, j, s, terms(j).1)?;
+        }
+    }
+    if !q.all_lanes_finite() {
+        return Err(overflow());
+    }
+    let norm = if q.val() <= 0. { T::zero() } else { q.sqrt() };
+    norm.all_lanes_finite().then_some(norm).ok_or_else(overflow)
 }
 
 #[inline]
@@ -536,6 +694,9 @@ fn abs_ad<T: Real>(x: T) -> T {
 /// with respect to both sensitivity and threshold.
 #[inline]
 fn concentration_ratio<T: Real>(net_sensi: T, threshold: T) -> T {
+    if (net_sensi.val().abs() / threshold.val()).is_infinite() {
+        return abs_ad(net_sensi).sqrt() / threshold.sqrt();
+    }
     let ratio = abs_ad(net_sensi) / threshold;
     if ratio.val() > 1.0 {
         ratio.sqrt()
@@ -678,16 +839,53 @@ fn fx_vol_group(params: &SimmParams, ccy: &str) -> usize {
     usize::from(params.fx_high_vol_ccys.contains(&upper.as_str()))
 }
 
-fn normalize_simm_ccy(ccy: &str) -> String {
-    let upper = ccy.trim().to_ascii_uppercase();
-    if upper == "CNH" {
-        "CNY".to_string()
-    } else {
-        upper
-    }
+pub(crate) fn iso_code(ccy: &str) -> Option<String> {
+    let code = ccy.trim();
+    (code.len() == 3 && code.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then(|| code.to_ascii_uppercase())
 }
 
-fn parse_fx_pair(pair: &str) -> Result<(String, String), CrifSimmError> {
+pub(crate) fn normalized_simm_code(ccy: &str) -> Option<String> {
+    let code = iso_code(ccy)?;
+    Some(if code == "CNH" { "CNY".into() } else { code })
+}
+
+// Normalize each source before applying path overrides. CNH and CNY
+// may have distinct spot quotes even when they share a SIMM risk factor.
+pub(crate) fn checked_fx_map<T: Real, E>(
+    rates: &BTreeMap<String, T>,
+    invalid_code: impl Fn(String) -> E,
+    invalid_rate: impl Fn(String) -> E,
+    conflict: impl Fn(String) -> E,
+) -> Result<Cow<'_, BTreeMap<String, T>>, E> {
+    let canonical = rates
+        .keys()
+        .all(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase()));
+    let mut normalized = BTreeMap::new();
+    for (ccy, &rate) in rates {
+        let code = if canonical {
+            None
+        } else {
+            Some(iso_code(ccy).ok_or_else(|| invalid_code(ccy.clone()))?)
+        };
+        if !rate.all_lanes_finite() || rate.val() <= 0. {
+            return Err(invalid_rate(code.unwrap_or_else(|| ccy.clone())));
+        }
+        if let Some(code) = code
+            && let Some(previous) = normalized.insert(code, rate)
+            && !previous.same_value_and_risk(&rate)
+        {
+            return Err(conflict(format!("conflicting FX quotes for '{ccy}'")));
+        }
+    }
+    Ok(if canonical {
+        Cow::Borrowed(rates)
+    } else {
+        Cow::Owned(normalized)
+    })
+}
+
+pub(crate) fn parse_fx_pair(pair: &str) -> Result<(String, String), CrifSimmError> {
     let trimmed = pair.trim().to_ascii_uppercase();
     let (raw1, raw2) = if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
         (&trimmed[..3], &trimmed[3..6])
@@ -702,8 +900,13 @@ fn parse_fx_pair(pair: &str) -> Result<(String, String), CrifSimmError> {
             "FXVol qualifier '{pair}' must be a 6-letter ISO currency pair"
         )));
     };
-    let c1 = normalize_simm_ccy(raw1);
-    let c2 = normalize_simm_ccy(raw2);
+    let currency = |s| {
+        normalized_simm_code(s).ok_or_else(|| {
+            CrifSimmError::InvalidRecord(format!("invalid FXVol currency in '{pair}'"))
+        })
+    };
+    let c1 = currency(raw1)?;
+    let c2 = currency(raw2)?;
     if c1 == c2 {
         return Err(CrifSimmError::InvalidRecord(format!(
             "FXVol qualifier '{pair}' must reference two distinct currencies"
@@ -712,13 +915,51 @@ fn parse_fx_pair(pair: &str) -> Result<(String, String), CrifSimmError> {
     if c1 <= c2 { Ok((c1, c2)) } else { Ok((c2, c1)) }
 }
 
-fn normalize_bucket(bucket: &str) -> String {
-    let b = bucket.trim();
-    if b.eq_ignore_ascii_case("residual") {
-        "Residual".to_string()
+pub(crate) fn canonical_tenor(rt: CrifRiskType, label: &str) -> Result<String, CrifSimmError> {
+    let key = label.trim().to_ascii_lowercase();
+    let valid = match rt {
+        CrifRiskType::CreditQ
+        | CrifRiskType::CreditVol
+        | CrifRiskType::CreditNonQ
+        | CrifRiskType::CreditVolNonQ => CREDIT_TENOR_LABELS.contains(&key.as_str()),
+        CrifRiskType::IRCurve
+        | CrifRiskType::IRVol
+        | CrifRiskType::InflationVol
+        | CrifRiskType::EquityVol
+        | CrifRiskType::CommodityVol
+        | CrifRiskType::FXVol => IR_TENOR_LABELS.contains(&key.as_str()),
+        _ => return Ok(String::new()),
+    };
+    if valid {
+        Ok(key)
     } else {
-        b.to_string()
+        Err(CrifSimmError::UnknownLabel {
+            risk_type: rt,
+            label: key,
+        })
     }
+}
+
+pub(crate) fn canonical_bucket(rt: CrifRiskType, raw: &str) -> Result<String, CrifSimmError> {
+    use CrifRiskType::*;
+    let bucket = raw.trim();
+    let max = match rt {
+        IRCurve => {
+            if !bucket.is_empty() {
+                ir_volatility_bucket_idx("", bucket)?;
+            }
+            return Ok(bucket.to_string());
+        }
+        CreditVol | CreditVolNonQ if bucket.is_empty() => return Ok("1".to_string()),
+        CreditQ | CreditVol | Equity | EquityVol => 12,
+        CreditNonQ | CreditVolNonQ => 2,
+        Commodity | CommodityVol => 17,
+        _ => return Ok(String::new()),
+    };
+    if !matches!(rt, Commodity | CommodityVol) && bucket.eq_ignore_ascii_case("residual") {
+        return Ok("Residual".to_string());
+    }
+    Ok((parse_bucket_idx(rt, bucket, max, false)? + 1).to_string())
 }
 
 fn parse_bucket_idx(
@@ -758,17 +999,14 @@ fn curvature_charge<T: Real>(sum_cvr: T, sum_abs_cvr: T, k_agg: T) -> T {
     if raw.val() > 0.0 { raw } else { T::zero() }
 }
 
-fn agg_ir_buckets_with_cr<T: Real>(ks: &[(T, T, T)], inter_corr: f64) -> T {
-    let mut total2 = T::zero();
-    for i in 0..ks.len() {
-        let (ki, si, cri) = ks[i];
-        total2 += ki * ki;
-        for &(_, sj, crj) in &ks[..i] {
-            let g = concentration_corr_ratio(cri, crj);
-            total2 += T::from_f64(2.0 * inter_corr) * g * si * sj;
-        }
-    }
-    safe_pos_sqrt(total2)
+fn agg_ir_buckets_with_cr<T: Real>(ks: &[(T, T, T)], inter_corr: f64) -> Result<T, CrifSimmError> {
+    simm_norm(
+        ks.len(),
+        |i| (ks[i].0, ks[i].1),
+        |i, j, a, b| {
+            Ok(T::from_f64(2. * inter_corr) * concentration_corr_ratio(ks[i].2, ks[j].2) * a * b)
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -805,11 +1043,16 @@ fn lookup_fx_to_calc<T: Real>(
     if trimmed.eq_ignore_ascii_case(calc_ccy) {
         return Ok(T::one());
     }
-    fx_to_calc_ccy
+    if let Some(&rate) = fx_to_calc_ccy
         .get(trimmed)
         .or_else(|| fx_to_calc_ccy.get(&trimmed.to_ascii_uppercase()))
-        .copied()
-        .ok_or_else(|| CrifSimmError::MissingFxRate(trimmed.to_string()))
+    {
+        return Ok(rate);
+    }
+    if trimmed.eq_ignore_ascii_case("CNH") {
+        return lookup_fx_to_calc("CNY", calc_ccy, fx_to_calc_ccy);
+    }
+    Err(CrifSimmError::MissingFxRate(trimmed.to_string()))
 }
 
 #[inline]
@@ -822,17 +1065,34 @@ fn sym_corr<const N: usize>(tri: &[f64], i: usize, j: usize) -> f64 {
     }
 }
 
-fn ir_tenor_quad<T: Real>(items: &[(usize, T)], corr: &[f64; 66], sq: bool) -> T {
-    let mut k2 = T::zero();
-    for i in 0..items.len() {
-        let (ti, xi) = items[i];
-        k2 += xi * xi;
-        for &(tj, xj) in &items[..i] {
-            let rho = sym_corr::<12>(corr, ti, tj);
-            k2 += T::from_f64(2.0 * if sq { rho * rho } else { rho }) * xi * xj;
-        }
-    }
-    k2
+fn ir_vol_norm<T: Real>(
+    items: &[(usize, T)],
+    inflation: Option<T>,
+    params: &SimmParams,
+    squared: bool,
+) -> Result<T, CrifSimmError> {
+    simm_norm(
+        items.len() + usize::from(inflation.is_some()),
+        |i| {
+            let v = items
+                .get(i)
+                .map_or_else(|| inflation.expect("last inflation term"), |x| x.1);
+            (v, v)
+        },
+        |i, j, a, b| {
+            let rho = if i == items.len() {
+                params.inf_vol_corr
+            } else {
+                sym_corr::<12>(&params.ir_tenor_corr, items[i].0, items[j].0)
+            };
+            let c = T::from_f64(2. * if squared { rho * rho } else { rho });
+            Ok(if i == items.len() {
+                c * b * a
+            } else {
+                c * a * b
+            })
+        },
+    )
 }
 
 fn agg_non_ir_buckets<T: Real>(
@@ -841,16 +1101,14 @@ fn agg_non_ir_buckets<T: Real>(
     params: &SimmParams,
     sq: bool,
 ) -> Result<T, CrifSimmError> {
-    let mut total2 = T::zero();
-    for i in 0..buckets.len() {
-        let (bi, ki, si) = &buckets[i];
-        total2 += *ki * *ki;
-        for (bj, _, sj) in &buckets[..i] {
-            let g = inter_bucket_corr_non_ir(rt, bi, bj, params)?;
-            total2 += T::from_f64(2.0 * if sq { g * g } else { g }) * *si * *sj;
-        }
-    }
-    Ok(safe_pos_sqrt(total2))
+    simm_norm(
+        buckets.len(),
+        |i| (buckets[i].1, buckets[i].2),
+        |i, j, a, b| {
+            let g = inter_bucket_corr_non_ir(rt, &buckets[i].0, &buckets[j].0, params)?;
+            Ok(T::from_f64(2. * if sq { g * g } else { g }) * a * b)
+        },
+    )
 }
 
 fn group_non_ir_by_bucket<'a, T: Real>(
@@ -904,71 +1162,64 @@ fn compute_ir_delta<T: Real>(
             xccy_entries.iter().filter(|e| e.qualifier == ccy).collect();
 
         // Concentration risk sums IRCurve + Inflation (excluding XCcyBasis per ISDA SIMM).
-        let conc_sum = ir_c
-            .iter()
-            .chain(&inf_c)
-            .fold(T::zero(), |acc, e| acc + e.amount);
+        let conc_sum = net_sensitivities(ir_c.iter().chain(&inf_c).map(|e| e.amount));
         let thr_usd = params.conc_ir[ir_conc_category_idx(ccy)] * 1_000_000.0;
         let cr_b = concentration_ratio(conc_sum, T::from_f64(thr_usd) * usd_to_calc);
 
         let mut ir_ws: Vec<(usize, &str, T)> = Vec::with_capacity(ir_c.len());
-        let mut sum_ws = T::zero();
+        let mut sum_ws = OrderedRiskSum::default();
         for e in &ir_c {
             let b_idx = ir_volatility_bucket_idx(ccy, &e.bucket)?;
             let t_idx = parse_ir_tenor_checked(CrifRiskType::IRCurve, &e.label1)?;
             let ws = e.amount * T::from_f64(params.ir_rw[b_idx][t_idx]) * cr_b;
-            sum_ws += ws;
+            sum_ws.add(ws);
             ir_ws.push((t_idx, e.label2.as_str(), ws));
         }
 
-        let mut k2 = T::zero();
-        for i in 0..ir_ws.len() {
-            let (ti, l2i, wsi) = ir_ws[i];
-            k2 += wsi * wsi;
-            for &(tj, l2j, wsj) in &ir_ws[..i] {
-                let phi = if l2i == l2j {
-                    1.0
-                } else {
-                    params.ir_sub_curve_corr
-                };
-                k2 += T::from_f64(2.0 * phi * sym_corr::<12>(&params.ir_tenor_corr, ti, tj))
-                    * wsi
-                    * wsj;
-            }
+        let tenor_count = ir_ws.len();
+        if !inf_c.is_empty() {
+            let inf_net = net_sensitivities(inf_c.iter().map(|e| e.amount));
+            let weight = inf_net * T::from_f64(params.inflation_rw) * cr_b;
+            sum_ws.add(weight);
+            ir_ws.push((0, "", weight));
         }
-
-        let has_inf = !inf_c.is_empty();
-        let ws_inf = if has_inf {
-            let inf_net = inf_c.iter().fold(T::zero(), |a, e| a + e.amount);
-            let w = inf_net * T::from_f64(params.inflation_rw) * cr_b;
-            sum_ws += w;
-            k2 += w * w;
-            for &(_, _, wsi) in &ir_ws {
-                k2 += T::from_f64(2.0 * params.inf_corr) * wsi * w;
-            }
-            w
-        } else {
-            T::zero()
-        };
-
+        let xccy_index = ir_ws.len();
         if !xccy_c.is_empty() {
-            let xccy_net = xccy_c.iter().fold(T::zero(), |a, e| a + e.amount);
-            // XCcyBasis is NOT scaled by concentration risk.
-            let ws_xccy = xccy_net * T::from_f64(params.xccy_basis_rw);
-            sum_ws += ws_xccy;
-            k2 += ws_xccy * ws_xccy;
-            for &(_, _, wsi) in &ir_ws {
-                k2 += T::from_f64(2.0 * params.xccy_corr) * wsi * ws_xccy;
-            }
-            if has_inf {
-                k2 += T::from_f64(2.0 * params.xccy_corr) * ws_inf * ws_xccy;
-            }
+            // Cross-currency basis is exempt from concentration risk.
+            let xccy_net = net_sensitivities(xccy_c.iter().map(|e| e.amount));
+            let weight = xccy_net * T::from_f64(params.xccy_basis_rw);
+            sum_ws.add(weight);
+            ir_ws.push((0, "", weight));
         }
-
-        let k_b = safe_pos_sqrt(k2);
-        ks.push((k_b, clamp_sb(sum_ws, k_b), cr_b));
+        let k_b = simm_norm(
+            ir_ws.len(),
+            |i| (ir_ws[i].2, ir_ws[i].2),
+            |i, j, a, b| {
+                let rho = if i == xccy_index {
+                    params.xccy_corr
+                } else if i == tenor_count {
+                    params.inf_corr
+                } else {
+                    let (ti, l2i, _) = ir_ws[i];
+                    let (tj, l2j, _) = ir_ws[j];
+                    let phi = if l2i == l2j {
+                        1.
+                    } else {
+                        params.ir_sub_curve_corr
+                    };
+                    phi * sym_corr::<12>(&params.ir_tenor_corr, ti, tj)
+                };
+                let c = T::from_f64(2. * rho);
+                Ok(if i >= tenor_count {
+                    c * b * a
+                } else {
+                    c * a * b
+                })
+            },
+        )?;
+        ks.push((k_b, clamp_sb(sum_ws.value(), k_b), cr_b));
     }
-    Ok(agg_ir_buckets_with_cr(&ks, params.ir_inter_ccy_corr))
+    agg_ir_buckets_with_cr(&ks, params.ir_inter_ccy_corr)
 }
 
 fn compute_ir_vega<T: Real>(
@@ -993,40 +1244,32 @@ fn compute_ir_vega<T: Real>(
         let ir_c: Vec<&NetEntry<T>> = ir_v.iter().filter(|e| e.qualifier == ccy).collect();
         let inf_c: Vec<&NetEntry<T>> = inf_v.iter().filter(|e| e.qualifier == ccy).collect();
 
-        let conc_sum = ir_c
-            .iter()
-            .chain(&inf_c)
-            .fold(T::zero(), |acc, e| acc + e.amount);
+        let conc_sum = net_sensitivities(ir_c.iter().chain(&inf_c).map(|e| e.amount));
         let thr_usd = params.conc_ir_vol[ir_conc_category_idx(ccy)] * 1_000_000.0;
         let vcr = concentration_ratio(conc_sum, T::from_f64(thr_usd) * usd_to_calc);
 
         let mut ir_ws: Vec<(usize, T)> = Vec::with_capacity(ir_c.len());
-        let mut sum_ws = T::zero();
+        let mut sum_ws = OrderedRiskSum::default();
         for e in &ir_c {
             let t_idx = parse_ir_tenor_checked(CrifRiskType::IRVol, &e.label1)?;
             let ws = e.amount * T::from_f64(params.ir_vol_rw) * vcr;
-            sum_ws += ws;
+            sum_ws.add(ws);
             ir_ws.push((t_idx, ws));
         }
 
-        let mut k2 = ir_tenor_quad(&ir_ws, &params.ir_tenor_corr, false);
-        if !inf_c.is_empty() {
-            let mut inf_ws = T::zero();
-            for e in &inf_c {
-                let _ = curvature_days(CrifRiskType::InflationVol, &e.label1)?;
-                inf_ws += e.amount * T::from_f64(params.ir_vol_rw) * vcr;
-            }
-            sum_ws += inf_ws;
-            k2 += inf_ws * inf_ws;
-            for &(_, wsi) in &ir_ws {
-                k2 += T::from_f64(2.0 * params.inf_vol_corr) * wsi * inf_ws;
-            }
-        }
-
-        let k_b = safe_pos_sqrt(k2);
-        ks.push((k_b, clamp_sb(sum_ws, k_b), vcr));
+        let inflation = if inf_c.is_empty() {
+            None
+        } else {
+            let inf_ws = net_sensitivities(inf_c.iter().map(|e| e.amount))
+                * T::from_f64(params.ir_vol_rw)
+                * vcr;
+            sum_ws.add(inf_ws);
+            Some(inf_ws)
+        };
+        let k_b = ir_vol_norm(&ir_ws, inflation, params, false)?;
+        ks.push((k_b, clamp_sb(sum_ws.value(), k_b), vcr));
     }
-    Ok(agg_ir_buckets_with_cr(&ks, params.ir_inter_ccy_corr))
+    agg_ir_buckets_with_cr(&ks, params.ir_inter_ccy_corr)
 }
 
 fn compute_ir_curvature<T: Real>(
@@ -1051,7 +1294,7 @@ fn compute_ir_curvature<T: Real>(
         .map(|e| e.qualifier.as_str())
         .collect();
 
-    let mut sum_cvr = T::zero();
+    let mut sum_cvr = OrderedRiskSum::default();
     let mut sum_abs_cvr = T::zero();
     let mut ks: Vec<(T, T)> = Vec::with_capacity(currencies.len());
 
@@ -1060,52 +1303,46 @@ fn compute_ir_curvature<T: Real>(
         let inf_c: Vec<&NetEntry<T>> = inf_v.iter().filter(|e| e.qualifier == ccy).collect();
 
         let mut ir_cvr: Vec<(usize, T)> = Vec::with_capacity(ir_c.len());
-        let mut bucket_sum = T::zero();
+        let mut bucket_sum = OrderedRiskSum::default();
         for e in &ir_c {
             let t_idx = parse_ir_tenor_checked(CrifRiskType::IRVol, &e.label1)?;
             let cvr =
                 e.amount * sign * T::from_f64(simm_curvature_scale_factor(IR_TENOR_DAYS[t_idx]));
-            bucket_sum += cvr;
-            sum_cvr += cvr;
+            bucket_sum.add(cvr);
+            sum_cvr.add(cvr);
             sum_abs_cvr += abs_ad(cvr);
             ir_cvr.push((t_idx, cvr));
         }
 
-        let mut k2 = ir_tenor_quad(&ir_cvr, &params.ir_tenor_corr, true);
-        if !inf_c.is_empty() {
-            let mut inf_cvr = T::zero();
+        let inflation = if inf_c.is_empty() {
+            None
+        } else {
+            let mut inf_cvr = OrderedRiskSum::default();
             for e in &inf_c {
                 let sf = simm_curvature_scale_factor(curvature_days(
                     CrifRiskType::InflationVol,
                     &e.label1,
                 )?);
-                inf_cvr += e.amount * sign * T::from_f64(sf);
+                inf_cvr.add(e.amount * sign * T::from_f64(sf));
             }
-            bucket_sum += inf_cvr;
-            sum_cvr += inf_cvr;
+            let inf_cvr = inf_cvr.value();
+            bucket_sum.add(inf_cvr);
+            sum_cvr.add(inf_cvr);
             sum_abs_cvr += abs_ad(inf_cvr);
-            k2 += inf_cvr * inf_cvr;
-            let rho2 = params.inf_vol_corr * params.inf_vol_corr;
-            for &(_, ci) in &ir_cvr {
-                k2 += T::from_f64(2.0 * rho2) * ci * inf_cvr;
-            }
-        }
-
-        let k_b = safe_pos_sqrt(k2);
-        ks.push((k_b, clamp_sb(bucket_sum, k_b)));
+            Some(inf_cvr)
+        };
+        let k_b = ir_vol_norm(&ir_cvr, inflation, params, true)?;
+        ks.push((k_b, clamp_sb(bucket_sum.value(), k_b)));
     }
 
-    let mut agg2 = T::zero();
     let g_sq = params.ir_inter_ccy_corr * params.ir_inter_ccy_corr;
-    for i in 0..ks.len() {
-        let (ki, si) = ks[i];
-        agg2 += ki * ki;
-        for &(_, sj) in &ks[..i] {
-            agg2 += T::from_f64(2.0 * g_sq) * si * sj;
-        }
-    }
+    let k_agg = simm_norm(
+        ks.len(),
+        |i| ks[i],
+        |_, _, a, b| Ok(T::from_f64(2. * g_sq) * a * b),
+    )?;
     let scaling = 1.0 / (params.hvr_ir * params.hvr_ir);
-    Ok(curvature_charge(sum_cvr, sum_abs_cvr, safe_pos_sqrt(agg2)) * T::from_f64(scaling))
+    Ok(curvature_charge(sum_cvr.value(), sum_abs_cvr, k_agg) * T::from_f64(scaling))
 }
 
 fn risk_weight_non_ir(
@@ -1321,49 +1558,49 @@ fn compute_non_ir_delta_or_vega<T: Real>(
     let mut residual_k = T::zero();
 
     for (bucket, b_entries) in &by_bucket {
-        let mut qual_sums: BTreeMap<&str, T> = BTreeMap::new();
-        for e in b_entries {
-            let (sigma, hvr) = vega_sigma_and_hvr(rt, bucket, &e.qualifier, params)?;
-            add_sum(
-                &mut qual_sums,
-                e.qualifier.as_str(),
-                e.amount * T::from_f64(sigma * hvr),
-            );
-        }
-        let mut qual_cr: BTreeMap<&str, T> = BTreeMap::new();
-        for (&qual, &q_sum) in &qual_sums {
+        let mut ws_list: Vec<(&NetEntry<T>, T, T)> = Vec::with_capacity(b_entries.len());
+        let mut sum_ws = OrderedRiskSum::default();
+        // AggKey orders each bucket by qualifier, then tenor.
+        for group in b_entries.chunk_by(|a, b| a.qualifier == b.qualifier) {
+            let qual = &group[0].qualifier;
+            let net = net_sensitivities(group.iter().map(|e| e.amount));
+            let rw = risk_weight_non_ir(rt, bucket, qual, calc_ccy, params)?;
+            let (sigma, hvr) = vega_sigma_and_hvr(rt, bucket, qual, params)?;
             let cr = match conc_threshold_usd_non_ir(rt, bucket, qual, params)? {
-                Some(thr_usd) => concentration_ratio(q_sum, T::from_f64(thr_usd) * usd_to_calc),
+                Some(thr) => concentration_ratio(
+                    net * T::from_f64(sigma * hvr),
+                    T::from_f64(thr) * usd_to_calc,
+                ),
                 None => T::one(),
             };
-            qual_cr.insert(qual, cr);
-        }
-
-        let mut ws_list: Vec<(&NetEntry<T>, T, T)> = Vec::with_capacity(b_entries.len());
-        let mut sum_ws = T::zero();
-        for e in b_entries {
-            let rw = risk_weight_non_ir(rt, bucket, &e.qualifier, calc_ccy, params)?;
-            let (sigma, hvr) = vega_sigma_and_hvr(rt, bucket, &e.qualifier, params)?;
-            let cr = qual_cr[e.qualifier.as_str()];
-            let ws = e.amount * T::from_f64(rw * sigma * hvr) * cr;
-            sum_ws += ws;
-            ws_list.push((e, ws, cr));
-        }
-
-        let mut k2 = T::zero();
-        for i in 0..ws_list.len() {
-            let (ei, wsi, cri) = ws_list[i];
-            k2 += wsi * wsi;
-            for &(ej, wsj, crj) in &ws_list[..i] {
-                let rho = intra_bucket_corr_non_ir(rt, bucket, ei, ej, calc_ccy, params)?;
-                k2 += T::from_f64(2.0 * rho) * concentration_corr_ratio(cri, crj) * wsi * wsj;
+            let mut add = |entry, amount: T| {
+                let ws = amount * T::from_f64(rw * sigma * hvr) * cr;
+                sum_ws.add(ws);
+                ws_list.push((entry, ws, cr));
+            };
+            if rt.nets_vega_tenors() {
+                add(group[0], net);
+            } else {
+                for &e in group {
+                    add(e, e.amount);
+                }
             }
         }
-        let k_b = safe_pos_sqrt(k2);
+
+        let k_b = simm_norm(
+            ws_list.len(),
+            |i| (ws_list[i].1, ws_list[i].1),
+            |i, j, a, b| {
+                let (ei, _, cri) = ws_list[i];
+                let (ej, _, crj) = ws_list[j];
+                let rho = intra_bucket_corr_non_ir(rt, bucket, ei, ej, calc_ccy, params)?;
+                Ok(T::from_f64(2. * rho) * concentration_corr_ratio(cri, crj) * a * b)
+            },
+        )?;
         if bucket == "Residual" {
             residual_k = k_b;
         } else {
-            non_res_buckets.push((bucket.clone(), k_b, clamp_sb(sum_ws, k_b)));
+            non_res_buckets.push((bucket.clone(), k_b, clamp_sb(sum_ws.value(), k_b)));
         }
     }
     Ok(agg_non_ir_buckets(&non_res_buckets, rt, params, false)? + residual_k)
@@ -1384,72 +1621,74 @@ fn compute_non_ir_curvature<T: Real>(
     } else {
         -T::one()
     };
-    let rf_labels = matches!(rt, CrifRiskType::CreditVol | CrifRiskType::CreditVolNonQ);
     let by_bucket = group_non_ir_by_bucket(rt, entries, calc_ccy);
 
     let mut non_res: Vec<(String, T, T)> = Vec::new();
-    let (mut sum_non_res, mut sum_abs_non_res) = (T::zero(), T::zero());
+    let mut sum_non_res = OrderedRiskSum::default();
+    let mut sum_abs_non_res = T::zero();
     let (mut res_k, mut res_sum, mut res_abs_sum) = (T::zero(), T::zero(), T::zero());
 
     for (bucket, b_entries) in &by_bucket {
         let mut cvr_list: Vec<(&NetEntry<T>, T)> = Vec::with_capacity(b_entries.len());
-        let mut b_sum = T::zero();
-        let mut qual_abs_temp: BTreeMap<&str, T> = BTreeMap::new();
-
-        for e in b_entries {
-            let sf = simm_curvature_scale_factor(curvature_days(rt, &e.label1)?);
-            let (sigma, _) = vega_sigma_and_hvr(rt, bucket, &e.qualifier, params)?;
-            let cvr = if rt == CrifRiskType::EquityVol && bucket == "12" {
-                T::zero()
-            } else {
-                e.amount * sign * T::from_f64(sf * sigma)
-            };
-            b_sum += cvr;
-            add_sum(
-                &mut qual_abs_temp,
-                e.qualifier.as_str(),
-                if rf_labels { abs_ad(cvr) } else { cvr },
-            );
-            cvr_list.push((e, cvr));
-        }
-
-        let mut k2 = T::zero();
-        for i in 0..cvr_list.len() {
-            let (ei, ci) = cvr_list[i];
-            k2 += ci * ci;
-            for &(ej, cj) in &cvr_list[..i] {
-                let rho = intra_bucket_corr_non_ir(rt, bucket, ei, ej, calc_ccy, params)?;
-                k2 += T::from_f64(2.0 * rho * rho) * ci * cj;
+        let mut b_sum = OrderedRiskSum::default();
+        let mut b_abs_sum = T::zero();
+        for group in b_entries.chunk_by(|a, b| a.qualifier == b.qualifier) {
+            let (sigma, _) = vega_sigma_and_hvr(rt, bucket, &group[0].qualifier, params)?;
+            let mut subtotal = OrderedRiskSum::default();
+            for &e in group {
+                let sf = simm_curvature_scale_factor(curvature_days(rt, &e.label1)?);
+                let cvr = if rt == CrifRiskType::EquityVol && bucket == "12" {
+                    T::zero()
+                } else {
+                    e.amount * sign * T::from_f64(sf * sigma)
+                };
+                if rt.nets_vega_tenors() {
+                    subtotal.add(cvr);
+                } else {
+                    b_sum.add(cvr);
+                    subtotal.add(abs_ad(cvr));
+                    cvr_list.push((e, cvr));
+                }
             }
+            let subtotal = subtotal.value();
+            if rt.nets_vega_tenors() {
+                // Curvature uses a tenor-dependent weight before netting.
+                b_sum.add(subtotal);
+                cvr_list.push((group[0], subtotal));
+            }
+            b_abs_sum += abs_ad(subtotal);
         }
-        let k_b = safe_pos_sqrt(k2);
-        let b_abs_sum = qual_abs_temp
-            .values()
-            .fold(T::zero(), |acc, &v| acc + abs_ad(v));
 
+        let k_b = simm_norm(
+            cvr_list.len(),
+            |i| (cvr_list[i].1, cvr_list[i].1),
+            |i, j, a, b| {
+                let rho = intra_bucket_corr_non_ir(
+                    rt,
+                    bucket,
+                    cvr_list[i].0,
+                    cvr_list[j].0,
+                    calc_ccy,
+                    params,
+                )?;
+                Ok(T::from_f64(2. * rho * rho) * a * b)
+            },
+        )?;
+        let b_sum = b_sum.value();
         if bucket == "Residual" {
             (res_k, res_sum, res_abs_sum) = (k_b, b_sum, b_abs_sum);
         } else {
-            sum_non_res += b_sum;
+            sum_non_res.add(b_sum);
             sum_abs_non_res += b_abs_sum;
             non_res.push((bucket.clone(), k_b, clamp_sb(b_sum, k_b)));
         }
     }
 
     let k_agg = agg_non_ir_buckets(&non_res, rt, params, true)?;
-    Ok(curvature_charge(sum_non_res, sum_abs_non_res, k_agg)
-        + curvature_charge(res_sum, res_abs_sum, res_k))
-}
-
-fn aggregate_6_risk_classes<T: Real>(class_margins: &[T; 6], psi: &[[f64; 6]; 6]) -> T {
-    let mut total2 = T::zero();
-    for i in 0..6 {
-        total2 += class_margins[i] * class_margins[i];
-        for j in 0..i {
-            total2 += T::from_f64(2.0 * psi[i][j]) * class_margins[i] * class_margins[j];
-        }
-    }
-    safe_pos_sqrt(total2)
+    Ok(
+        curvature_charge(sum_non_res.value(), sum_abs_non_res, k_agg)
+            + curvature_charge(res_sum, res_abs_sum, res_k),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1466,9 +1705,20 @@ struct PreparedCrif<T: Real> {
     fixed_addon: T,
 }
 
-#[inline]
-fn add_sum<K: Ord, T: Real>(map: &mut BTreeMap<K, T>, key: K, delta: T) {
-    map.entry(key).and_modify(|s| *s += delta).or_insert(delta);
+fn charge_totals<K: Ord, T: Real>(
+    sums: BTreeMap<K, OrderedRiskSum<T>>,
+) -> Result<BTreeMap<K, T>, CrifSimmError> {
+    sums.into_iter()
+        .map(|(key, sum)| {
+            let value = sum.uncompensated_value();
+            if !value.all_lanes_finite() {
+                return Err(CrifSimmError::NonFiniteInput(
+                    "aggregate margin amount".into(),
+                ));
+            }
+            Ok((key, value))
+        })
+        .collect()
 }
 
 #[inline]
@@ -1482,29 +1732,38 @@ fn check_non_neg<T: Real>(label: &str, v: T) -> Result<(), CrifSimmError> {
     Ok(())
 }
 
+fn same_parameter<T: Real>(existing: T, amount: T) -> bool {
+    if existing.has_nonzero_derivative_lanes() || amount.has_nonzero_derivative_lanes() {
+        existing.same_value_and_risk(&amount)
+    } else {
+        (existing.val() - amount.val()).abs() <= 1e-12 * (1. + existing.val().abs())
+    }
+}
+
 fn prepare_crif<T: Real>(
     records: &[CrifRecord<T>],
     calc_ccy: &str,
     fx_to_calc_ccy: &BTreeMap<String, T>,
 ) -> Result<PreparedCrif<T>, CrifSimmError> {
-    let calc_upper = calc_ccy.trim().to_ascii_uppercase();
-    if calc_upper.len() != 3 || !calc_upper.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Err(CrifSimmError::InvalidRecord(format!(
+    let calc_upper = normalized_simm_code(calc_ccy).ok_or_else(|| {
+        CrifSimmError::InvalidRecord(format!(
             "calc_ccy '{calc_ccy}' must be a 3-letter ISO currency code"
-        )));
-    }
-    for (ccy, &rate) in fx_to_calc_ccy {
-        if !rate.all_lanes_finite() || rate.val() <= 0.0 {
-            return Err(CrifSimmError::InvalidFxRate { ccy: ccy.clone() });
-        }
-    }
+        ))
+    })?;
+    let fx_to_calc_ccy = &*checked_fx_map(
+        fx_to_calc_ccy,
+        |ccy| CrifSimmError::InvalidRecord(format!("invalid FX currency code '{ccy}'")),
+        |ccy| CrifSimmError::InvalidFxRate { ccy },
+        CrifSimmError::InvalidRecord,
+    )?;
 
     let mut has_sensitivity = false;
-    let mut agg_by_pc: BTreeMap<SimmProductClass, BTreeMap<AggKey, T>> = BTreeMap::new();
+    let mut agg_by_pc: BTreeMap<SimmProductClass, BTreeMap<AggKey, OrderedRiskSum<T>>> =
+        BTreeMap::new();
     let mut pc_multipliers: BTreeMap<SimmProductClass, T> = BTreeMap::new();
     let mut notional_factors: BTreeMap<String, T> = BTreeMap::new();
-    let mut notionals: BTreeMap<String, T> = BTreeMap::new();
-    let mut fixed_addon = T::zero();
+    let mut notionals: BTreeMap<String, OrderedRiskSum<T>> = BTreeMap::new();
+    let mut fixed_addon = OrderedRiskSum::default();
 
     for rec in records {
         if !rec.amount.all_lanes_finite() {
@@ -1528,12 +1787,9 @@ fn prepare_crif<T: Real>(
                     })?
                 };
                 if let Some(&existing) = pc_multipliers.get(&target_pc) {
-                    let tol = 1e-12 * (1.0 + existing.val().abs());
-                    if (existing.val() - rec.amount.val()).abs() > tol {
+                    if !same_parameter(existing, rec.amount) {
                         return Err(CrifSimmError::InvalidRecord(format!(
-                            "conflicting ProductClassMultiplier values for {target_pc:?}: {} vs {}",
-                            existing.val(),
-                            rec.amount.val()
+                            "conflicting ProductClassMultiplier values or sensitivities for {target_pc:?}"
                         )));
                     }
                 } else {
@@ -1544,12 +1800,9 @@ fn prepare_crif<T: Real>(
                 check_non_neg("AddOnNotionalFactor", rec.amount)?;
                 let qual_key = rec.qualifier.trim().to_string();
                 if let Some(&existing) = notional_factors.get(&qual_key) {
-                    let tol = 1e-12 * (1.0 + existing.val().abs());
-                    if (existing.val() - rec.amount.val()).abs() > tol {
+                    if !same_parameter(existing, rec.amount) {
                         return Err(CrifSimmError::InvalidRecord(format!(
-                            "conflicting AddOnNotionalFactor values for '{qual_key}': {} vs {}",
-                            existing.val(),
-                            rec.amount.val()
+                            "conflicting AddOnNotionalFactor values or sensitivities for '{qual_key}'"
                         )));
                     }
                 } else {
@@ -1558,27 +1811,27 @@ fn prepare_crif<T: Real>(
             }
             CrifRiskType::Notional => {
                 let fx = lookup_fx_to_calc(&rec.amount_ccy, &calc_upper, fx_to_calc_ccy)?;
-                add_sum(
-                    &mut notionals,
-                    rec.qualifier.trim().to_string(),
-                    abs_ad(rec.amount) * fx,
-                );
+                notionals
+                    .entry(rec.qualifier.trim().to_string())
+                    .or_default()
+                    .add(abs_ad(rec.amount) * fx);
             }
             CrifRiskType::AddOnFixedAmount => {
                 check_non_neg("AddOnFixedAmount", rec.amount)?;
                 let fx = lookup_fx_to_calc(&rec.amount_ccy, &calc_upper, fx_to_calc_ccy)?;
-                fixed_addon += rec.amount * fx;
+                fixed_addon.add(rec.amount * fx);
             }
             rt => {
                 has_sensitivity = true;
                 let fx = lookup_fx_to_calc(&rec.amount_ccy, &calc_upper, fx_to_calc_ccy)?;
                 let qual = match rt {
-                    CrifRiskType::IRCurve
-                    | CrifRiskType::XCcyBasis
-                    | CrifRiskType::Inflation
-                    | CrifRiskType::IRVol
-                    | CrifRiskType::InflationVol
-                    | CrifRiskType::FX => normalize_simm_ccy(&rec.qualifier),
+                    rt if rt.has_currency_qualifier() => normalized_simm_code(&rec.qualifier)
+                        .ok_or_else(|| {
+                            CrifSimmError::InvalidRecord(format!(
+                                "{rt:?} qualifier '{}' must be a 3-letter currency code",
+                                rec.qualifier
+                            ))
+                        })?,
                     CrifRiskType::FXVol => {
                         let (c1, c2) = parse_fx_pair(&rec.qualifier)?;
                         format!("{c1}{c2}")
@@ -1589,28 +1842,8 @@ fn prepare_crif<T: Real>(
                     CrifRiskType::IRCurve => {
                         (ir_volatility_bucket_idx(&qual, &rec.bucket)? + 1).to_string()
                     }
-                    CrifRiskType::XCcyBasis
-                    | CrifRiskType::Inflation
-                    | CrifRiskType::IRVol
-                    | CrifRiskType::InflationVol
-                    | CrifRiskType::FX
-                    | CrifRiskType::FXVol
-                    | CrifRiskType::BaseCorr => String::new(),
-                    _ => normalize_bucket(&rec.bucket),
+                    _ => canonical_bucket(rt, &rec.bucket)?,
                 };
-                let has_label1 = matches!(
-                    rt,
-                    CrifRiskType::IRCurve
-                        | CrifRiskType::IRVol
-                        | CrifRiskType::InflationVol
-                        | CrifRiskType::CreditQ
-                        | CrifRiskType::CreditVol
-                        | CrifRiskType::CreditNonQ
-                        | CrifRiskType::CreditVolNonQ
-                        | CrifRiskType::EquityVol
-                        | CrifRiskType::CommodityVol
-                        | CrifRiskType::FXVol
-                );
                 let has_label2 = matches!(
                     rt,
                     CrifRiskType::IRCurve
@@ -1618,26 +1851,24 @@ fn prepare_crif<T: Real>(
                         | CrifRiskType::CreditNonQ
                         | CrifRiskType::CreditVolNonQ
                 );
+                let label1 = canonical_tenor(rt, &rec.label1)?;
                 let key = AggKey {
                     risk_type: rt,
                     bucket,
                     qualifier: qual,
-                    label1: if has_label1 {
-                        rec.label1.trim().to_ascii_lowercase()
-                    } else {
-                        String::new()
-                    },
+                    label1,
                     label2: if has_label2 {
                         rec.label2.trim().to_ascii_lowercase()
                     } else {
                         String::new()
                     },
                 };
-                add_sum(
-                    agg_by_pc.entry(rec.product_class).or_default(),
-                    key,
-                    rec.amount * fx,
-                );
+                agg_by_pc
+                    .entry(rec.product_class)
+                    .or_default()
+                    .entry(key)
+                    .or_default()
+                    .add(rec.amount * fx);
             }
         }
     }
@@ -1652,7 +1883,11 @@ fn prepare_crif<T: Real>(
         BTreeMap::new();
     for (pc, map) in agg_by_pc {
         let rt_map = by_pc.entry(pc).or_default();
-        for (k, amount) in map {
+        for (k, net) in map {
+            let amount = net.value();
+            if !amount.all_lanes_finite() {
+                return Err(CrifSimmError::NonFiniteInput("net CRIF sensitivity".into()));
+            }
             rt_map.entry(k.risk_type).or_default().push(NetEntry {
                 bucket: k.bucket,
                 qualifier: k.qualifier,
@@ -1669,8 +1904,8 @@ fn prepare_crif<T: Real>(
         by_pc,
         pc_multipliers,
         notional_factors,
-        notionals,
-        fixed_addon,
+        notionals: charge_totals(notionals)?,
+        fixed_addon: fixed_addon.uncompensated_value(),
     })
 }
 
@@ -1710,8 +1945,8 @@ fn evaluate_prepared_side<T: Real>(
 ) -> Result<CrifSimmSideReport<T>, CrifSimmError> {
     let params = params_for(version);
     let mut product_classes = BTreeMap::new();
-    let mut simm_base_total = T::zero();
-    let mut pcm_addon = T::zero();
+    let mut simm_base_total = OrderedRiskSum::default();
+    let mut pcm_addon = OrderedRiskSum::default();
 
     for (&pc, rt_map) in &prepared.by_pc {
         let ir = CrifSimmRiskClassBreakdown::from_components(
@@ -1736,7 +1971,22 @@ fn evaluate_prepared_side<T: Real>(
             commodity.total,
             fx.total,
         ];
-        let base_margin = aggregate_6_risk_classes(&class_totals, &params.psi);
+        let mut active = class_totals
+            .iter()
+            .copied()
+            .filter(|x| x.val() != 0. || x.has_nonzero_derivative_lanes());
+        let base_margin = if let Some(only) = active.next()
+            && only.val() != 0.
+            && active.next().is_none()
+        {
+            abs_ad(only)
+        } else {
+            simm_norm(
+                6,
+                |i| (class_totals[i], class_totals[i]),
+                |i, j, a, b| Ok(T::from_f64(2. * params.psi[i][j]) * a * b),
+            )?
+        };
         let multiplier = prepared
             .pc_multipliers
             .get(&pc)
@@ -1744,8 +1994,8 @@ fn evaluate_prepared_side<T: Real>(
             .unwrap_or_else(T::one);
         let scaled_margin = base_margin * multiplier;
 
-        simm_base_total += base_margin;
-        pcm_addon += (multiplier - T::one()) * base_margin;
+        simm_base_total.add(base_margin);
+        pcm_addon.add((multiplier - T::one()) * base_margin);
 
         product_classes.insert(
             pc,
@@ -1766,15 +2016,34 @@ fn evaluate_prepared_side<T: Real>(
 
     // Per ISDA SIMM / ORE `simmcalculator.cpp`, CRIF `AddOnNotionalFactor` is specified
     // in percentage points (e.g. `2.0` -> 2%), so the add-on is `|Notional| * (factor / 100.0)`.
-    let mut notional_factor_addon = T::zero();
+    let mut notional_factor_addon = OrderedRiskSum::default();
     for (qual, &factor) in &prepared.notional_factors {
         if let Some(&notional) = prepared.notionals.get(qual) {
-            notional_factor_addon += notional * factor * T::from_f64(0.01);
+            let pct = T::from_f64(0.01);
+            notional_factor_addon.add(if (notional.val() * factor.val()).is_finite() {
+                notional * factor * pct
+            } else {
+                notional * (factor * pct)
+            });
         }
     }
 
-    let total_im = simm_base_total + pcm_addon + notional_factor_addon + prepared.fixed_addon;
-    if !total_im.all_lanes_finite() {
+    // A multiplier below one offsets part or all of a product class. Sum
+    // charges directly to retain smaller classes and their sensitivities.
+    let simm_base_total = simm_base_total.uncompensated_value();
+    let pcm_addon = pcm_addon.uncompensated_value();
+    let notional_factor_addon = notional_factor_addon.uncompensated_value();
+    let scaled_total = if product_classes.values().any(|pc| pc.multiplier.val() < 1.) {
+        net_sensitivities(product_classes.values().map(|pc| pc.scaled_margin))
+    } else {
+        simm_base_total + pcm_addon
+    };
+    let total_im =
+        net_sensitivities([scaled_total, notional_factor_addon, prepared.fixed_addon].into_iter());
+    if !total_im.all_lanes_finite()
+        || !simm_base_total.all_lanes_finite()
+        || !pcm_addon.all_lanes_finite()
+    {
         return Err(CrifSimmError::NonFiniteInput(
             "SIMM total initial margin".to_string(),
         ));
@@ -1791,7 +2060,7 @@ fn evaluate_prepared_side<T: Real>(
     })
 }
 
-/// Evaluates ISDA SIMM (`v2.6`, `v2.7`, or `v2.8`) over a CRIF portfolio for both
+/// Evaluates ISDA SIMM (`v2.6`, `v2.7`, or `v2.8`) for one legal netting set on both
 /// `Call` (Collect) and `Post` sides in `calc_ccy`.
 ///
 /// - `fx_to_calc_ccy` maps ISO currency codes to spot rates converting 1 unit of that
@@ -1822,7 +2091,7 @@ pub fn try_evaluate_crif_simm_portfolio<T: Real>(
     })
 }
 
-/// Evaluates a single ISDA SIMM margin side (`Call` or `Post`).
+/// Evaluates a single ISDA SIMM margin side (`Call` or `Post`) for one legal netting set.
 pub fn try_evaluate_crif_simm_side<T: Real>(
     records: &[CrifRecord<T>],
     version: SimmVersion,
@@ -1853,6 +2122,7 @@ pub enum ImScheduleAssetClass {
 
 impl ImScheduleAssetClass {
     /// Returns the BCBS-IOSCO supervisory gross initial-margin factor for `maturity_years`.
+    /// As in ORE, rates and credit use the higher band at exactly 2 and 5 years.
     pub fn supervisory_rate(self, maturity_years: f64) -> f64 {
         match self {
             Self::Rates if maturity_years < 2.0 => 0.01,
@@ -1923,18 +2193,20 @@ fn evaluate_schedule_side<T: Real>(
     gross_margin: T,
     side: SimmSide,
 ) -> ImScheduleSideReport<T> {
-    let mut grc = T::zero();
-    let mut net_pv = T::zero();
+    let mut grc = OrderedRiskSum::default();
+    let mut net_pv = OrderedRiskSum::default();
     for tr in trades {
         let signed_pv = match side {
             SimmSide::Call => tr.present_value,
             SimmSide::Post => -tr.present_value,
         };
         if signed_pv.val() > 0.0 {
-            grc += signed_pv;
+            grc.add(signed_pv);
         }
-        net_pv += signed_pv;
+        net_pv.add(signed_pv);
     }
+    let grc = grc.value();
+    let net_pv = net_pv.value();
     let nrc = if net_pv.val() > 0.0 {
         net_pv
     } else {
@@ -1966,13 +2238,14 @@ fn evaluate_schedule_side<T: Real>(
 /// Evaluates the BCBS-IOSCO standardized IM Schedule for a netting set of trades:
 /// $$\mathrm{IM}_{\text{sched}} = \mathrm{GrossMargin} \cdot (0.4 + 0.6\,\mathrm{NGR}),$$
 /// where $\mathrm{NGR} = \mathrm{NRC} / \mathrm{GRC}$ clamped to $[0, 1]$ and
-/// $\mathrm{NGR} = 1$ when $\mathrm{GRC} = 0$.
+/// $\mathrm{NGR} = 1$ when $\mathrm{GRC} = 0$. This is the general ORE
+/// convention. No jurisdiction-specific zero-GRC override is applied.
 pub fn try_evaluate_im_schedule<T: Real>(
     trades: &[ImScheduleTrade<T>],
 ) -> Result<ImScheduleReport<T>, CrifSimmError> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        let mut gross_margin = T::zero();
-        let mut asset_class_gross_margins: BTreeMap<ImScheduleAssetClass, T> = BTreeMap::new();
+        let mut gross_margin = OrderedRiskSum::default();
+        let mut asset_class_gross_margins: BTreeMap<_, OrderedRiskSum<T>> = BTreeMap::new();
 
         for tr in trades {
             let invalid = |msg: &str| {
@@ -1988,13 +2261,27 @@ pub fn try_evaluate_im_schedule<T: Real>(
                 return Err(invalid("maturity_years must be finite and non-negative"));
             }
             let gm = tr.notional * T::from_f64(tr.asset_class.supervisory_rate(tr.maturity_years));
-            gross_margin += gm;
-            add_sum(&mut asset_class_gross_margins, tr.asset_class, gm);
+            gross_margin.add(gm);
+            asset_class_gross_margins
+                .entry(tr.asset_class)
+                .or_default()
+                .add(gm);
         }
 
+        let gross_margin = gross_margin.uncompensated_value();
         let call = evaluate_schedule_side(trades, gross_margin, SimmSide::Call);
         let post = evaluate_schedule_side(trades, gross_margin, SimmSide::Post);
-        if !call.schedule_im.all_lanes_finite() || !post.schedule_im.all_lanes_finite() {
+        if [call, post].iter().any(|side| {
+            ![
+                side.gross_margin,
+                side.gross_replacement_cost,
+                side.net_replacement_cost,
+                side.ngr,
+                side.schedule_im,
+            ]
+            .iter()
+            .all(Real::all_lanes_finite)
+        }) {
             return Err(CrifSimmError::NonFiniteInput(
                 "IM schedule output".to_string(),
             ));
@@ -2002,7 +2289,7 @@ pub fn try_evaluate_im_schedule<T: Real>(
 
         Ok(ImScheduleReport {
             gross_margin,
-            asset_class_gross_margins,
+            asset_class_gross_margins: charge_totals(asset_class_gross_margins)?,
             gross_replacement_cost: call.gross_replacement_cost,
             net_replacement_cost: call.net_replacement_cost,
             ngr: call.ngr,

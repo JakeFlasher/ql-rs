@@ -23,6 +23,48 @@ fn schedule(ds: &[Date], cal: &Arc<BitsetCalendar>) -> Schedule {
     }
 }
 #[test]
+fn invalid_daily_spread_after_forecasting_restores_the_tape() {
+    use ql_ad::TapeScope;
+    let _guard = TapeScope::guard();
+    let date = d(2024, 6, 3);
+    let index = Arc::new(RateIndex::estr());
+    let calendar = Arc::new(BitsetCalendar::target());
+    let bond = DatedFloatingRateBond::from_overnight_schedule(
+        None,
+        &schedule(&[date, date.add_days(1)], &calendar),
+        Period::Days(1),
+        index.clone(),
+        DayCounter::Act360,
+        &[100.],
+        &[1.],
+        &[-500.],
+        OvernightConvention {
+            daily_spread: true,
+            ..Default::default()
+        },
+        FloatingBondPayments::par(&calendar, B::Following),
+    )
+    .unwrap();
+    let rate = TapeScope::with_active(|t| t.input(0.04));
+    let curve = FlatForwardCurve::new(date, rate);
+    let market = IndexMarket {
+        as_of: date,
+        history: &IndexFixings::empty(&index),
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        bond.income_source(&market).cash_at(0),
+        Err(DatedFloatingBondError::Overnight(
+            OvernightCouponError::InvalidGrowth
+        ))
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
 fn amortizing_note_handles_are_stable_across_cash_dates_and_separate_bond_forward_risk() {
     let cal = Arc::new(BitsetCalendar::target());
     let i = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());

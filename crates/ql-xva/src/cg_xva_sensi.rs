@@ -11,9 +11,10 @@ pub(crate) use crate::cam_amc_cube::time_tol;
 use crate::cam_amc_cube::{
     BermudanSettlement, CamAmcBasisKind, CamAmcBermudanSwaption, CamAmcCubeError,
     CamConstNotionalXccyFixedFloat, CamFxForward, CamFxResetSwap, CamPathGenerator, CamVanillaSwap,
-    CamZeroCouponInflationSwap, XccyLegKind, dense_cholesky_factor, dense_cholesky_solve_f64_lower,
-    eval_poly_1d, fx_spot_for_ccy, generate_multi_indices, nearest_time_index, scramble_seed_u32,
-    validate_bermudan_schedule, validate_schedule,
+    CamZeroCouponInflationSwap, XccyLegKind, cholesky_with_ridge_ladder, deflated_intrinsic,
+    dense_cholesky_solve, dense_cholesky_solve_f64_lower, eval_poly_1d, fx_spot_for_ccy,
+    generate_multi_indices, nearest_time_index, same_sim_time, scramble_seed_u32,
+    standardized_feature_moments, validate_bermudan_schedule, validate_schedule,
 };
 use crate::cg_xva_checkpoint::{
     CgXvaCheckpointedSensitivityReport, CgXvaParPullback,
@@ -33,6 +34,7 @@ use crate::cg_xva_extensions::{
 };
 use crate::cg_xva_simd_aad::try_compute_cg_xva_simd_aad_greeks_with_extensions;
 use crate::cube::{CubeError, path_buffer};
+use crate::metrics::{ExposureSum, sum_three};
 use ql_ad::{AdjointResult, CONST_IDX, Dual, Real, TapeScope, TapeVar};
 use ql_curves::{YieldTermStructure, ZeroCurve};
 use ql_mc::{MAX_SOBOL_DIMENSION, PhiloxRng, QuantLibBurleySobol};
@@ -43,7 +45,7 @@ pub(crate) const Q_99: f64 = 2.326_347_874_040_840_8;
 const MAX_REGRESSION_DEGREE: usize = 8;
 
 #[inline]
-pub(crate) fn safe_pos_sqrt<T: Real>(x: T) -> T {
+fn safe_pos_sqrt<T: Real>(x: T) -> T {
     if x.val() > 0.0 { x.sqrt() } else { T::zero() }
 }
 
@@ -101,27 +103,63 @@ impl<T: Real> CgXvaHazardCurveSpec<T> {
         if !t.is_finite() || t <= 0.0 || len == 0 {
             return T::one();
         }
-        let mut cum = T::zero();
-        let mut prev = 0.0;
-        let last_idx = len - 1;
-        for (j, (&pillar, &rate)) in self
-            .pillar_times
-            .iter()
-            .zip(&self.hazard_rates)
-            .take(len)
-            .enumerate()
-        {
-            let upper = if j == last_idx { t } else { t.min(pillar) };
-            if upper > prev {
-                cum += rate * T::from_f64(upper - prev);
-            }
-            prev = pillar;
-            if t <= pillar {
-                break;
-            }
-        }
-        (-cum).exp()
+        (-self.integrated_hazard(0., t)).exp()
     }
+
+    pub(crate) fn integrated_hazard(&self, start: f64, end: f64) -> T {
+        integrate_hazard(
+            &self.pillar_times,
+            &self.hazard_rates,
+            start,
+            end,
+            T::zero(),
+        )
+    }
+
+    pub(crate) fn interval_default_mass(&self, start: f64, end: f64, survival: T) -> T {
+        crate::metrics::default_mass(survival, self.integrated_hazard(start, end))
+    }
+}
+
+pub(crate) fn integrate_hazard<T>(
+    times: &[f64],
+    rates: &[T],
+    start: f64,
+    end: f64,
+    mut total: T,
+) -> T
+where
+    T: Copy + std::ops::AddAssign + std::ops::Mul<f64, Output = T>,
+{
+    let last = times.len().min(rates.len());
+    let mut prev = start;
+    for (j, (&pillar, &rate)) in times.iter().zip(rates).enumerate() {
+        let upper = if j + 1 == last { end } else { end.min(pillar) };
+        if upper > prev {
+            total += rate * (upper - prev);
+            prev = upper;
+        }
+        if end <= pillar {
+            break;
+        }
+    }
+    total
+}
+
+// For signed Gaussian credit, anchor the difference at the larger survival
+// weight. The log ratio avoids cancellation and expm1 never overflows.
+#[inline]
+pub(crate) fn signed_default_mass<T>(
+    start: T,
+    end: T,
+    log_ratio: T,
+    exp_m1: impl Fn(T) -> T,
+    select: impl Fn(T, T, T) -> T,
+) -> T
+where
+    T: Copy + std::ops::Neg<Output = T> + std::ops::Mul<Output = T>,
+{
+    select(log_ratio, -start, end) * exp_m1(select(log_ratio, -log_ratio, log_ratio))
 }
 
 /// Complete multi-currency market, credit, and funding inputs for [`CgXvaEngine`].
@@ -163,6 +201,9 @@ pub struct CgXvaMarketInputs<T: Real = f64> {
 /// Fits LSMC continuation regressions and optimal exercise decisions in Pass 1 (`f64`),
 /// then evaluates frozen-policy continuation/exercise sensitivities in Pass 2 (`TapeVar`)
 /// via the Danskin envelope theorem and symmetric ridge-projection adjoints.
+/// Fitting uses the valuation sample. Small samples relative to the basis size
+/// can bias exercise values upward. For independent training and valuation
+/// paths use [`crate::CrossAssetAmcCubeEngine`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct CamBermudanSwaption {
     pub ccy_idx: usize,
@@ -258,13 +299,55 @@ pub enum CgXvaTradeSpec {
     Cds(CamSingleNameCds<f64>),
 }
 
+pub(crate) use crate::cube::OffsetPairs;
+impl OffsetPairs {
+    pub(crate) fn new(trades: &[CgXvaTradeSpec]) -> Self {
+        use CgXvaTradeSpec::*;
+        Self::find(trades, |t| {
+            if matches!(t, BermudanSwaption(_)) {
+                return None;
+            }
+            let mut terms = t.clone();
+            let (size, direction, tag) = match &mut terms {
+                VanillaSwap(s) => {
+                    if s.notional < 0. {
+                        s.notional = -s.notional;
+                        s.is_payer = !s.is_payer;
+                    }
+                    (s.notional, &mut s.is_payer, s.fixed_rate)
+                }
+                FxForward(f) => (
+                    f.foreign_notional,
+                    &mut f.receive_foreign,
+                    f.domestic_notional,
+                ),
+                ConstNotionalXccy(x) => (
+                    x.foreign_notional,
+                    &mut x.receive_foreign_leg,
+                    x.domestic_notional,
+                ),
+                FxOption(o) => (o.foreign_notional, &mut o.is_long, o.strike),
+                MtmResetXccy(x) => (x.foreign_notional, &mut x.receive_foreign_leg, x.start_time),
+                Zciis(z) => (z.notional, &mut z.receive_inflation, z.fixed_rate),
+                Cds(c) => (c.notional, &mut c.buy_protection, c.spread),
+                // Payer and receiver swaptions are different options.
+                BermudanSwaption(_) => unreachable!(),
+            };
+            let sign = std::mem::take(direction);
+            Some((terms, size, tag, sign))
+        })
+    }
+}
+
 /// Dynamic Initial Margin (DIM) estimation mode for MVA in [`CgXvaEngine`].
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum MvaDimMode {
-    /// Unconditional cross-sectional MPOR Gaussian scaling of clean P&L increments.
+    /// Gaussian 99% quantile times the cross-sectional population standard
+    /// deviation of domestic clean P&L, scaled by sqrt(MPOR / step length).
+    /// Both modes include intervening cashflows and subtract the sample mean.
     #[default]
     UnconditionalGaussian,
-    /// Pathwise conditional regression-DIM: regresses squared clean P&L increments
+    /// Pathwise conditional regression-DIM: regresses squared centered clean P&L increments
     /// onto a standardized polynomial state basis $\phi(X_{t_m})$ in Pass 1 and
     /// propagates exact conditional-variance and basis-state adjoints in Pass 2.
     ConditionalRegression {
@@ -350,6 +433,58 @@ pub struct CgXvaValuation<T: Real = f64> {
     pub fba: T,
     pub mva: T,
     pub total_xva: T,
+}
+
+impl<T: Real> CgXvaValuation<T> {
+    pub(crate) fn checked(self) -> Result<Self, CamAmcCubeError> {
+        let scalars = [
+            self.t0_mtm,
+            self.cva,
+            self.dva,
+            self.fca,
+            self.fba,
+            self.mva,
+            self.total_xva,
+        ];
+        if scalars
+            .iter()
+            .chain(&self.discounted_epe)
+            .chain(&self.discounted_ene)
+            .chain(&self.dynamic_im_profile)
+            .any(|x| !x.all_lanes_finite())
+        {
+            return Err(CamAmcCubeError::NonFiniteValue(
+                "CG XVA valuation produced non-finite values".into(),
+            ));
+        }
+        Ok(self)
+    }
+}
+
+pub(crate) fn accumulate_discounted_exposure<T: Real>(
+    sums: &mut [ExposureSum<T>; 2],
+    v: T,
+    dv: T,
+    n0: T,
+    threshold: Option<T>,
+) -> Result<(), CamAmcCubeError> {
+    if !v.all_lanes_finite() || !dv.all_lanes_finite() || !n0.all_lanes_finite() || n0.val() <= 0.0
+    {
+        return Err(CamAmcCubeError::NonFiniteValue(
+            "CG XVA path has an invalid mark, P&L or numeraire".into(),
+        ));
+    }
+    let exposure = match threshold {
+        Some(h) if v.val() > h.val() => h,
+        Some(h) if v.val() < -h.val() => -h,
+        _ => v,
+    };
+    if exposure.val() > 0.0 {
+        sums[0].push(exposure / n0);
+    } else if exposure.val() < 0.0 {
+        sums[1].push(-(exposure / n0));
+    }
+    Ok(())
 }
 
 /// Reverse-mode AAD partial derivatives of one scalar XVA metric (`cva` or `total_xva`)
@@ -790,7 +925,19 @@ pub(crate) fn validate_cg_inputs_ext<T: Real>(
     Ok(())
 }
 
-pub(crate) fn build_sim_grid(trades: &[CgXvaTradeSpec], exposure_times: &[f64]) -> Vec<f64> {
+pub(crate) fn build_sim_grid(
+    trades: &[CgXvaTradeSpec],
+    exposure_times: &[f64],
+    extra: impl IntoIterator<Item = f64>,
+) -> Vec<f64> {
+    let mut times = raw_sim_times(trades, exposure_times);
+    times.extend(extra);
+    times.sort_by(f64::total_cmp);
+    times.dedup_by(|a, b| same_sim_time(*a, *b));
+    times
+}
+
+pub(crate) fn raw_sim_times(trades: &[CgXvaTradeSpec], exposure_times: &[f64]) -> Vec<f64> {
     let max_exp = exposure_times.last().copied().unwrap_or(0.0);
     let mut times = Vec::with_capacity(exposure_times.len() + 16);
     times.push(0.0);
@@ -874,8 +1021,6 @@ pub(crate) fn build_sim_grid(trades: &[CgXvaTradeSpec], exposure_times: &[f64]) 
             }
         }
     }
-    times.sort_by(f64::total_cmp);
-    times.dedup_by(|a, b| (*a - *b).abs() <= time_tol(a.abs().max(b.abs())));
     times
 }
 
@@ -949,76 +1094,7 @@ fn pregenerate_normal_draws(
 // Analytical Trade Pricing on CAM States under Q^{N_0}
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn eval_floating_leg_unit_pv<T: Real>(
-    cam: &CrossAssetModel<T>,
-    curves: &[ZeroCurve<T>],
-    ccy_idx: usize,
-    start_time: f64,
-    payment_times: &[f64],
-    accruals: &[f64],
-    spread: f64,
-    t_m: f64,
-    z_now: T,
-    mut z_at_reset: impl FnMut(f64) -> Option<T>,
-) -> T {
-    let Some(first_idx) = payment_times.iter().position(|&tp| tp > t_m + time_tol(tp)) else {
-        return T::zero();
-    };
-    let s_first = if first_idx == 0 {
-        start_time
-    } else {
-        payment_times[first_idx - 1]
-    };
-    let t_first = payment_times[first_idx];
-    let Some(&t_last) = payment_times.last() else {
-        return T::zero();
-    };
-    let ir = &cam.ir[ccy_idx];
-    let curve = &curves[ccy_idx];
-
-    let p_last = ir.discount_bond(curve, t_m, t_last, z_now);
-    let head = if s_first >= t_m - time_tol(t_m) {
-        ir.discount_bond(curve, t_m, s_first.max(t_m), z_now)
-    } else {
-        let z_reset = z_at_reset(s_first).unwrap_or(z_now);
-        let p_reset = ir.discount_bond(curve, s_first, t_first, z_reset);
-        ir.discount_bond(curve, t_m, t_first, z_now) / p_reset
-    };
-
-    let mut pv = head - p_last;
-    if spread != 0.0 {
-        let mut spread_pv = T::zero();
-        for j in first_idx..payment_times.len() {
-            let p_j = ir.discount_bond(curve, t_m, payment_times[j], z_now);
-            spread_pv += T::from_f64(accruals[j]) * p_j;
-        }
-        pv += T::from_f64(spread) * spread_pv;
-    }
-    pv
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_fixed_leg_unit_pv<T: Real>(
-    cam: &CrossAssetModel<T>,
-    curves: &[ZeroCurve<T>],
-    ccy_idx: usize,
-    payment_times: &[f64],
-    accruals: &[f64],
-    fixed_rate: f64,
-    t_m: f64,
-    z_now: T,
-) -> T {
-    let ir = &cam.ir[ccy_idx];
-    let curve = &curves[ccy_idx];
-    let mut fixed_pv = T::zero();
-    for (&tp, &tau) in payment_times.iter().zip(accruals) {
-        if tp > t_m + time_tol(tp) {
-            fixed_pv += T::from_f64(tau) * ir.discount_bond(curve, t_m, tp, z_now);
-        }
-    }
-    T::from_f64(fixed_rate) * fixed_pv
-}
+use crate::cam_amc_cube::{FloatingCurve, eval_fixed_leg_unit_pv, eval_floating_leg_unit_pv};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_xccy_leg_pv<T: Real>(
@@ -1046,23 +1122,21 @@ pub(crate) fn eval_xccy_leg_pv<T: Real>(
     let curve = &curves[ccy_idx];
     let mut unit_pv = match leg {
         XccyLegKind::Fixed { rate } => eval_fixed_leg_unit_pv(
-            cam,
-            curves,
-            ccy_idx,
+            &cam.ir[ccy_idx],
+            &curves[ccy_idx],
             payment_times,
             accruals,
-            rate,
+            T::from_f64(rate),
             t_m,
             z_now,
         ),
         XccyLegKind::Floating { spread } => eval_floating_leg_unit_pv(
-            cam,
-            curves,
-            ccy_idx,
+            &cam.ir[ccy_idx],
+            &curves[ccy_idx],
             start_time,
             payment_times,
             accruals,
-            spread,
+            T::from_f64(spread),
             t_m,
             z_now,
             z_at_reset,
@@ -1093,24 +1167,22 @@ pub(crate) fn eval_vanilla_swap_at<T: Real>(
     }
     let z_c = state[cam.ir_state_idx(s.ccy_idx)];
     let float_pv = eval_floating_leg_unit_pv(
-        cam,
-        curves,
-        s.ccy_idx,
+        &cam.ir[s.ccy_idx],
+        &curves[s.ccy_idx],
         s.start_time,
         &s.payment_times,
         &s.accruals,
-        0.0,
+        T::zero(),
         t_m,
         z_c,
         |ts| z_at_reset(s.ccy_idx, ts),
     );
     let fixed_pv = eval_fixed_leg_unit_pv(
-        cam,
-        curves,
-        s.ccy_idx,
+        &cam.ir[s.ccy_idx],
+        &curves[s.ccy_idx],
         &s.payment_times,
         &s.accruals,
-        s.fixed_rate,
+        T::from_f64(s.fixed_rate),
         t_m,
         z_c,
     );
@@ -1220,8 +1292,7 @@ pub(crate) fn eval_trade_at_ext<T: Real>(
         (
             CgXvaTradeSpec::Cds(c),
             TradePrecompEntry::Cds {
-                s0_start,
-                s0_pay,
+                hazards,
                 dv_s_per_eval,
                 dv_s_at_start,
                 dv_t_mid_per_eval,
@@ -1232,8 +1303,7 @@ pub(crate) fn eval_trade_at_ext<T: Real>(
             cam,
             curves,
             c,
-            s0_start,
-            s0_pay,
+            hazards,
             &dv_s_per_eval[eval_idx],
             dv_s_at_start,
             &dv_t_mid_per_eval[eval_idx],
@@ -1247,13 +1317,77 @@ pub(crate) fn eval_trade_at_ext<T: Real>(
     }
 }
 
-/// Returns true iff payment/settlement time `tp` falls inside the half-open interval `(t_lo, t_hi]`.
-#[inline]
-pub(crate) fn time_in_interval(tp: f64, t_lo: f64, t_hi: f64) -> bool {
-    if t_hi <= t_lo + time_tol(t_hi.max(t_lo)) {
-        return false;
+/// Payments during (start, end], optionally restricted to the exposure date.
+/// Keep the previous endpoint even for zero lag so no payment can enter two rows.
+#[derive(Clone, Copy)]
+pub(crate) struct CashflowWindow {
+    start: f64,
+    pub(crate) end: f64,
+    date_only: bool,
+}
+
+impl CashflowWindow {
+    pub(crate) fn new(start: f64, end: f64) -> Self {
+        Self {
+            start,
+            end,
+            date_only: false,
+        }
     }
-    tp > t_lo + time_tol(tp.max(t_lo)) && tp <= t_hi + time_tol(tp.max(t_hi))
+
+    pub(crate) fn on_date(self) -> Self {
+        Self {
+            date_only: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn after(self, exercise: f64) -> Self {
+        Self {
+            start: self.start.max(exercise),
+            ..self
+        }
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.end <= self.start + time_tol(self.end.max(self.start))
+    }
+
+    pub(crate) fn contains(self, payment: f64) -> bool {
+        !self.is_empty()
+            && payment > self.start + time_tol(payment.max(self.start))
+            && payment <= self.end + time_tol(payment.max(self.end))
+            && (!self.date_only || same_sim_time(payment, self.end))
+    }
+
+    pub(crate) fn needs_carry(self, payment: f64) -> bool {
+        payment < self.end - time_tol(self.end)
+    }
+}
+
+// Keep ordinary path arithmetic except where two large legs mask a settlement.
+pub(crate) fn clean_pnl<T: Real>(mark: T, cash: T, previous: T) -> T {
+    let change = (mark.val() + cash.val()) - previous.val();
+    if !change.is_finite()
+        || (change.abs() <= 1e-8 * previous.val().abs()
+            && (cash.val() != 0. || cash.has_nonzero_derivative_lanes()))
+    {
+        sum_three(mark, cash, -previous)
+    } else {
+        mark + cash - previous
+    }
+}
+
+pub(crate) fn closeout_exposure<T: Real>(mark: T, collateral: T, unpaid: T) -> T {
+    let net = (mark.val() - collateral.val()) + unpaid.val();
+    if !net.is_finite()
+        || (net.abs() <= 1e-8 * unpaid.val().abs()
+            && (unpaid.val() != 0. || unpaid.has_nonzero_derivative_lanes()))
+    {
+        sum_three(mark, -collateral, unpaid)
+    } else {
+        mark - collateral + unpaid
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1261,8 +1395,7 @@ pub(crate) fn eval_vanilla_swap_cashflows_in_interval<T: Real>(
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
     s: &CamVanillaSwap<f64>,
-    t_lo: f64,
-    t_hi: f64,
+    window: CashflowWindow,
     sim_grid: &[f64],
     states: &[T],
     state_stride: usize,
@@ -1270,7 +1403,7 @@ pub(crate) fn eval_vanilla_swap_cashflows_in_interval<T: Real>(
     num_stride: usize,
     n0_hi: T,
 ) -> T {
-    if t_hi <= t_lo + time_tol(t_hi.max(t_lo)) {
+    if window.is_empty() {
         return T::zero();
     }
     let dim = cam.state_dim();
@@ -1278,7 +1411,7 @@ pub(crate) fn eval_vanilla_swap_cashflows_in_interval<T: Real>(
     let curve = &curves[s.ccy_idx];
     let mut total = T::zero();
     for (j, (&tp, &tau)) in s.payment_times.iter().zip(&s.accruals).enumerate() {
-        if !time_in_interval(tp, t_lo, t_hi) {
+        if !window.contains(tp) {
             continue;
         }
         let Some(pk) = nearest_time_index(sim_grid, tp) else {
@@ -1293,8 +1426,7 @@ pub(crate) fn eval_vanilla_swap_cashflows_in_interval<T: Real>(
         let z_reset = nearest_time_index(sim_grid, s_j)
             .map(|rk| states[rk * state_stride + cam.ir_state_idx(s.ccy_idx)])
             .unwrap_or_else(|| state_tp[cam.ir_state_idx(s.ccy_idx)]);
-        let p_reset = ir.discount_bond(curve, s_j, tp, z_reset);
-        let cf_float = T::one() / p_reset - T::one();
+        let cf_float = (ir, curve).coupon(s_j, tp, z_reset, T::one()).0;
         let cf_fixed = T::from_f64(s.fixed_rate * tau);
         let cf_ccy = T::from_f64(s.notional)
             * if s.is_payer {
@@ -1303,7 +1435,7 @@ pub(crate) fn eval_vanilla_swap_cashflows_in_interval<T: Real>(
                 cf_fixed - cf_float
             };
         let cf_dom = cf_ccy * fx_spot_for_ccy(cam, state_tp, s.ccy_idx);
-        if tp < t_hi - time_tol(t_hi) {
+        if window.needs_carry(tp) {
             total += cf_dom * (n0_hi / numeraires[pk * num_stride]);
         } else {
             total += cf_dom;
@@ -1324,8 +1456,7 @@ pub(crate) fn eval_xccy_leg_cashflows_in_interval<T: Real>(
     leg: XccyLegKind<f64>,
     exchange_initial: bool,
     exchange_final: bool,
-    t_lo: f64,
-    t_hi: f64,
+    window: CashflowWindow,
     sim_grid: &[f64],
     states: &[T],
     state_stride: usize,
@@ -1340,12 +1471,12 @@ pub(crate) fn eval_xccy_leg_cashflows_in_interval<T: Real>(
     let last_idx = payment_times.len().checked_sub(1);
 
     if exchange_initial
-        && time_in_interval(start_time, t_lo, t_hi)
+        && window.contains(start_time)
         && let Some(pk) = nearest_time_index(sim_grid, start_time)
     {
         let state_tp = &states[pk * state_stride..pk * state_stride + dim];
         let cf_dom = T::from_f64(-notional) * fx_spot_for_ccy(cam, state_tp, ccy_idx);
-        if start_time < t_hi - time_tol(t_hi) {
+        if window.needs_carry(start_time) {
             total += cf_dom * (n0_hi / numeraires[pk * num_stride]);
         } else {
             total += cf_dom;
@@ -1353,7 +1484,7 @@ pub(crate) fn eval_xccy_leg_cashflows_in_interval<T: Real>(
     }
 
     for (j, (&tp, &tau)) in payment_times.iter().zip(accruals).enumerate() {
-        if !time_in_interval(tp, t_lo, t_hi) {
+        if !window.contains(tp) {
             continue;
         }
         let Some(pk) = nearest_time_index(sim_grid, tp) else {
@@ -1371,15 +1502,14 @@ pub(crate) fn eval_xccy_leg_cashflows_in_interval<T: Real>(
                 let z_reset = nearest_time_index(sim_grid, s_j)
                     .map(|rk| states[rk * state_stride + cam.ir_state_idx(ccy_idx)])
                     .unwrap_or_else(|| state_tp[cam.ir_state_idx(ccy_idx)]);
-                let p_reset = ir.discount_bond(curve, s_j, tp, z_reset);
-                (T::one() / p_reset - T::one()) + T::from_f64(spread * tau)
+                (ir, curve).coupon(s_j, tp, z_reset, T::one()).0 + T::from_f64(spread * tau)
             }
         };
         if exchange_final && Some(j) == last_idx {
             unit_cf += T::one();
         }
         let cf_dom = T::from_f64(notional) * unit_cf * fx_spot_for_ccy(cam, state_tp, ccy_idx);
-        if tp < t_hi - time_tol(t_hi) {
+        if window.needs_carry(tp) {
             total += cf_dom * (n0_hi / numeraires[pk * num_stride]);
         } else {
             total += cf_dom;
@@ -1388,16 +1518,14 @@ pub(crate) fn eval_xccy_leg_cashflows_in_interval<T: Real>(
     total
 }
 
-/// Evaluates domestic-currency cashflows paid by `trade` during `(t_lo, t_hi]`,
-/// compounded from each payment time `tp` to `t_hi` under the domestic numeraire $N_0$.
+/// Carries domestic cashflows to the end of the window under the domestic numeraire $N_0$.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
     trade: &CgXvaTradeSpec,
     precomp: &TradePrecompEntry<T>,
-    t_lo: f64,
-    t_hi: f64,
+    window: CashflowWindow,
     sim_grid: &[f64],
     states: &[T],
     state_stride: usize,
@@ -1405,7 +1533,7 @@ pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
     num_stride: usize,
     n0_hi: T,
 ) -> T {
-    if t_hi <= t_lo + time_tol(t_hi.max(t_lo)) {
+    if window.is_empty() {
         return T::zero();
     }
     let dim = cam.state_dim();
@@ -1414,8 +1542,7 @@ pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
             cam,
             curves,
             s,
-            t_lo,
-            t_hi,
+            window,
             sim_grid,
             states,
             state_stride,
@@ -1424,7 +1551,7 @@ pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
             n0_hi,
         ),
         (CgXvaTradeSpec::FxForward(f), _) => {
-            if !time_in_interval(f.maturity, t_lo, t_hi) {
+            if !window.contains(f.maturity) {
                 return T::zero();
             }
             let Some(pk) = nearest_time_index(sim_grid, f.maturity) else {
@@ -1434,7 +1561,7 @@ pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
             let s_fx = fx_spot_for_ccy(cam, state_tp, f.foreign_ccy_idx);
             let raw = T::from_f64(f.foreign_notional) * s_fx - T::from_f64(f.domestic_notional);
             let cf_dom = if f.receive_foreign { raw } else { -raw };
-            if f.maturity < t_hi - time_tol(t_hi) {
+            if window.needs_carry(f.maturity) {
                 cf_dom * (n0_hi / numeraires[pk * num_stride])
             } else {
                 cf_dom
@@ -1452,8 +1579,7 @@ pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
                 x.domestic_leg,
                 x.exchange_initial_notional,
                 x.exchange_final_notional,
-                t_lo,
-                t_hi,
+                window,
                 sim_grid,
                 states,
                 state_stride,
@@ -1472,8 +1598,7 @@ pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
                 x.foreign_leg,
                 x.exchange_initial_notional,
                 x.exchange_final_notional,
-                t_lo,
-                t_hi,
+                window,
                 sim_grid,
                 states,
                 state_stride,
@@ -1487,8 +1612,7 @@ pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
         (CgXvaTradeSpec::FxOption(opt), _) => eval_fx_option_cashflows_in_interval(
             cam,
             opt,
-            t_lo,
-            t_hi,
+            window,
             sim_grid,
             states,
             state_stride,
@@ -1500,8 +1624,7 @@ pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
             cam,
             curves,
             x,
-            t_lo,
-            t_hi,
+            window,
             sim_grid,
             states,
             state_stride,
@@ -1519,8 +1642,7 @@ pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
             z,
             *g0,
             *delta_v_mat,
-            t_lo,
-            t_hi,
+            window,
             sim_grid,
             states,
             state_stride,
@@ -1531,8 +1653,7 @@ pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
         (
             CgXvaTradeSpec::Cds(c),
             TradePrecompEntry::Cds {
-                s0_start,
-                s0_pay,
+                hazards,
                 dv_s_at_start,
                 dv_t_mid_at_mid,
                 dv_t_pay_at_pay,
@@ -1541,13 +1662,11 @@ pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
         ) => eval_cds_cashflows_in_interval(
             cam,
             c,
-            s0_start,
-            s0_pay,
+            hazards,
             dv_s_at_start,
             dv_t_mid_at_mid,
             dv_t_pay_at_pay,
-            t_lo,
-            t_hi,
+            window,
             sim_grid,
             states,
             state_stride,
@@ -1606,24 +1725,61 @@ pub(crate) fn build_curves_and_cam_with_vols<T: Real>(
     Ok((curves, cam))
 }
 
-fn dense_cholesky_solve_generic<T: Real>(lower: &[T], rhs: &[T], n: usize) -> Vec<T> {
-    let mut y = vec![T::zero(); n];
-    for i in 0..n {
-        let mut s = rhs[i];
-        for (j, &yj) in y.iter().enumerate().take(i) {
-            s -= lower[i * n + j] * yj;
-        }
-        y[i] = s / lower[i * n + i];
+pub(crate) fn path_mean<T: Real>(xs: &[T], inv_n: T) -> T {
+    let mut sum = ExposureSum::new();
+    for &x in xs {
+        sum.push(x);
     }
-    let mut beta = vec![T::zero(); n];
-    for i in (0..n).rev() {
-        let mut s = y[i];
-        for (j, &bj) in beta.iter().enumerate().skip(i + 1) {
-            s -= lower[j * n + i] * bj;
-        }
-        beta[i] = s / lower[i * n + i];
+    sum.per_path(inv_n, T::one())
+}
+
+// Center in domestic currency and change units only when the squares
+// would be unsafe. The same scale cancels from the clean P&L pullback.
+fn dim_center<T: Real>(xs: &[T], inv_n: T) -> (T, f64) {
+    let mean = path_mean(xs, inv_n);
+    let peak = xs
+        .iter()
+        .map(|x| (x.val() - mean.val()).abs())
+        .fold(0., f64::max);
+    let scale = if !peak.is_finite() {
+        xs.iter()
+            .map(|x| x.val().abs())
+            .fold(mean.val().abs(), f64::max)
+    } else if crate::saccr::wide_weights(std::iter::once(peak)) {
+        peak
+    } else {
+        1.
+    };
+    (mean, scale)
+}
+
+fn dim_deviation<T: Real>(x: T, mean: T, scale: f64) -> T {
+    if scale == 1. {
+        x - mean
+    } else if (x.val() - mean.val()).is_finite() {
+        (x - mean) / scale
+    } else {
+        x / scale - mean / scale
     }
-    beta
+}
+
+pub(crate) fn center_dim_samples<T: Real>(xs: &mut [T], inv_n: T) -> f64 {
+    let (mean, scale) = dim_center(xs, inv_n);
+    for x in xs {
+        *x = dim_deviation(*x, mean, scale);
+    }
+    scale
+}
+
+pub(crate) fn gaussian_dim<T: Real>(xs: &mut [T], inv_n: T) -> Result<(T, f64), CamAmcCubeError> {
+    let scale = center_dim_samples(xs, inv_n);
+    let variance = xs.iter().fold(T::zero(), |a, &x| a + x * x) * inv_n;
+    if !variance.all_lanes_finite() {
+        return Err(CamAmcCubeError::NonFiniteValue(
+            "Gaussian DIM variance".into(),
+        ));
+    }
+    Ok((safe_pos_sqrt(variance), scale))
 }
 
 /// Evaluates pathwise conditional regression-DIM over generic `T: Real`:
@@ -1658,60 +1814,6 @@ fn eval_conditional_regression_dim_generic<T: Real>(
     Ok((m, d))
 }
 
-fn standardized_feature_moments<T: Real>(
-    n_paths: usize,
-    n_feat: usize,
-    get: impl Fn(usize, usize) -> T,
-) -> (Vec<T>, Vec<T>, Vec<bool>) {
-    let inv_p = T::from_f64(1.0 / n_paths as f64);
-    let mut means = vec![T::zero(); n_feat];
-    for p in 0..n_paths {
-        for (j, slot) in means.iter_mut().enumerate() {
-            *slot += get(p, j);
-        }
-    }
-    for m in &mut means {
-        *m *= inv_p;
-    }
-    let mut vars = vec![T::zero(); n_feat];
-    for p in 0..n_paths {
-        for j in 0..n_feat {
-            let d = get(p, j) - means[j];
-            vars[j] += d * d;
-        }
-    }
-    let mut active = vec![false; n_feat];
-    let mut stds = vec![T::one(); n_feat];
-    for j in 0..n_feat {
-        let v = vars[j] * inv_p;
-        if v.val() > 1e-24 {
-            active[j] = true;
-            stds[j] = v.sqrt();
-        }
-    }
-    (means, stds, active)
-}
-
-fn cholesky_with_ridge_ladder<T: Real>(
-    gram: &[T],
-    nb: usize,
-    ridge_lambda: f64,
-    err_msg: &str,
-) -> Result<Vec<T>, CamAmcCubeError> {
-    let base_ridge = ridge_lambda.max(1e-12);
-    let mut rg = vec![T::zero(); nb * nb];
-    [1.0, 1e2, 1e4, 1e6]
-        .into_iter()
-        .find_map(|r_scale| {
-            rg.copy_from_slice(gram);
-            for i in 1..nb {
-                rg[i * nb + i] += T::from_f64(base_ridge * r_scale);
-            }
-            dense_cholesky_factor(&rg, nb, 1e-18).ok()
-        })
-        .ok_or_else(|| CamAmcCubeError::SingularRegression(err_msg.into()))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn project_trade_disc_im<T: Real>(
     trade_dv: Option<&[Vec<T>]>,
@@ -1732,10 +1834,10 @@ fn project_trade_disc_im<T: Real>(
     let scale_t = T::from_f64(scale);
     dvt.iter()
         .map(|dvi| {
-            let mi = dvi.iter().copied().fold(T::zero(), |a, x| a + x) * inv_p;
+            let (mi, trade_scale) = dim_center(dvi, inv_p);
             let mut rh = vec![T::zero(); nb];
             for p in 0..n_paths {
-                let yi = (dvi[p] - mi) * e_vec[p];
+                let yi = dim_deviation(dvi[p], mi, trade_scale) * e_vec[p];
                 let row = &psi[p * nb..(p + 1) * nb];
                 for b in 0..nb {
                     rh[b] += row[b] * yi;
@@ -1744,7 +1846,7 @@ fn project_trade_disc_im<T: Real>(
             for r in &mut rh {
                 *r *= inv_p;
             }
-            let bi = dense_cholesky_solve_generic(lower, &rh, nb);
+            let bi = dense_cholesky_solve(lower, &rh, nb);
             let mut acc = T::zero();
             for p in 0..n_paths {
                 if hat_v[p].val() > 0.0 {
@@ -1757,9 +1859,75 @@ fn project_trade_disc_im<T: Real>(
                     acc += sw_p * (scale_t * hvi / hat_v[p].sqrt()) / n0_m[p];
                 }
             }
-            acc * inv_p
+            acc * inv_p * trade_scale
         })
         .collect()
+}
+
+struct DimRegression<T> {
+    e_vec: Vec<T>,
+    lower: Vec<T>,
+    beta: Vec<T>,
+    hat_v: Vec<T>,
+    cash_scale: f64,
+}
+
+// The primal fit and the checkpointed reverse use the same centered targets,
+// ridge ladder and variance predictions, including the currency scale.
+fn fit_dim_targets<T: Real>(
+    dv: &[T],
+    psi: &[T],
+    nb: usize,
+    ridge_lambda: f64,
+) -> Result<DimRegression<T>, CamAmcCubeError> {
+    let inv_p = T::from_f64(1. / dv.len() as f64);
+    let mut e_vec = dv.to_vec();
+    let cash_scale = center_dim_samples(&mut e_vec, inv_p);
+    let mut gram = vec![T::zero(); nb * nb];
+    let mut rhs = vec![T::zero(); nb];
+    for (&e, row) in e_vec.iter().zip(psi.chunks_exact(nb)) {
+        let y = e * e;
+        for i in 0..nb {
+            rhs[i] += row[i] * y;
+            for j in 0..=i {
+                gram[i * nb + j] += row[i] * row[j];
+            }
+        }
+    }
+    for i in 0..nb {
+        rhs[i] *= inv_p;
+        for j in 0..=i {
+            let v = gram[i * nb + j] * inv_p;
+            gram[i * nb + j] = v;
+            gram[j * nb + i] = v;
+        }
+    }
+    let lower = cholesky_with_ridge_ladder(&gram, nb, ridge_lambda).ok_or_else(|| {
+        CamAmcCubeError::SingularRegression(
+            "CG-XVA conditional regression-DIM Gram matrix remained non-positive-definite".into(),
+        )
+    })?;
+    let beta = dense_cholesky_solve(&lower, &rhs, nb);
+    let mut hat_v = Vec::with_capacity(dv.len());
+    for row in psi.chunks_exact(nb) {
+        let hv = row
+            .iter()
+            .zip(&beta)
+            .fold(T::zero(), |s, (&x, &b)| s + x * b);
+        if !hv.all_lanes_finite() {
+            return Err(CamAmcCubeError::NonFiniteValue(
+                "conditional DIM variance".into(),
+            ));
+        }
+        hat_v.push(hv);
+    }
+    Ok(DimRegression {
+        e_vec,
+        lower,
+        beta,
+        hat_v,
+        cash_scale,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1777,26 +1945,22 @@ pub(crate) fn eval_conditional_regression_dim_weighted_generic<T: Real>(
     ridge_lambda: f64,
 ) -> Result<(T, T, Vec<T>), CamAmcCubeError> {
     let inv_p = T::from_f64(1.0 / n_paths as f64);
-    let mean_dv = dv_buf.iter().copied().fold(T::zero(), |a, x| a + x) * inv_p;
-    let e_vec: Vec<T> = dv_buf.iter().map(|&dv| dv - mean_dv).collect();
-    let y: Vec<T> = e_vec.iter().map(|&e| e * e).collect();
     let (means, stds, active) =
         standardized_feature_moments(n_paths, state_dim, |p, j| states_m[p * state_dim + j]);
 
-    let multi_indices = generate_multi_indices(state_dim, max_degree, &active);
+    let multi_indices = generate_multi_indices::<T>(max_degree, &active, n_paths, state_dim)?;
     let nb = multi_indices.len();
     let stride = max_degree + 1;
     let mut poly_1d = vec![T::zero(); state_dim * stride];
     let mut psi = vec![T::zero(); n_paths * nb];
-    let mut gram = vec![T::zero(); nb * nb];
-    let mut rhs = vec![T::zero(); nb];
 
     for p in 0..n_paths {
         let off = p * state_dim;
         for j in 0..state_dim {
             let sl = &mut poly_1d[j * stride..(j + 1) * stride];
             if active[j] {
-                let z = (states_m[off + j] - means[j]) / stds[j];
+                let z =
+                    crate::cam_amc_cube::standardized_value(states_m[off + j], means[j], stds[j]);
                 eval_poly_1d(z, max_degree, basis_kind, sl);
             } else {
                 sl[0] = T::one();
@@ -1812,45 +1976,22 @@ pub(crate) fn eval_conditional_regression_dim_weighted_generic<T: Real>(
             }
             row[b] = prod;
         }
-        for i in 0..nb {
-            rhs[i] += row[i] * y[p];
-            for j in 0..=i {
-                gram[i * nb + j] += row[i] * row[j];
-            }
-        }
     }
-    for i in 0..nb {
-        rhs[i] *= inv_p;
-        for j in 0..=i {
-            let v = gram[i * nb + j] * inv_p;
-            gram[i * nb + j] = v;
-            gram[j * nb + i] = v;
-        }
-    }
-
-    let lower = cholesky_with_ridge_ladder(
-        &gram,
-        nb,
-        ridge_lambda,
-        "CG-XVA conditional regression-DIM Gram matrix remained non-positive-definite",
-    )?;
-    let beta = dense_cholesky_solve_generic(&lower, &rhs, nb);
-
+    let DimRegression {
+        e_vec,
+        lower,
+        beta: _,
+        hat_v,
+        cash_scale,
+    } = fit_dim_targets(dv_buf, &psi, nb, ridge_lambda)?;
     let scale_t = T::from_f64(scale);
-    let mut hat_v = vec![T::zero(); n_paths];
-    let mut sum_im = T::zero();
-    let mut sum_disc_im = T::zero();
-    for p in 0..n_paths {
-        let row = &psi[p * nb..(p + 1) * nb];
-        let mut hv = T::zero();
-        for b in 0..nb {
-            hv += row[b] * beta[b];
-        }
-        hat_v[p] = hv;
-        let im_p = scale_t * safe_pos_sqrt(hv);
+    let mut sum_im = ExposureSum::new();
+    let mut sum_disc_im = ExposureSum::new();
+    for (p, &hv) in hat_v.iter().enumerate() {
+        let im_p = scale_t * (safe_pos_sqrt(hv) * cash_scale);
         let sw_p = path_weights.map_or_else(T::one, |w| w[p]);
-        sum_im += im_p;
-        sum_disc_im += sw_p * im_p / n0_m[p];
+        sum_im.push(im_p);
+        sum_disc_im.push(sw_p * im_p / n0_m[p]);
     }
     let trade_disc_im = project_trade_disc_im(
         trade_dv,
@@ -1864,7 +2005,11 @@ pub(crate) fn eval_conditional_regression_dim_weighted_generic<T: Real>(
         n_paths,
         nb,
     );
-    Ok((sum_im * inv_p, sum_disc_im * inv_p, trade_disc_im))
+    Ok((
+        sum_im.per_path(inv_p, T::one()),
+        sum_disc_im.per_path(inv_p, T::one()),
+        trade_disc_im,
+    ))
 }
 
 /// Pass-1 (`f64`) conditional regression-DIM outputs and exact scalar cotangents wrt
@@ -1945,13 +2090,11 @@ pub(crate) fn fit_conditional_dim_regression_weighted_f64(
     ridge_lambda: f64,
 ) -> Result<WeightedCondDimPass1Output, CamAmcCubeError> {
     let inv_p = 1.0 / n_paths as f64;
-    let mean_dv = dv_buf.iter().sum::<f64>() * inv_p;
-    let e_vec: Vec<f64> = dv_buf.iter().map(|&dv| dv - mean_dv).collect();
-    let y: Vec<f64> = e_vec.iter().map(|&e| e * e).collect();
     let (means, stds, active) =
         standardized_feature_moments(n_paths, state_dim, |p, j| states_m[p * state_dim + j]);
 
-    let multi_indices = generate_multi_indices(state_dim, max_degree, &active);
+    let multi_indices =
+        generate_multi_indices::<f64>(max_degree, &active, n_paths, states_m.len())?;
     let nb = multi_indices.len();
     let stride = max_degree + 1;
     let mut z_mat = vec![0.0; n_paths * state_dim];
@@ -1959,15 +2102,14 @@ pub(crate) fn fit_conditional_dim_regression_weighted_f64(
     let mut poly_derivs = vec![0.0; n_paths * state_dim * stride];
     let mut poly_dual = vec![Dual::<1>::zero(); stride];
     let mut psi = vec![0.0; n_paths * nb];
-    let mut gram = vec![0.0; nb * nb];
-    let mut rhs = vec![0.0; nb];
 
     for p in 0..n_paths {
         let s_off = p * state_dim;
         for j in 0..state_dim {
             let p_off = (p * state_dim + j) * stride;
             if active[j] {
-                let z = (states_m[s_off + j] - means[j]) / stds[j];
+                let z =
+                    crate::cam_amc_cube::standardized_value(states_m[s_off + j], means[j], stds[j]);
                 z_mat[s_off + j] = z;
                 eval_poly_1d(
                     Dual::<1>::variable(z, 0),
@@ -1993,48 +2135,25 @@ pub(crate) fn fit_conditional_dim_regression_weighted_f64(
             }
             row[b] = prod;
         }
-        for i in 0..nb {
-            rhs[i] += row[i] * y[p];
-            for j in 0..=i {
-                gram[i * nb + j] += row[i] * row[j];
-            }
-        }
     }
-    for i in 0..nb {
-        rhs[i] *= inv_p;
-        for j in 0..=i {
-            let v = gram[i * nb + j] * inv_p;
-            gram[i * nb + j] = v;
-            gram[j * nb + i] = v;
-        }
-    }
-
-    let lower = cholesky_with_ridge_ladder(
-        &gram,
-        nb,
-        ridge_lambda,
-        "CG-XVA conditional regression-DIM Gram matrix remained non-positive-definite",
-    )?;
-    let beta = dense_cholesky_solve_f64_lower(&lower, &rhs, nb);
-
-    let mut hat_v = vec![0.0; n_paths];
+    let DimRegression {
+        e_vec,
+        lower,
+        beta,
+        hat_v,
+        cash_scale,
+    } = fit_dim_targets(dv_buf, &psi, nb, ridge_lambda)?;
     let mut im_path = vec![0.0; n_paths];
     let mut u_vec = vec![0.0; n_paths];
     let mut d_n0 = vec![0.0; n_paths];
-    let mut sum_im = 0.0;
-    let mut sum_disc_im = 0.0;
-    for p in 0..n_paths {
-        let row = &psi[p * nb..(p + 1) * nb];
-        let mut hv = 0.0;
-        for b in 0..nb {
-            hv += row[b] * beta[b];
-        }
-        hat_v[p] = hv;
-        let im_p = scale * safe_pos_sqrt(hv);
+    let mut sum_im = ExposureSum::new();
+    let mut sum_disc_im = ExposureSum::new();
+    for (p, &hv) in hat_v.iter().enumerate() {
+        let im_p = scale * (safe_pos_sqrt(hv) * cash_scale);
         im_path[p] = im_p;
         let sw_p = path_weights.map_or(1.0, |w| w[p]);
-        sum_im += im_p;
-        sum_disc_im += sw_p * im_p / n0_m[p];
+        sum_im.push(im_p);
+        sum_disc_im.push(sw_p * im_p / n0_m[p]);
         let w_eff = w_mva * sw_p;
         if w_eff != 0.0 && im_p > 0.0 {
             d_n0[p] = -w_eff * inv_p * im_p / (n0_m[p] * n0_m[p]);
@@ -2078,7 +2197,7 @@ pub(crate) fn fit_conditional_dim_regression_weighted_f64(
     let mut g_z = vec![0.0; n_paths * state_dim];
     for p in 0..n_paths {
         let du_p = u_vec[p] - tilde_u[p];
-        let res_p = y[p] - hat_v[p];
+        let res_p = e_vec[p] * e_vec[p] - hat_v[p];
         if du_p == 0.0 && res_p == 0.0 {
             continue;
         }
@@ -2120,7 +2239,8 @@ pub(crate) fn fit_conditional_dim_regression_weighted_f64(
         for p in 0..n_paths {
             let gz = g_z[p * state_dim + j];
             let z = z_mat[p * state_dim + j];
-            d_state[p * state_dim + j] = (gz - mean_gz - z * mean_gz_z) * inv_std;
+            // State adjoints retain one power of the currency scale.
+            d_state[p * state_dim + j] = (gz - mean_gz - z * mean_gz_z) * inv_std * cash_scale;
         }
     }
 
@@ -2138,8 +2258,8 @@ pub(crate) fn fit_conditional_dim_regression_weighted_f64(
     );
 
     Ok(WeightedCondDimPass1Output {
-        mean_im: sum_im * inv_p,
-        disc_eim: sum_disc_im * inv_p,
+        mean_im: sum_im.per_path(inv_p, 1.),
+        disc_eim: sum_disc_im.per_path(inv_p, 1.),
         im_path,
         d_dv,
         d_n0,
@@ -2246,8 +2366,9 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
 ) -> Result<CgXvaValuation<T>, CamAmcCubeError> {
     TapeScope::rollback_on_err(|| {
         validate_cg_inputs_ext(config, market, extensions, trades, exposure_times)?;
+        let sim_grid = build_sim_grid(trades, exposure_times, []);
         if let Some(pol) = frozen_policy {
-            validate_frozen_policy(config, trades, exposure_times, pol)?;
+            validate_frozen_policy(config, market, trades, exposure_times, &sim_grid, pol)?;
         }
 
         let (curves, inf_curves, cam) =
@@ -2258,16 +2379,18 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
         let n_paths = config.n_paths;
         let state_dim = cam.state_dim();
         let (x0, sim_grid, exp_to_sim, states, numeraires) = {
-            let grid = CgSimulationGrid::new(config, trades, exposure_times, &cam, &curves)?;
+            let grid =
+                CgSimulationGrid::from_sim_grid(config, sim_grid, exposure_times, &cam, &curves)?;
             let x0 = cam.initial_state();
             let (states, numeraires) = grid.simulate(&cam, &curves, &x0)?;
             (x0, grid.times, grid.exp_to_sim, states, numeraires)
         };
 
+        let pairs = OffsetPairs::new(trades);
         // Exact analytical t = 0 netting-set MtM plus optional AMC Bermudan swaptions.
         let mut t0_mtm = T::zero();
         for (ti, tr) in trades.iter().enumerate() {
-            t0_mtm += eval_trade_at_ext(
+            let mark = eval_trade_at_ext(
                 &cam,
                 &curves,
                 tr,
@@ -2277,10 +2400,11 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
                 &x0,
                 |idx, _| Some(x0[idx]),
             );
+            t0_mtm += pairs.net(ti, mark);
         }
         let berm_grids = if let Some(pol) = frozen_policy {
             let (berm_t0, mtm_grid, cf_grid) = eval_frozen_policy_on_states(
-                pol,
+                &pol.policies,
                 &cam,
                 &curves,
                 &sim_grid,
@@ -2289,7 +2413,7 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
                 n_paths,
                 &states,
                 &numeraires,
-            );
+            )?;
             t0_mtm += berm_t0;
             Some((mtm_grid, cf_grid))
         } else if trades
@@ -2338,9 +2462,7 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
 
         for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(&exp_to_sim).enumerate() {
             let dt = t_m - prev_t;
-            let mut sum_pos_disc = T::zero();
-            let mut sum_neg_disc = T::zero();
-            let mut sum_dv = T::zero();
+            let mut exposures = [ExposureSum::new(); 2];
 
             for p in 0..n_paths {
                 let st_off = (sim_k * n_paths + p) * state_dim;
@@ -2350,7 +2472,7 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
                 let mut v = T::zero();
                 let mut cf = T::zero();
                 for (ti, tr) in trades.iter().enumerate() {
-                    v += eval_trade_at_ext(
+                    let mark = eval_trade_at_ext(
                         &cam,
                         &curves,
                         tr,
@@ -2363,14 +2485,14 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
                                 .map(|rk| states[(rk * n_paths + p) * state_dim + idx])
                         },
                     );
+                    v += pairs.net(ti, mark);
                     if dt > 0.0 {
-                        cf += eval_trade_cashflows_in_interval_ext(
+                        let mark = eval_trade_cashflows_in_interval_ext(
                             &cam,
                             &curves,
                             tr,
                             &precomp.entries[ti],
-                            prev_t,
-                            t_m,
+                            CashflowWindow::new(prev_t, t_m),
                             &sim_grid,
                             &states[p * state_dim..],
                             n_paths * state_dim,
@@ -2378,6 +2500,7 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
                             n_paths,
                             n0,
                         );
+                        cf += pairs.net(ti, mark);
                     }
                 }
                 if let Some((bm, bcf)) = &berm_grids {
@@ -2388,31 +2511,12 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
                 v_curr[p] = v;
                 // Clean P&L increment over (prev_t, t_m]: add back cashflows paid in (prev_t, t_m]
                 // to eliminate ex-cashflow MtM jump spikes in dynamic IM/MVA.
-                let dv = v + cf - v_prev[p];
+                let dv = clean_pnl(v, cf, v_prev[p]);
                 dv_buf[p] = dv;
-                sum_dv += dv;
-
-                let exposure = if let Some(h) = market.csa_threshold {
-                    if v.val() > h.val() {
-                        h
-                    } else if v.val() < -h.val() {
-                        -h
-                    } else {
-                        v
-                    }
-                } else {
-                    v
-                };
-
-                if exposure.val() > 0.0 {
-                    sum_pos_disc += exposure / n0;
-                } else if exposure.val() < 0.0 {
-                    sum_neg_disc -= exposure / n0;
-                }
+                accumulate_discounted_exposure(&mut exposures, v, dv, n0, market.csa_threshold)?;
             }
 
-            let disc_epe_m = sum_pos_disc * inv_np;
-            let disc_ene_m = sum_neg_disc * inv_np;
+            let [disc_epe_m, disc_ene_m] = exposures.map(|sum| sum.per_path_with_zeros(inv_np));
             discounted_epe.push(disc_epe_m);
             discounted_ene.push(disc_ene_m);
 
@@ -2420,14 +2524,8 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
                 let scale = Q_99 * (config.mpor_years / dt).sqrt();
                 match config.dim_mode {
                     MvaDimMode::UnconditionalGaussian => {
-                        let mean_dv = sum_dv * inv_np;
-                        let mut var_dv = T::zero();
-                        for &dv in &dv_buf {
-                            let centered = dv - mean_dv;
-                            var_dv += centered * centered;
-                        }
-                        var_dv *= inv_np;
-                        let dim = T::from_f64(scale) * safe_pos_sqrt(var_dv);
+                        let (sigma, cash_scale) = gaussian_dim(&mut dv_buf, inv_np)?;
+                        let dim = T::from_f64(scale) * (sigma * cash_scale);
                         let df0 = curves[0].discount_factor(t_m);
                         (dim, dim * df0)
                     }
@@ -2462,8 +2560,18 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
 
             if dt > 0.0 {
                 let dt_t = T::from_f64(dt);
-                cva += market.lgd_counterparty * sb_prev * (sc_prev - sc_curr) * disc_epe_m;
-                dva += market.lgd_own * sc_prev * (sb_prev - sb_curr) * disc_ene_m;
+                cva += market.lgd_counterparty
+                    * sb_prev
+                    * market
+                        .cpty_hazard
+                        .interval_default_mass(prev_t, t_m, sc_prev)
+                    * disc_epe_m;
+                dva += market.lgd_own
+                    * sc_prev
+                    * market
+                        .own_hazard
+                        .interval_default_mass(prev_t, t_m, sb_prev)
+                    * disc_ene_m;
                 fca += market.funding_borrow_spread * sc_curr * sb_curr * dt_t * disc_epe_m;
                 fba += market.funding_lend_spread * sc_curr * sb_curr * dt_t * disc_ene_m;
                 mva += market.im_funding_spread * mva_disc_im_m * sc_curr * sb_curr * dt_t;
@@ -2476,13 +2584,7 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
         }
 
         let total_xva = cva - dva + fca - fba + mva;
-        if !total_xva.all_lanes_finite() || !cva.all_lanes_finite() || !mva.all_lanes_finite() {
-            return Err(CamAmcCubeError::NonFiniteValue(
-                "CG XVA valuation produced non-finite values".into(),
-            ));
-        }
-
-        Ok(CgXvaValuation {
+        CgXvaValuation {
             exposure_times: exposure_times.to_vec(),
             discounted_epe,
             discounted_ene,
@@ -2494,7 +2596,8 @@ pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
             fba,
             mva,
             total_xva,
-        })
+        }
+        .checked()
     })
 }
 
@@ -2857,7 +2960,7 @@ impl PrimalBasisProjection {
             states_f64[(sim_k * n_paths + p) * state_dim + feat_indices[j]]
         });
 
-        let multi_indices = generate_multi_indices(fd, max_degree, &active);
+        let multi_indices = generate_multi_indices::<f64>(max_degree, &active, n_paths, fd)?;
         let nb = multi_indices.len();
         let stride = max_degree + 1;
         let mut poly_1d = vec![0.0; fd * stride];
@@ -2870,7 +2973,11 @@ impl PrimalBasisProjection {
                 let sl = &mut poly_1d[j * stride..(j + 1) * stride];
                 if active[j] {
                     eval_poly_1d(
-                        (states_f64[off + idx] - means[j]) / stds[j],
+                        crate::cam_amc_cube::standardized_value(
+                            states_f64[off + idx],
+                            means[j],
+                            stds[j],
+                        ),
                         max_degree,
                         kind,
                         sl,
@@ -2903,12 +3010,11 @@ impl PrimalBasisProjection {
             }
         }
 
-        let lower = cholesky_with_ridge_ladder(
-            &gram,
-            nb,
-            ridge_lambda,
-            "CG-XVA Bermudan Gram matrix remained non-positive-definite",
-        )?;
+        let lower = cholesky_with_ridge_ladder(&gram, nb, ridge_lambda).ok_or_else(|| {
+            CamAmcCubeError::SingularRegression(
+                "CG-XVA Bermudan Gram matrix remained non-positive-definite".into(),
+            )
+        })?;
         Ok(Self {
             n_paths,
             nb,
@@ -2919,16 +3025,17 @@ impl PrimalBasisProjection {
 
     pub(crate) fn project<T: Real>(&self, values: &[T]) -> Vec<T> {
         let inv_p = T::from_f64(1.0 / self.n_paths as f64);
-        let mut rhs = vec![T::zero(); self.nb];
+        let mut sums = vec![ExposureSum::new(); self.nb];
         for (p, &val) in values.iter().enumerate().take(self.n_paths) {
             let row = &self.psi[p * self.nb..(p + 1) * self.nb];
             for (b, &phi_b) in row.iter().enumerate() {
-                rhs[b] += T::from_f64(phi_b) * val;
+                sums[b].push(T::from_f64(phi_b) * val);
             }
         }
-        for r in &mut rhs {
-            *r *= inv_p;
-        }
+        let rhs: Vec<_> = sums
+            .into_iter()
+            .map(|s| s.per_path(inv_p, T::one()))
+            .collect();
         let beta = dense_cholesky_solve_f64_lower(&self.lower, &rhs, self.nb);
         let mut out = vec![T::zero(); self.n_paths];
         for (p, slot) in out.iter_mut().enumerate().take(self.n_paths) {
@@ -2961,9 +3068,14 @@ pub(crate) struct FittedBermudanPolicy {
 /// [`CamBermudanSwaption`] trades in a netting set.
 #[derive(Clone, Debug)]
 pub struct CgXvaFrozenBermudanPolicy {
-    pub(crate) n_paths: usize,
-    pub(crate) exposure_times: Vec<f64>,
-    pub(crate) policies: Vec<FittedBermudanPolicy>,
+    n_paths: usize,
+    seed: u64,
+    path_generator: CamPathGenerator,
+    exposure_times: Vec<f64>,
+    sim_grid: Vec<f64>,
+    currencies: Vec<String>,
+    contracts: Vec<CamBermudanSwaption>,
+    policies: Vec<FittedBermudanPolicy>,
 }
 
 impl CgXvaFrozenBermudanPolicy {
@@ -2973,48 +3085,43 @@ impl CgXvaFrozenBermudanPolicy {
     }
 }
 
-fn validate_frozen_policy(
+fn validate_frozen_policy<T: Real>(
     config: &CgXvaConfig,
+    market: &CgXvaMarketInputs<T>,
     trades: &[CgXvaTradeSpec],
     exposure_times: &[f64],
+    sim_grid: &[f64],
     policy: &CgXvaFrozenBermudanPolicy,
 ) -> Result<(), CamAmcCubeError> {
+    // Exercise flags index individual paths and cached reset indices refer to
+    // the complete simulation grid, including events on other trades.
     if policy.n_paths != config.n_paths
-        || policy.exposure_times.len() != exposure_times.len()
-        || policy
-            .exposure_times
-            .iter()
-            .zip(exposure_times)
-            .any(|(a, b)| (a - b).abs() > time_tol(a.abs().max(b.abs())))
+        || policy.exposure_times != exposure_times
+        || (!policy.policies.is_empty()
+            && (policy.seed != config.seed
+                || policy.path_generator != config.path_generator
+                || policy.sim_grid != sim_grid
+                || market
+                    .zero_curves
+                    .iter()
+                    .map(|c| &c.ccy)
+                    .ne(&policy.currencies)))
     {
         return Err(CamAmcCubeError::InvalidConfiguration(
-            "frozen Bermudan policy does not match config.n_paths or exposure_times".into(),
+            "frozen Bermudan policy does not match simulation grid, currencies or path stream"
+                .into(),
         ));
     }
-    let berm_specs: Vec<(usize, &CamBermudanSwaption)> = trades
+    let current = trades.iter().enumerate().filter_map(|(i, t)| match t {
+        CgXvaTradeSpec::BermudanSwaption(b) => Some((i, b)),
+        _ => None,
+    });
+    let fitted = policy
+        .policies
         .iter()
-        .enumerate()
-        .filter_map(|(i, t)| match t {
-            CgXvaTradeSpec::BermudanSwaption(b) => Some((i, b)),
-            _ => None,
-        })
-        .collect();
-    if berm_specs.len() != policy.policies.len()
-        || berm_specs
-            .iter()
-            .zip(&policy.policies)
-            .any(|(&(ti, b), pol)| {
-                pol.trade_idx != ti
-                    || pol.settlement != b.settlement
-                    || pol.ex_times.len() != b.exercise_times.len()
-                    || pol
-                        .ex_times
-                        .iter()
-                        .zip(&b.exercise_times)
-                        .any(|(a, c)| (a - c).abs() > time_tol(a.abs().max(c.abs())))
-                    || pol.ex_swaps.first().is_some_and(|s| s.ccy_idx != b.ccy_idx)
-            })
-    {
+        .map(|p| p.trade_idx)
+        .zip(&policy.contracts);
+    if current.ne(fitted) {
         return Err(CamAmcCubeError::InvalidConfiguration(
             "frozen Bermudan policy does not match Bermudan trades in netting set".into(),
         ));
@@ -3094,7 +3201,8 @@ pub(crate) fn fit_single_bermudan_policy(
                 &states_f64[off..off + state_dim],
                 |_, _| None,
             );
-            intrinsic_def[j * n_paths + p] = pv / numeraires_f64[sim_k * n_paths + p];
+            intrinsic_def[j * n_paths + p] =
+                deflated_intrinsic(pv, numeraires_f64[sim_k * n_paths + p])?;
         }
     }
 
@@ -3125,6 +3233,14 @@ pub(crate) fn fit_single_bermudan_policy(
             None
         };
         let u_hat = proj.as_ref().map(|pr| pr.project(&v_next));
+        if u_hat
+            .as_ref()
+            .is_some_and(|u| u.iter().any(|v| !v.is_finite()))
+        {
+            return Err(CamAmcCubeError::NonFiniteValue(
+                "Bermudan continuation".into(),
+            ));
+        }
         if let (Some(pr), Some(uh)) = (proj.as_ref(), u_hat.as_ref()) {
             for &m in &d.exp_indices {
                 exp_projections[m] = Some(pr.clone());
@@ -3146,17 +3262,12 @@ pub(crate) fn fit_single_bermudan_policy(
     }
 
     let mut tau_star = vec![None; n_paths];
-    let mut t0_sum = 0.0;
+    let mut t0_sum = ExposureSum::new();
     for p in 0..n_paths {
-        for j in 0..n_ex {
-            if ex_triggered[j * n_paths + p] {
-                tau_star[p] = Some(j);
-                t0_sum += intrinsic_def[j * n_paths + p];
-                break;
-            }
-        }
+        tau_star[p] = (0..n_ex).find(|j| ex_triggered[j * n_paths + p]);
+        t0_sum.push(tau_star[p].map_or(0., |j| intrinsic_def[j * n_paths + p]));
     }
-    let t0_mtm = t0_sum / n_paths as f64;
+    let t0_mtm = t0_sum.mean();
 
     let mut mtm_grid = vec![0.0; nt * n_paths];
     for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(exp_to_sim).enumerate() {
@@ -3212,7 +3323,7 @@ pub(crate) fn fit_single_bermudan_policy(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_frozen_policy_on_states<T: Real>(
-    frozen: &CgXvaFrozenBermudanPolicy,
+    policies: &[FittedBermudanPolicy],
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
     sim_grid: &[f64],
@@ -3221,14 +3332,14 @@ pub(crate) fn eval_frozen_policy_on_states<T: Real>(
     n_paths: usize,
     states: &[T],
     numeraires: &[T],
-) -> (T, Vec<T>, Vec<T>) {
+) -> Result<(T, Vec<T>, Vec<T>), CamAmcCubeError> {
     let (nt, state_dim) = (exposure_times.len(), cam.state_dim());
     let inv_np = T::from_f64(1.0 / n_paths as f64);
     let mut total_t0 = T::zero();
     let mut total_mtm = vec![T::zero(); nt * n_paths];
     let mut total_cf = vec![T::zero(); nt * n_paths];
 
-    for pol in &frozen.policies {
+    for pol in policies {
         let n_ex = pol.ex_times.len();
         let mut intrinsic_def = vec![T::zero(); n_ex * n_paths];
         for j in 0..n_ex {
@@ -3243,16 +3354,17 @@ pub(crate) fn eval_frozen_policy_on_states<T: Real>(
                     &states[off..off + state_dim],
                     |_, _| None,
                 );
-                intrinsic_def[j * n_paths + p] = pv / numeraires[sim_k * n_paths + p];
+                intrinsic_def[j * n_paths + p] =
+                    deflated_intrinsic(pv, numeraires[sim_k * n_paths + p])?;
             }
         }
-        let mut t0_sum = T::zero();
+        let mut t0_sum = ExposureSum::new();
         for (p, &tau) in pol.tau_star.iter().enumerate() {
             if let Some(j_star) = tau {
-                t0_sum += intrinsic_def[j_star * n_paths + p];
+                t0_sum.push(intrinsic_def[j_star * n_paths + p]);
             }
         }
-        let t0_b = t0_sum * inv_np;
+        let t0_b = t0_sum.per_path_with_zeros(inv_np);
         total_t0 += t0_b;
 
         let mut prev_t = 0.0_f64;
@@ -3292,8 +3404,7 @@ pub(crate) fn eval_frozen_policy_on_states<T: Real>(
                                 cam,
                                 curves,
                                 &pol.ex_swaps[j_star],
-                                prev_t.max(t_ex),
-                                t_m,
+                                CashflowWindow::new(prev_t.max(t_ex), t_m),
                                 sim_grid,
                                 &states[p * state_dim..],
                                 n_paths * state_dim,
@@ -3318,7 +3429,7 @@ pub(crate) fn eval_frozen_policy_on_states<T: Real>(
                             )
                         }
                         BermudanSettlement::CashSettled => {
-                            if time_in_interval(t_ex, prev_t, t_m) {
+                            if CashflowWindow::new(prev_t, t_m).contains(t_ex) {
                                 total_cf[m * n_paths + p] +=
                                     intrinsic_def[j_star * n_paths + p] * n0_m;
                             }
@@ -3326,6 +3437,11 @@ pub(crate) fn eval_frozen_policy_on_states<T: Real>(
                         }
                     }
                 } else if let Some(uh) = projected.as_ref() {
+                    if !uh[p].all_lanes_finite() {
+                        return Err(CamAmcCubeError::NonFiniteValue(
+                            "Bermudan continuation".into(),
+                        ));
+                    }
                     if uh[p].val() > 0.0 {
                         numeraires[sim_k * n_paths + p] * uh[p]
                     } else {
@@ -3339,7 +3455,7 @@ pub(crate) fn eval_frozen_policy_on_states<T: Real>(
             prev_t = t_m;
         }
     }
-    (total_t0, total_mtm, total_cf)
+    Ok((total_t0, total_mtm, total_cf))
 }
 
 pub(crate) fn primal_market<T: Real>(m: &CgXvaMarketInputs<T>) -> CgXvaMarketInputs<f64> {
@@ -3413,13 +3529,8 @@ pub(crate) fn evaluate_bermudan_trades_monolithic<T: Real>(
             policies.push(pol);
         }
     }
-    let frozen = CgXvaFrozenBermudanPolicy {
-        n_paths,
-        exposure_times: exposure_times.to_vec(),
-        policies,
-    };
-    Ok(eval_frozen_policy_on_states(
-        &frozen,
+    eval_frozen_policy_on_states(
+        &policies,
         cam,
         curves,
         sim_grid,
@@ -3428,7 +3539,7 @@ pub(crate) fn evaluate_bermudan_trades_monolithic<T: Real>(
         n_paths,
         states,
         numeraires,
-    ))
+    )
 }
 
 /// Event times and independent draws shared by valuation, policy fitting
@@ -3452,7 +3563,7 @@ impl<T: Real> CgSimulationGrid<T> {
         cam: &CrossAssetModel<T>,
         curves: &[ZeroCurve<T>],
     ) -> Result<Self, CamAmcCubeError> {
-        let sim_grid = build_sim_grid(trades, exposure_times);
+        let sim_grid = build_sim_grid(trades, exposure_times, []);
         Self::from_sim_grid(config, sim_grid, exposure_times, cam, curves)
     }
 
@@ -3564,6 +3675,7 @@ pub fn try_fit_frozen_bermudan_policy(
         ..
     } = grid;
     let mut policies = Vec::new();
+    let mut contracts = Vec::new();
     for (idx, tr) in trades.iter().enumerate() {
         if let CgXvaTradeSpec::BermudanSwaption(b) = tr {
             let (pol, _, _) = fit_single_bermudan_policy(
@@ -3579,17 +3691,25 @@ pub fn try_fit_frozen_bermudan_policy(
                 &numeraires,
             )?;
             policies.push(pol);
+            contracts.push(b.clone());
         }
     }
     Ok(CgXvaFrozenBermudanPolicy {
         n_paths: config.n_paths,
+        seed: config.seed,
+        path_generator: config.path_generator,
         exposure_times: exposure_times.to_vec(),
+        sim_grid,
+        currencies: market.zero_curves.iter().map(|c| c.ccy.clone()).collect(),
+        contracts,
         policies,
     })
 }
 
 /// Evaluates CG-XVA over generic `T: Real` holding all [`CamBermudanSwaption`] exercise
 /// decisions and basis projections frozen to `policy` (wrapped in [`TapeScope::rollback_on_err`]).
+/// Market quotes can be bumped. Replay requires the original exercise contracts
+/// and trade positions, currency order, exposure and simulation grids, and path stream.
 pub fn try_evaluate_cg_xva_with_frozen_policy<T: Real>(
     config: &CgXvaConfig,
     market: &CgXvaMarketInputs<T>,

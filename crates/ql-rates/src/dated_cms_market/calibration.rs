@@ -46,6 +46,12 @@ pub enum CmsCalibrationType {
     OnPriceAndCapFloor,
 }
 
+impl CmsCalibrationType {
+    fn includes_caps(self) -> bool {
+        matches!(self, Self::OnSpreadAndCapFloor | Self::OnPriceAndCapFloor)
+    }
+}
+
 /// Optimizer selection for bounded nonlinear least-squares CMS calibration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CmsOptimizerMethod {
@@ -67,6 +73,11 @@ pub enum CmsParamSpec {
 }
 
 impl CmsParamSpec {
+    fn initial(self) -> f64 {
+        match self {
+            Self::Fixed(v) | Self::Free { initial: v, .. } => v,
+        }
+    }
     pub fn validate(self, hard_lo: f64, hard_hi: f64) -> Result<(), CmsMarketError> {
         match self {
             Self::Fixed(v) => {
@@ -123,6 +134,8 @@ pub struct CmsCalibrationConfig {
     pub calibration_type: CmsCalibrationType,
     pub method: CmsOptimizerMethod,
     pub max_iterations: usize,
+    /// Solver tolerance after common residual scaling. Pure cash objectives
+    /// are expressed per unit notional. Reports use the original quote units.
     pub tolerance: f64,
     /// Relative singular-value threshold `s_min / s_max` required for parameter identifiability.
     pub rank_tolerance: f64,
@@ -174,11 +187,51 @@ pub struct CmsCubeBetaCalibrationResult {
     pub condition_number: f64,
 }
 
-/// Solve Hagan's ATM SABR equation for $\alpha > 0$ matching `atm_vol` at `(f, expiry)`,
-/// lifting sensitivities to `T` (`Dual`/`Dual2`/`TapeVar`) via exact inversion or two
-/// analytical Newton steps. Under `normal == true` with constant unseeded $\beta = 0$,
-/// admits all finite $F \in \mathbb{R}$ via the exact linear relation
-/// $\alpha = \sigma_{N,\mathrm{ATM}} / (1 + \frac{2 - 3\rho^2}{24}\nu^2 T)$.
+// x = alpha / F^(1-beta) solves x(c0+c1*x+c2*x²) = target. Stop
+// bracketing at the first positive maximum, so a short rising branch
+// cannot be skipped by doubling the initial guess.
+fn atm_root(c0: f64, c1: f64, c2: f64, target: f64) -> Result<f64, CmsError> {
+    if ![c0, c1, c2, target].iter().all(|v| v.is_finite()) || target <= 0. {
+        return Err(CmsError::InvalidSmile);
+    }
+    let value = |x: f64| x * (c0 + x * (c1 + c2 * x)) - target;
+    let disc = c1.mul_add(c1, -3. * c0 * c2);
+    let mut ceiling = f64::INFINITY;
+    if disc > 0. {
+        let peak = if c1 < 0. {
+            c0 / (disc.sqrt() - c1)
+        } else if c2 < 0. {
+            (-c1 - disc.sqrt()) / (3. * c2)
+        } else {
+            0.
+        };
+        if peak > 0. && peak.is_finite() {
+            if value(peak) >= 0. {
+                ceiling = peak;
+            } else if c2 <= 0. {
+                return Err(CmsError::InvalidSmile);
+            }
+        }
+    }
+    let mut hi = target.min(ceiling);
+    while value(hi) < 0. {
+        if hi >= ceiling || !hi.is_finite() {
+            return Err(CmsError::InvalidSmile);
+        }
+        hi = (hi * 2.).min(ceiling);
+    }
+    let root = brent_solve(value, 0., hi, 0., 200).map_err(|_| CmsError::InvalidSmile)?;
+    let slope = c0 + root * (2. * c1 + 3. * c2 * root);
+    if root <= 0. || root == ceiling || !slope.is_finite() || slope <= 0. {
+        return Err(CmsError::InvalidSmile);
+    }
+    Ok(root)
+}
+
+/// Invert Hagan's ATM SABR equation on its first positive rising branch.
+/// Quote sensitivities use the implicit derivative of the same cubic.
+/// A constant, unseeded normal beta of zero admits nonpositive forwards
+/// and reduces to a linear equation. Singular roots are rejected.
 pub fn solve_sabr_alpha_from_atm<T: Real>(
     normal: bool,
     f: T,
@@ -206,236 +259,130 @@ pub fn solve_sabr_alpha_from_atm<T: Real>(
             return Err(CmsError::InvalidSmile);
         }
 
-        if pure_normal {
-            let t_r = T::from_f64(expiry);
-            let c0 = T::one() + t_r * (T::from_f64(2.) - rho * rho * 3.) * nu * nu / 24.;
+        let c0 = T::one() + (T::from_f64(2.) - rho * rho * 3.) * nu * nu * expiry / 24.;
+        let alpha = if pure_normal {
             if !c0.all_lanes_finite() || c0.val() <= 0. {
                 return Err(CmsError::InvalidSmile);
             }
-            let a = atm_vol / c0;
-            if !a.all_lanes_finite() || a.val() <= 0. {
-                return Err(CmsError::InvalidSmile);
-            }
-            return Ok(a);
-        }
-
-        let fv = f.val();
-        let bv = beta.val();
-        let nv = nu.val();
-        let rv = rho.val();
-        let v_atm = atm_vol.val();
-
-        let eval_f64 = |a: f64| -> f64 {
-            if a <= 0. {
-                return -v_atm;
-            }
-            let m = fv.powf(1. - bv);
-            let c0 = 1. + expiry * (2. - 3. * rv * rv) * nv * nv / 24.;
-            let c1 = expiry * rv * bv * nv / (4. * m);
-            if normal {
-                let scale = fv.powf(bv);
-                let c2 = -expiry * bv * (2. - bv) / (24. * m * m);
-                scale * a * (c0 + a * (c1 + c2 * a)) - v_atm
+            atm_vol / c0
+        } else {
+            let one_minus_beta = T::one() - beta;
+            let c1 = rho * beta * nu * (expiry / 4.);
+            let c2 = if normal {
+                beta * (beta - 2.)
             } else {
-                let c2 = expiry * (1. - bv) * (1. - bv) / (24. * m * m);
-                (a / m) * (c0 + a * (c1 + c2 * a)) - v_atm
-            }
+                one_minus_beta * one_minus_beta
+            } * (expiry / 24.);
+            let target = if normal { atm_vol / f } else { atm_vol };
+            let root = atm_root(c0.val(), c1.val(), c2.val(), target.val())?;
+            let slope = c0.val() + (c1.val() * 2. + c2.val() * (3. * root)) * root;
+            let x = ql_ad::try_ift_lift_1d_iterated(root, slope, |x: T| {
+                x * (c0 + x * (c1 + c2 * x)) - target
+            })
+            .map_err(|_| CmsError::InvalidSmile)?;
+            x * f.pow(one_minus_beta)
         };
-
-        let guess = if normal {
-            v_atm / fv.powf(bv)
-        } else {
-            v_atm * fv.powf(1. - bv)
-        };
-        if !guess.is_finite() || guess <= 0. {
-            return Err(CmsError::InvalidSmile);
-        }
-
-        // Bracket positive root closest to `guess`.
-        let mut lo = guess * 0.25;
-        let mut hi = guess * 2.0;
-        let mut bracketed = false;
-        for _ in 0..24 {
-            let flo = eval_f64(lo);
-            let fhi = eval_f64(hi);
-            if flo.is_finite() && fhi.is_finite() && flo <= 0. && fhi >= 0. {
-                bracketed = true;
-                break;
-            }
-            if fhi < 0. && normal {
-                // Normal CEV term has a negative cubic coefficient at huge alpha; scan inward around peak.
-                hi *= 1.3;
-            } else {
-                lo *= 0.5;
-                hi *= 2.0;
-            }
-        }
-        let a0 = if bracketed {
-            brent_solve(eval_f64, lo, hi, 1e-15, 200).map_err(|_| CmsError::InvalidSmile)?
-        } else {
-            // Fallback damped scalar Newton from `guess`.
-            let mut a = guess;
-            for _ in 0..30 {
-                let m = fv.powf(1. - bv);
-                let c0 = 1. + expiry * (2. - 3. * rv * rv) * nv * nv / 24.;
-                let c1 = expiry * rv * bv * nv / (4. * m);
-                let (val, der) = if normal {
-                    let s = fv.powf(bv);
-                    let c2 = -expiry * bv * (2. - bv) / (24. * m * m);
-                    (
-                        s * a * (c0 + a * (c1 + c2 * a)) - v_atm,
-                        s * (c0 + a * (2. * c1 + 3. * c2 * a)),
-                    )
-                } else {
-                    let c2 = expiry * (1. - bv) * (1. - bv) / (24. * m * m);
-                    (
-                        (a / m) * (c0 + a * (c1 + c2 * a)) - v_atm,
-                        (c0 + a * (2. * c1 + 3. * c2 * a)) / m,
-                    )
-                };
-                if !der.is_finite() || der <= 0. {
-                    return Err(CmsError::InvalidSmile);
-                }
-                let next = (a - val / der).max(1e-12);
-                if (next - a).abs() <= 1e-15 * a {
-                    a = next;
-                    break;
-                }
-                a = next;
-            }
-            if eval_f64(a).abs() > 1e-10 * v_atm.max(1.) {
-                return Err(CmsError::InvalidSmile);
-            }
-            a
-        };
-
-        if !f.has_nonzero_derivative_lanes()
-            && !atm_vol.has_nonzero_derivative_lanes()
-            && !beta.has_nonzero_derivative_lanes()
-            && !nu.has_nonzero_derivative_lanes()
-            && !rho.has_nonzero_derivative_lanes()
-        {
-            return Ok(T::from_f64(a0));
-        }
-
-        let one = T::one();
-        let t_r = T::from_f64(expiry);
-        let m = f.pow(one - beta);
-        let c0 = one + t_r * (T::from_f64(2.) - rho * rho * 3.) * nu * nu / 24.;
-        let c1 = t_r * rho * beta * nu / (m * 4.);
-        let c2 = if normal {
-            -t_r * beta * (T::from_f64(2.) - beta) / (m * m * 24.)
-        } else {
-            t_r * (one - beta) * (one - beta) / (m * m * 24.)
-        };
-        let scale = if normal { f.pow(beta) } else { one / m };
-
-        let mut a = T::from_f64(a0);
-        for _ in 0..2 {
-            let g = scale * a * (c0 + a * (c1 + c2 * a)) - atm_vol;
-            let dg = scale * (c0 + a * (c1 * 2. + c2 * a * 3.));
-            if !dg.all_lanes_finite() || dg.val() <= 0. {
-                return Err(CmsError::InvalidSmile);
-            }
-            a -= g / dg;
-        }
-        if !a.all_lanes_finite() || a.val() <= 0. {
-            return Err(CmsError::InvalidSmile);
-        }
-        Ok(a)
+        (alpha.all_lanes_finite() && alpha.val() > 0.)
+            .then_some(alpha)
+            .ok_or(CmsError::InvalidSmile)
     })
 }
 
-fn eval_sabr_smile_from_atm<T: Real>(
-    atm_matrix: &DatedSwaptionVolMatrix<f64>,
-    q: SwaptionVolQuery<T>,
-    beta: T,
-    nu: T,
-    rho: T,
-) -> Result<SwaptionVolQuote<T>, CmsError> {
-    let atm_q = atm_matrix
-        .quote(q.exercise, q.swap_length, 0., true)
-        .map_err(|_| CmsError::InvalidSmile)?;
-    let t = atm_matrix
-        .clock()
-        .year_fraction(atm_matrix.reference_date(), q.exercise, None, None);
-    if !t.is_finite() || t <= 0. {
-        return Err(CmsError::InvalidDates);
-    }
-    let (normal, shift) = match atm_q.model {
-        OptionletModel::Normal => (true, 0.),
-        OptionletModel::ShiftedLognormal { shift } => (false, shift),
-    };
-    let pure_normal = normal && beta.val() == 0.0 && !beta.has_nonzero_derivative_lanes();
-    let f = q.forward + shift;
-    let k = q.strike + shift;
-    if !f.all_lanes_finite()
-        || !k.all_lanes_finite()
-        || (!pure_normal && (f.val() <= 0. || k.val() <= 0.))
-    {
-        return Err(CmsError::InvalidSmile);
-    }
-    let alpha =
-        solve_sabr_alpha_from_atm(normal, f, t, T::from_f64(atm_q.volatility), beta, nu, rho)?;
-    let vol = if normal {
-        normal_sabr_vol(f, k, T::from_f64(t), alpha, beta, rho, nu)
-    } else {
-        AdSabrSmile {
-            forward: f,
-            expiry: T::from_f64(t),
-            alpha,
-            beta,
-            rho,
-            nu,
+// Within one parameter evaluation, all strikes of a CMS coupon share
+// one ATM quote and one implicit alpha solve. Start fresh for each AD seed.
+fn sabr_lookup<'a, T: Real>(
+    matrix: &'a DatedSwaptionVolMatrix<f64>,
+    params: &'a [[T; 3]],
+) -> impl FnMut(usize, SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError> + 'a {
+    let mut last = None;
+    move |col, q| {
+        let [beta, nu, rho] = params[col];
+        let key = (col, q.exercise, q.swap_length, q.forward);
+        let (normal, shift, t, alpha) = match last {
+            Some((prior, section)) if prior == key => section,
+            _ => {
+                let atm = matrix
+                    .quote(q.exercise, q.swap_length, 0., true)
+                    .map_err(|_| CmsError::InvalidSmile)?;
+                let t =
+                    matrix
+                        .clock()
+                        .year_fraction(matrix.reference_date(), q.exercise, None, None);
+                if !t.is_finite() || t <= 0. {
+                    return Err(CmsError::InvalidDates);
+                }
+                let (normal, shift) = match atm.model {
+                    OptionletModel::Normal => (true, 0.),
+                    OptionletModel::ShiftedLognormal { shift } => (false, shift),
+                };
+                let alpha = solve_sabr_alpha_from_atm(
+                    normal,
+                    q.forward + shift,
+                    t,
+                    T::from_f64(atm.volatility),
+                    beta,
+                    nu,
+                    rho,
+                )?;
+                let section = (normal, shift, T::from_f64(t), alpha);
+                last = Some((key, section));
+                section
+            }
+        };
+        let f = q.forward + shift;
+        let k = q.strike + shift;
+        let pure_normal = normal && beta.val() == 0. && !beta.has_nonzero_derivative_lanes();
+        if !k.all_lanes_finite() || (!pure_normal && k.val() <= 0.) {
+            return Err(CmsError::InvalidSmile);
         }
-        .vol(k)
-    };
-    if !vol.all_lanes_finite() || vol.val() <= 0. {
-        return Err(CmsError::InvalidSmile);
+        let (model, volatility) = if normal {
+            (
+                OptionletModel::Normal,
+                normal_sabr_vol(f, k, t, alpha, beta, rho, nu),
+            )
+        } else {
+            let smile = AdSabrSmile {
+                forward: f,
+                expiry: t,
+                alpha,
+                beta,
+                rho,
+                nu,
+            };
+            (
+                OptionletModel::ShiftedLognormal {
+                    shift: T::from_f64(shift),
+                },
+                smile.vol_with_difference(k, q.forward - q.strike),
+            )
+        };
+        if !volatility.all_lanes_finite() || volatility.val() <= 0. {
+            return Err(CmsError::InvalidSmile);
+        }
+        Ok(SwaptionVolQuote { model, volatility })
     }
-    let model = match atm_q.model {
-        OptionletModel::Normal => OptionletModel::Normal,
-        OptionletModel::ShiftedLognormal { shift } => OptionletModel::ShiftedLognormal {
-            shift: T::from_f64(shift),
-        },
-    };
-    Ok(SwaptionVolQuote {
-        model,
-        volatility: vol,
-    })
 }
 
 struct CurveLift<'a, F: YieldTermStructure<f64> + ?Sized>(pub &'a F);
 
-impl<F: YieldTermStructure<f64> + ?Sized> YieldTermStructure<f64> for CurveLift<'_, F> {
+impl<T: Real, F: YieldTermStructure<f64> + ?Sized> YieldTermStructure<T> for CurveLift<'_, F> {
     fn reference_date(&self) -> ql_time::Date {
         self.0.reference_date()
     }
-    fn discount_factor(&self, t: f64) -> f64 {
-        self.0.discount_factor(t)
+    fn discount_factor(&self, t: f64) -> T {
+        T::from_f64(self.0.discount_factor(t))
     }
-    fn zero_rate(&self, t: f64) -> f64 {
-        self.0.zero_rate(t)
+    fn zero_rate(&self, t: f64) -> T {
+        T::from_f64(self.0.zero_rate(t))
     }
-    fn instantaneous_forward(&self, t: f64) -> f64 {
-        self.0.instantaneous_forward(t)
+    fn instantaneous_forward(&self, t: f64) -> T {
+        T::from_f64(self.0.instantaneous_forward(t))
     }
-}
-
-impl<const N: usize, F: YieldTermStructure<f64> + ?Sized> YieldTermStructure<Dual<N>>
-    for CurveLift<'_, F>
-{
-    fn reference_date(&self) -> ql_time::Date {
-        self.0.reference_date()
+    fn flat_zero_rate(&self) -> Option<T> {
+        self.0.flat_zero_rate().map(T::from_f64)
     }
-    fn discount_factor(&self, t: f64) -> Dual<N> {
-        Dual::from_value(self.0.discount_factor(t))
-    }
-    fn zero_rate(&self, t: f64) -> Dual<N> {
-        Dual::from_value(self.0.zero_rate(t))
-    }
-    fn instantaneous_forward(&self, t: f64) -> Dual<N> {
-        Dual::from_value(self.0.instantaneous_forward(t))
+    fn integration_knots(&self) -> &[f64] {
+        self.0.integration_knots()
     }
 }
 
@@ -460,71 +407,71 @@ fn build_residual_vector<T: Real>(
 ) -> Result<Vec<T>, CmsMarketError> {
     let n_len = market.swap_lengths.len();
     let n_idx = market.swap_indices.len();
-    if weights.len() != n_len
-        || weights
-            .iter()
-            .any(|r| r.len() != n_idx || r.iter().any(|&w| !w.is_finite() || w < 0.))
-    {
-        return Err(CmsMarketError::InvalidMarket);
-    }
     let mut out = Vec::with_capacity(n_len * n_idx + market.cap_floor_quotes.len());
-    match cal_type {
-        CmsCalibrationType::OnSpread | CmsCalibrationType::OnSpreadAndCapFloor => {
-            for i in 0..n_len {
-                for j in 0..n_idx {
-                    let w = weights[i][j].sqrt();
-                    let mid = market.spread_quotes[i][j].mid();
-                    out.push((mdl_spreads[i][j] - mid) * w);
+    for i in 0..n_len {
+        let spot = |row: usize, j: usize| {
+            let (npv, bps) = float_stats[row];
+            super::implied_spot(npv, bps, market.spread_quotes[row][j].mid())
+        };
+        for j in 0..n_idx {
+            let error = match cal_type {
+                CmsCalibrationType::OnSpread | CmsCalibrationType::OnSpreadAndCapFloor => {
+                    mdl_spreads[i][j] - market.spread_quotes[i][j].mid()
                 }
-            }
-        }
-        CmsCalibrationType::OnPrice | CmsCalibrationType::OnPriceAndCapFloor => {
-            for i in 0..n_len {
-                for j in 0..n_idx {
-                    let w = weights[i][j].sqrt();
-                    let mid = market.spread_quotes[i][j].mid();
-                    let mkt_spot = -(float_stats[i].0 + float_stats[i].1 * (mid / 1e-4));
-                    out.push((mdl_spot[i][j] - mkt_spot) * w);
+                CmsCalibrationType::OnPrice | CmsCalibrationType::OnPriceAndCapFloor => {
+                    mdl_spot[i][j] - spot(i, j)
                 }
-            }
-        }
-        CmsCalibrationType::OnForwardCmsPrice => {
-            for j in 0..n_idx {
-                let mut prev = T::zero();
-                let mut mkt_fwd_col = Vec::with_capacity(n_len);
-                for i in 0..n_len {
-                    let mid = market.spread_quotes[i][j].mid();
-                    let mkt_spot = -(float_stats[i].0 + float_stats[i].1 * (mid / 1e-4));
-                    mkt_fwd_col.push(mkt_spot - prev);
-                    prev = mkt_spot;
+                CmsCalibrationType::OnForwardCmsPrice => {
+                    let prior = if i == 0 { T::zero() } else { spot(i - 1, j) };
+                    mdl_fwd[i][j] - (spot(i, j) - prior)
                 }
-                for (i, &mf) in mkt_fwd_col.iter().enumerate() {
-                    let w = weights[i][j].sqrt();
-                    out.push((mdl_fwd[i][j] - mf) * w);
-                }
-            }
-            // Reorder into row-major `(i, j)` matching `CmsMarket::weightedMeans`.
-            let col_major = out;
-            out = Vec::with_capacity(col_major.len());
-            for i in 0..n_len {
-                for j in 0..n_idx {
-                    out.push(col_major[j * n_len + i]);
-                }
-            }
+            };
+            out.push(error * weights[i][j].sqrt());
         }
     }
-    if matches!(
-        cal_type,
-        CmsCalibrationType::OnSpreadAndCapFloor | CmsCalibrationType::OnPriceAndCapFloor
-    ) {
+    if cal_type.includes_caps() {
         for (pv, q) in cap_floor_pvs.iter().zip(&market.cap_floor_quotes) {
             out.push((*pv - q.market_price) * q.weight.sqrt());
         }
     }
+    if !out.iter().all(Real::all_lanes_finite) {
+        return Err(CmsMarketError::NoConvergence);
+    }
     Ok(out)
 }
 
-type LeastSquaresFit = (Vec<f64>, DVector<f64>, DMatrix<f64>, bool);
+// Report residuals from the actual scalar quote sheet, in market units.
+fn sheet_residuals(
+    sheet: &CmsMarketSheet,
+    market: &DatedCmsMarket,
+    weights: &[Vec<f64>],
+    cal_type: CmsCalibrationType,
+) -> Result<DVector<f64>, CmsMarketError> {
+    let mut residuals = match cal_type {
+        CmsCalibrationType::OnSpread | CmsCalibrationType::OnSpreadAndCapFloor => {
+            sheet.weighted_spread_errors(weights)?
+        }
+        CmsCalibrationType::OnPrice | CmsCalibrationType::OnPriceAndCapFloor => {
+            sheet.weighted_spot_npv_errors(weights)?
+        }
+        CmsCalibrationType::OnForwardCmsPrice => sheet.weighted_fwd_npv_errors(weights)?,
+    };
+    if cal_type.includes_caps() {
+        residuals.extend(
+            sheet
+                .cap_floor_errors
+                .iter()
+                .zip(&market.cap_floor_quotes)
+                .map(|(&err, q)| err * q.weight.sqrt()),
+        );
+    }
+    if !residuals.iter().all(|v| v.is_finite()) {
+        return Err(CmsMarketError::NoConvergence);
+    }
+    Ok(DVector::from_vec(residuals))
+}
+
+type LeastSquaresFit = (Vec<f64>, DMatrix<f64>, bool);
 
 fn solve_bounded_least_squares(
     init: &[f64],
@@ -532,9 +479,39 @@ fn solve_bounded_least_squares(
     upper: &[f64],
     n_res: usize,
     cfg: &CmsCalibrationConfig,
-    eval_res_jac: impl Fn(&[f64]) -> Result<(DVector<f64>, DMatrix<f64>), CmsMarketError>,
+    notional: f64,
+    evaluate: impl Fn(&[f64]) -> Result<(DVector<f64>, DMatrix<f64>), CmsMarketError>,
 ) -> Result<LeastSquaresFit, CmsMarketError> {
     let p = init.len();
+    let initial = evaluate(init)?;
+    // Price residuals and their Jacobian have cash units. Remove the same
+    // common unit before either optimizer forms products. Keep the requested
+    // relative weighting of price and spread observations in mixed fits.
+    let mut unit = match cfg.calibration_type {
+        CmsCalibrationType::OnPrice
+        | CmsCalibrationType::OnForwardCmsPrice
+        | CmsCalibrationType::OnPriceAndCapFloor => notional,
+        _ => 1.,
+    };
+    let peak = initial.0.amax().max(initial.1.amax());
+    if peak > 0. && !(1e-8..=1e4).contains(&(peak / unit)) {
+        unit = peak;
+    }
+    let raw = |x: &[f64]| {
+        if x == init {
+            Ok(initial.clone())
+        } else {
+            evaluate(x)
+        }
+    };
+    let eval_res_jac = |x: &[f64]| {
+        let (mut r, mut j) = raw(x)?;
+        if unit != 1. {
+            r.unscale_mut(unit);
+            j.unscale_mut(unit);
+        }
+        Ok::<_, CmsMarketError>((r, j))
+    };
     let scale = 1e4;
     let s2 = scale * scale;
 
@@ -553,15 +530,32 @@ fn solve_bounded_least_squares(
             relative_f_tol: 1e-14,
             ..Default::default()
         };
-        let sol = minimize_lbfgsb(&x_best, &box_cfg, |x| {
+        let mut best = f64::INFINITY;
+        let sol = minimize_lbfgsb(init, &box_cfg, |x| {
             let (r, j) = eval_res_jac(x).map_err(|_| ql_math::LbfgsbError::NonFiniteEvaluation)?;
             let obj = 0.5 * s2 * r.dot(&r);
+            if obj < best {
+                best = obj;
+                x_best.copy_from_slice(x);
+            }
             let grad = (0..p).map(|k| s2 * j.column(k).dot(&r)).collect();
             Ok((obj, grad))
-        })
-        .map_err(|_| CmsMarketError::NoConvergence)?;
-        x_best = sol.solution;
-        converged = sol.converged;
+        });
+        match sol {
+            Ok(fit) => {
+                x_best = fit.solution;
+                converged = fit.converged;
+            }
+            // A rounded step can stall after repricing to machine precision.
+            // Retain the best trial for LM without claiming a nonzero fit.
+            Err(ql_math::LbfgsbError::LineSearchFailed) if best.is_finite() => {
+                converged = (2. * best).sqrt() <= cfg.tolerance;
+                if !converged && cfg.method == CmsOptimizerMethod::Lbfgsb {
+                    return Err(CmsMarketError::NoConvergence);
+                }
+            }
+            Err(_) => return Err(CmsMarketError::NoConvergence),
+        }
     }
 
     if matches!(
@@ -589,14 +583,13 @@ fn solve_bounded_least_squares(
                     dx[k] = (upper[k] - lower[k]) * sig * (1. - sig);
                 }
                 match eval_res_jac(&x) {
-                    Ok((r, j)) => {
-                        let mut ju = DMatrix::zeros(n_res, p);
-                        for col in 0..p {
-                            for row in 0..n_res {
-                                ju[(row, col)] = j[(row, col)] * dx[col] * scale;
+                    Ok((r, mut j)) => {
+                        for (mut col, d) in j.column_iter_mut().zip(dx) {
+                            for v in col.iter_mut() {
+                                *v = *v * d * scale;
                             }
                         }
-                        (r * scale, ju)
+                        (r * scale, j)
                     }
                     Err(_) => (
                         DVector::from_element(n_res, f64::NAN),
@@ -623,8 +616,11 @@ fn solve_bounded_least_squares(
         }
     }
 
-    let (r_final, j_final) = eval_res_jac(&x_best)?;
-    Ok((x_best, r_final, j_final, converged))
+    let (r_final, j_final) = raw(&x_best)?;
+    // A reparametrized LM step can round away from a zero-residual
+    // L-BFGS point. Apply the same root test to the retained point.
+    let norm = r_final.iter().fold(0.0_f64, |acc, &v| acc.hypot(v / unit));
+    Ok((x_best, j_final, converged || norm <= cfg.tolerance / scale))
 }
 
 struct FreeParamPack {
@@ -659,16 +655,40 @@ impl FreeParamPack {
     }
 }
 
+fn unpack_sabr<T: Real>(
+    rev: CmsParamSpec,
+    specs: &[CmsTenorSabrSpec],
+    slots: &[ParamSlot],
+    values: impl IntoIterator<Item = T>,
+) -> (T, Vec<[T; 3]>) {
+    let mut rev = T::from_f64(rev.initial());
+    let mut params: Vec<_> = specs
+        .iter()
+        .map(|s| [s.beta, s.nu, s.rho].map(|p| T::from_f64(p.initial())))
+        .collect();
+    for (&slot, v) in slots.iter().zip(values) {
+        match slot {
+            ParamSlot::MeanReversion => rev = v,
+            ParamSlot::Beta(j) => params[j][0] = v,
+            ParamSlot::Nu(j) => params[j][1] = v,
+            ParamSlot::Rho(j) => params[j][2] = v,
+        }
+    }
+    (rev, params)
+}
+
 fn validate_observation_counts(
     market: &DatedCmsMarket,
     weights: &[Vec<f64>],
     calibration_type: CmsCalibrationType,
     n_params: usize,
 ) -> Result<usize, CmsMarketError> {
-    let include_cap_floors = matches!(
-        calibration_type,
-        CmsCalibrationType::OnSpreadAndCapFloor | CmsCalibrationType::OnPriceAndCapFloor
-    );
+    super::check_weights(
+        weights,
+        market.swap_lengths.len(),
+        market.swap_indices.len(),
+    )?;
+    let include_cap_floors = calibration_type.includes_caps();
     let n_active_obs = weights.iter().flatten().filter(|&&w| w > 0.).count()
         + if include_cap_floors {
             market
@@ -690,11 +710,23 @@ fn validate_observation_counts(
         })
 }
 
+fn residual_rms(residuals: &DVector<f64>) -> f64 {
+    let peak = residuals.amax();
+    if peak == 0. {
+        return 0.;
+    }
+    let sum = residuals.iter().map(|r| (r / peak).powi(2)).sum::<f64>();
+    peak * (sum / residuals.len() as f64).sqrt()
+}
+
 fn check_jacobian_rank(
     j_sol: DMatrix<f64>,
     p: usize,
     rank_tolerance: f64,
 ) -> Result<(Vec<f64>, f64), CmsMarketError> {
+    if !j_sol.iter().all(|v| v.is_finite()) {
+        return Err(CmsMarketError::NoConvergence);
+    }
     let sv = j_sol.svd(false, false).singular_values;
     let (s_max, s_min) = (sv[0], sv[p - 1]);
     if !s_max.is_finite() || !s_min.is_finite() || s_max <= 0. || s_min <= rank_tolerance * s_max {
@@ -784,46 +816,14 @@ pub fn calibrate_cms_sabr_and_reversion<
 
         for base in (0..p).step_by(CHUNK) {
             let width = (p - base).min(CHUNK);
-            let mut mean_rev = match reversion_spec {
-                CmsParamSpec::Fixed(v) => Dual::<CHUNK>::from_value(v),
-                CmsParamSpec::Free { .. } => Dual::from_value(0.),
-            };
-            let mut betas: Vec<Dual<CHUNK>> = tenor_sabr_specs
-                .iter()
-                .map(|s| match s.beta {
-                    CmsParamSpec::Fixed(v) => Dual::from_value(v),
-                    CmsParamSpec::Free { .. } => Dual::from_value(0.),
-                })
-                .collect();
-            let mut nus: Vec<Dual<CHUNK>> = tenor_sabr_specs
-                .iter()
-                .map(|s| match s.nu {
-                    CmsParamSpec::Fixed(v) => Dual::from_value(v),
-                    CmsParamSpec::Free { .. } => Dual::from_value(0.),
-                })
-                .collect();
-            let mut rhos: Vec<Dual<CHUNK>> = tenor_sabr_specs
-                .iter()
-                .map(|s| match s.rho {
-                    CmsParamSpec::Fixed(v) => Dual::from_value(v),
-                    CmsParamSpec::Free { .. } => Dual::from_value(0.),
-                })
-                .collect();
-
-            for (idx, (&slot, &val)) in slots.iter().zip(x).enumerate() {
-                let d = if idx >= base && idx < base + width {
-                    Dual::<CHUNK>::variable(val, idx - base)
+            let seeded = x.iter().enumerate().map(|(i, &v)| {
+                if (base..base + width).contains(&i) {
+                    Dual::<CHUNK>::variable(v, i - base)
                 } else {
-                    Dual::<CHUNK>::from_value(val)
-                };
-                match slot {
-                    ParamSlot::MeanReversion => mean_rev = d,
-                    ParamSlot::Beta(j) => betas[j] = d,
-                    ParamSlot::Nu(j) => nus[j] = d,
-                    ParamSlot::Rho(j) => rhos[j] = d,
+                    Dual::from_value(v)
                 }
-            }
-
+            });
+            let (mean_rev, params) = unpack_sabr(reversion_spec, tenor_sabr_specs, &slots, seeded);
             let ibor_mkt = IndexMarket {
                 as_of: market.as_of,
                 history: ibor_fixings,
@@ -854,7 +854,7 @@ pub fn calibrate_cms_sabr_and_reversion<
                 discount_clock,
                 pricer,
                 mean_rev,
-                |col, q| eval_sabr_smile_from_atm(atm_vol, q, betas[col], nus[col], rhos[col]),
+                sabr_lookup(atm_vol, &params),
             )?;
             let res_ad = build_residual_vector(
                 market,
@@ -867,9 +867,6 @@ pub fn calibrate_cms_sabr_and_reversion<
                 &cf,
             )?;
             for (row, z) in res_ad.iter().enumerate() {
-                if !z.all_lanes_finite() {
-                    return Err(CmsMarketError::NoConvergence);
-                }
                 if base == 0 {
                     r_out[row] = z.val;
                 }
@@ -881,43 +878,23 @@ pub fn calibrate_cms_sabr_and_reversion<
         Ok((r_out, j_out))
     };
 
-    // Validate initial point first.
-    let _ = eval_ad(&init)?;
-    let (x_sol, r_sol, j_sol, converged) =
-        solve_bounded_least_squares(&init, &lower, &upper, n_res, cfg, eval_ad)?;
+    let (x_sol, j_sol, converged) = solve_bounded_least_squares(
+        &init,
+        &lower,
+        &upper,
+        n_res,
+        cfg,
+        market.convention.notional,
+        eval_ad,
+    )?;
 
     let (singular_values, condition_number) = check_jacobian_rank(j_sol, p, cfg.rank_tolerance)?;
 
-    let mut mean_reversion = match reversion_spec {
-        CmsParamSpec::Fixed(v) => v,
-        CmsParamSpec::Free { .. } => 0.,
-    };
-    let mut tenor_sabr: Vec<CalibratedTenorSabr> = tenor_sabr_specs
+    let (mean_reversion, params) = unpack_sabr(reversion_spec, tenor_sabr_specs, &slots, x_sol);
+    let tenor_sabr: Vec<_> = params
         .iter()
-        .map(|s| CalibratedTenorSabr {
-            beta: match s.beta {
-                CmsParamSpec::Fixed(v) => v,
-                CmsParamSpec::Free { .. } => 0.,
-            },
-            nu: match s.nu {
-                CmsParamSpec::Fixed(v) => v,
-                CmsParamSpec::Free { .. } => 0.,
-            },
-            rho: match s.rho {
-                CmsParamSpec::Fixed(v) => v,
-                CmsParamSpec::Free { .. } => 0.,
-            },
-        })
+        .map(|&[beta, nu, rho]| CalibratedTenorSabr { beta, nu, rho })
         .collect();
-
-    for (&slot, &val) in slots.iter().zip(&x_sol) {
-        match slot {
-            ParamSlot::MeanReversion => mean_reversion = val,
-            ParamSlot::Beta(j) => tenor_sabr[j].beta = val,
-            ParamSlot::Nu(j) => tenor_sabr[j].nu = val,
-            ParamSlot::Rho(j) => tenor_sabr[j].rho = val,
-        }
-    }
 
     let ibor_mkt_f64 = IndexMarket {
         as_of: market.as_of,
@@ -950,13 +927,11 @@ pub fn calibrate_cms_sabr_and_reversion<
         discount_clock,
         pricer,
         mean_reversion,
-        |col, q| {
-            let p_col = tenor_sabr[col];
-            eval_sabr_smile_from_atm(atm_vol, q, p_col.beta, p_col.nu, p_col.rho)
-        },
+        sabr_lookup(atm_vol, &params),
     )?;
 
-    let weighted_error = (r_sol.dot(&r_sol) / n_res as f64).sqrt();
+    let r_sol = sheet_residuals(&sheet, market, weights, cfg.calibration_type)?;
+    let weighted_error = residual_rms(&r_sol);
     Ok(CmsSabrCalibrationResult {
         mean_reversion,
         tenor_sabr,
@@ -1031,17 +1006,8 @@ pub fn calibrate_cms_cube_beta<
     } = pack;
 
     let unpack = |x: &[f64]| -> (Vec<f64>, f64) {
-        let mut betas: Vec<f64> = beta_specs
-            .iter()
-            .map(|b| match *b {
-                CmsParamSpec::Fixed(v) => v,
-                CmsParamSpec::Free { .. } => 0.,
-            })
-            .collect();
-        let mut rev = match reversion_spec {
-            CmsParamSpec::Fixed(v) => v,
-            CmsParamSpec::Free { .. } => 0.,
-        };
+        let mut betas: Vec<_> = beta_specs.iter().map(|p| p.initial()).collect();
+        let mut rev = reversion_spec.initial();
         for (&slot, &val) in slots.iter().zip(x) {
             match slot {
                 ParamSlot::Beta(j) => betas[j] = val,
@@ -1052,22 +1018,21 @@ pub fn calibrate_cms_cube_beta<
         (betas, rev)
     };
 
-    let eval_point = |x: &[f64]| -> Result<
-        (DVector<f64>, Vec<DatedSabrSwaptionCube>, CmsMarketSheet),
-        CmsMarketError,
-    > {
-        let (betas, rev) = unpack(x);
-        let mut cubes = Vec::with_capacity(n_idx);
-        for &b in &betas {
-            let mut fit_cfg = sabr_fit_template.clone();
-            fit_cfg.beta = b;
-            cubes.push(DatedSabrSwaptionCube::fit(
-                smile_cube,
-                short_swap_market,
-                long_swap_market,
-                &fit_cfg,
-            )?);
-        }
+    let fit_cube = |beta| {
+        let mut cfg = sabr_fit_template.clone();
+        cfg.beta = beta;
+        DatedSabrSwaptionCube::fit(smile_cube, short_swap_market, long_swap_market, &cfg)
+    };
+    let fit_all = |betas: &[f64]| {
+        betas
+            .iter()
+            .copied()
+            .map(fit_cube)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let eval_point = |cubes: &[DatedSabrSwaptionCube],
+                      rev: f64|
+     -> Result<(DVector<f64>, CmsMarketSheet), CmsMarketError> {
         let sheet = market.evaluate(
             ibor_market,
             swap_markets,
@@ -1081,27 +1046,14 @@ pub fn calibrate_cms_cube_beta<
                     .map_err(|_| CmsError::InvalidSmile)
             },
         )?;
-        let flt: Vec<(f64, f64)> = sheet
-            .spot_float_leg_npv
-            .iter()
-            .copied()
-            .zip(sheet.spot_float_leg_bps.iter().copied())
-            .collect();
-        let vec_res = build_residual_vector(
-            market,
-            weights,
-            cfg.calibration_type,
-            &flt,
-            &sheet.mdl_spreads,
-            &sheet.mdl_spot_cms_leg_npv,
-            &sheet.mdl_fwd_cms_leg_npv,
-            &sheet.cap_floor_mdl_prices,
-        )?;
-        Ok((DVector::from_vec(vec_res), cubes, sheet))
+        let residuals = sheet_residuals(&sheet, market, weights, cfg.calibration_type)?;
+        Ok((residuals, sheet))
     };
 
     let eval_res_jac = |x: &[f64]| -> Result<(DVector<f64>, DMatrix<f64>), CmsMarketError> {
-        let (r0, _, _) = eval_point(x)?;
+        let (betas, rev) = unpack(x);
+        let mut cubes = fit_all(&betas)?;
+        let (r0, _) = eval_point(&cubes, rev)?;
         let mut jac = DMatrix::zeros(n_res, p);
         let eps = 1e-5;
         for k in 0..p {
@@ -1112,12 +1064,23 @@ pub fn calibrate_cms_cube_beta<
             if span <= 0. {
                 return Err(CmsMarketError::InvalidParameters);
             }
-            let mut x_hi = x.to_vec();
-            let mut x_lo = x.to_vec();
-            x_hi[k] = xp;
-            x_lo[k] = xm;
-            let (rp, _, _) = eval_point(&x_hi)?;
-            let (rm, _, _) = eval_point(&x_lo)?;
+            // The smile fit is independent of mean reversion. A beta bump
+            // affects only its own swap tenor, so refit just that column.
+            let mut trial = |v: f64| -> Result<DVector<f64>, CmsMarketError> {
+                if v == x[k] {
+                    return Ok(r0.clone());
+                }
+                if let ParamSlot::Beta(j) = slots[k] {
+                    let original = std::mem::replace(&mut cubes[j], fit_cube(v)?);
+                    let (r, _) = eval_point(&cubes, rev)?;
+                    cubes[j] = original;
+                    Ok(r)
+                } else {
+                    Ok(eval_point(&cubes, v)?.0)
+                }
+            };
+            let rp = trial(xp)?;
+            let rm = trial(xm)?;
             for row in 0..n_res {
                 jac[(row, k)] = (rp[row] - rm[row]) / span;
             }
@@ -1125,15 +1088,25 @@ pub fn calibrate_cms_cube_beta<
         Ok((r0, jac))
     };
 
-    let _ = eval_point(&init)?;
-    let (x_sol, r_sol, j_sol, _) =
-        solve_bounded_least_squares(&init, &lower, &upper, n_res, cfg, eval_res_jac)?;
+    let (x_sol, j_sol, converged) = solve_bounded_least_squares(
+        &init,
+        &lower,
+        &upper,
+        n_res,
+        cfg,
+        market.convention.notional,
+        eval_res_jac,
+    )?;
+    if !converged {
+        return Err(CmsMarketError::NoConvergence);
+    }
 
     let (singular_values, condition_number) = check_jacobian_rank(j_sol, p, cfg.rank_tolerance)?;
 
     let (betas, mean_reversion) = unpack(&x_sol);
-    let (_, fitted_cubes, sheet) = eval_point(&x_sol)?;
-    let weighted_error = (r_sol.dot(&r_sol) / n_res as f64).sqrt();
+    let fitted_cubes = fit_all(&betas)?;
+    let (r_sol, sheet) = eval_point(&fitted_cubes, mean_reversion)?;
+    let weighted_error = residual_rms(&r_sol);
 
     Ok(CmsCubeBetaCalibrationResult {
         betas,

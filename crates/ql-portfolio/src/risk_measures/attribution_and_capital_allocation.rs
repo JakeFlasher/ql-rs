@@ -1,7 +1,11 @@
 //! Euler and axiomatic capital allocation, factor/Brinson/fixed-income/timing attribution, and ENB.
 
-use super::empirical_and_drawdown::{gaussian_expected_shortfall, validate_confidence};
-use ql_ad::{Real, TapeScope, TapeVar};
+use super::empirical_and_drawdown::{
+    EmpiricalTail, dot, gaussian_expected_shortfall, validate_confidence,
+};
+use crate::allocation::{binary_unit, euler_exposures, exposure_unit, rank_one_euler};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope, TapeVar};
+use ql_math::sample_moments::OrderedSum;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EulerRiskAllocation {
@@ -11,6 +15,33 @@ pub struct EulerRiskAllocation {
 }
 
 pub type EulerEsAllocation = EulerRiskAllocation;
+
+// A rounded factorization or rounded component risks can mask the hedge.
+// Contract the quoted covariance before rounding in that case.
+fn hedge_variance<T: Real>(
+    variance: T,
+    peak: f64,
+    weights: &[T],
+    scale: Wide,
+    covariance: impl Fn(usize, usize) -> T,
+) -> T {
+    if peak == 0. || variance.val() > f64::EPSILON.sqrt() * peak * peak {
+        return variance;
+    }
+    let mut terms = Vec::with_capacity(weights.len() * weights.len());
+    for (i, &a) in weights.iter().enumerate() {
+        for (j, &b) in weights.iter().enumerate() {
+            terms.push((scale, [a, covariance(i, j), b]));
+        }
+    }
+    TapeScope::rollback_on_err(|| {
+        let direct = T::sum_products(&terms);
+        (direct.val() >= 0. && direct.all_lanes_finite())
+            .then_some(direct)
+            .ok_or(())
+    })
+    .unwrap_or(variance)
+}
 
 /// Euler allocation of Gaussian ES through one reverse tape pass.
 pub fn euler_gaussian_es_allocation_aad(
@@ -29,26 +60,49 @@ pub fn euler_gaussian_es_allocation_aad(
             component_es: vec![0.0; weights.len()],
         };
     }
+    let factors = crate::allocation::hedge_factors(covariance, weights);
+    gaussian_es_with_flag(means, covariance, weights, confidence, factors.as_ref()).allocation
+}
+
+fn gaussian_es_with_flag(
+    means: &[f64],
+    covariance: &[Vec<f64>],
+    weights: &[f64],
+    confidence: f64,
+    factors: Option<&crate::allocation::CovarianceFactors>,
+) -> CheckedEulerRiskAllocationV16 {
     let guard = TapeScope::guard_with_capacity(weights.len() * weights.len() * 4 + 32);
     let vars: Vec<TapeVar<f64>> = weights
         .iter()
         .map(|&w| TapeScope::with_active(|tape| tape.input(w)))
         .collect();
-    let mut mean = TapeVar::zero();
-    for (x, &m) in vars.iter().zip(means) {
-        mean += *x * m;
-    }
-    let mut variance = TapeVar::zero();
-    for i in 0..vars.len() {
-        variance += covariance[i][i] * vars[i] * vars[i];
-        for j in (i + 1)..vars.len() {
-            variance += (covariance[i][j] + covariance[j][i]) * vars[i] * vars[j];
+    let terms: Vec<_> = vars
+        .iter()
+        .zip(means)
+        .map(|(&w, &m)| (Wide::from_f64(m), [w]))
+        .collect();
+    let mean = TapeVar::sum_products(&terms);
+    let (exposures, unit, peak) = euler_exposures(covariance, &vars);
+    let variance = if let Some(factors) = factors {
+        factors.variance(&exposures)
+    } else {
+        let mut value = TapeVar::zero();
+        for i in 0..exposures.len() {
+            value += covariance[i][i] * exposures[i] * exposures[i];
+            for j in (i + 1)..exposures.len() {
+                value += (covariance[i][j] + covariance[j][i]) * exposures[i] * exposures[j];
+            }
         }
-    }
-    let sigma = if variance.val == 0.0 {
+        value
+    };
+    let variance = hedge_variance(variance, peak, &exposures, Wide::from_f64(1.), |i, j| {
+        TapeVar::from_f64(covariance[i][j])
+    });
+    let non_differentiable = variance.val == 0.0;
+    let sigma = if non_differentiable {
         TapeVar::zero()
     } else {
-        variance.sqrt()
+        variance.sqrt() * unit
     };
     let es = gaussian_expected_shortfall(mean, sigma, confidence);
     let adjoints = TapeScope::gradient_from(es);
@@ -58,13 +112,16 @@ pub fn euler_gaussian_es_allocation_aad(
         .zip(&marginal)
         .map(|(&w, &m)| w * m)
         .collect();
-    let result = EulerRiskAllocation {
+    let allocation = EulerRiskAllocation {
         es: es.val,
         marginal_es: marginal,
         component_es: component,
     };
     let _ = guard.stop();
-    result
+    CheckedEulerRiskAllocationV16 {
+        allocation,
+        non_differentiable,
+    }
 }
 
 /// Exact scenario Euler allocation using the fractional Acerbi--Tasche tail
@@ -85,30 +142,14 @@ pub fn euler_scenario_es_allocation(
     let mut pnl: Vec<(f64, usize)> = scenarios
         .iter()
         .enumerate()
-        .map(|(i, row)| (row.iter().zip(weights).map(|(r, w)| r * w).sum(), i))
+        .map(|(i, row)| (dot(row, weights), i))
         .collect();
     pnl.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mass = scenarios.len() as f64 * alpha;
-    let whole = mass.floor() as usize;
-    let theta = mass - whole as f64;
-    let mut marginal = vec![0.0; weights.len()];
-    for (_, index) in pnl.iter().take(whole) {
-        for (j, value) in scenarios[*index].iter().enumerate() {
-            marginal[j] -= *value / mass;
-        }
-    }
-    if whole < pnl.len() {
-        let (_, index) = pnl[whole];
-        for (j, value) in scenarios[index].iter().enumerate() {
-            marginal[j] -= theta * *value / mass;
-        }
-    }
-    let es = -pnl.iter().take(whole).map(|(x, _)| x).sum::<f64>() / mass
-        - if whole < pnl.len() {
-            theta * pnl[whole].0 / mass
-        } else {
-            0.0
-        };
+    let tail = EmpiricalTail::new(scenarios.len(), alpha);
+    let es = -tail.average(&pnl, |row| row.0);
+    let marginal: Vec<_> = (0..weights.len())
+        .map(|j| -tail.average(&pnl, |&(_, i)| scenarios[i][j]))
+        .collect();
     let component: Vec<f64> = weights
         .iter()
         .zip(&marginal)
@@ -151,34 +192,13 @@ pub fn try_euler_gaussian_es_allocation_v16(
     {
         return Err("invalid ES input");
     }
-    let scale = covariance
-        .iter()
-        .flatten()
-        .map(|v| v.abs())
-        .fold(0.0, f64::max);
-    let normalized = nalgebra::DMatrix::from_fn(n, n, |i, j| {
-        if scale == 0.0 {
-            0.0
-        } else {
-            covariance[i][j] / scale
-        }
-    });
-    for i in 0..n {
-        for j in 0..n {
-            if (normalized[(i, j)] - normalized[(j, i)]).abs() > 32.0 * f64::EPSILON {
-                return Err("asymmetric covariance");
-            }
-        }
-    }
-    if normalized
-        .symmetric_eigen()
-        .eigenvalues
-        .iter()
-        .any(|v| *v < -64.0 * f64::EPSILON * n as f64)
-    {
-        return Err("indefinite covariance");
-    }
-    let allocation = euler_gaussian_es_allocation_aad(means, covariance, weights, confidence);
+    let factors =
+        crate::allocation::validate_covariance(covariance, true).map_err(|e| match e {
+            crate::AllocationError::InvalidDimensions => "asymmetric covariance",
+            _ => "indefinite covariance",
+        })?;
+    let report = gaussian_es_with_flag(means, covariance, weights, confidence, Some(&factors));
+    let allocation = &report.allocation;
     if !allocation.es.is_finite()
         || allocation
             .marginal_es
@@ -188,21 +208,7 @@ pub fn try_euler_gaussian_es_allocation_v16(
     {
         return Err("non-finite ES output");
     }
-    let variance = weights
-        .iter()
-        .enumerate()
-        .map(|(i, w)| {
-            w * covariance[i]
-                .iter()
-                .zip(weights)
-                .map(|(c, w)| c * w)
-                .sum::<f64>()
-        })
-        .sum::<f64>();
-    Ok(CheckedEulerRiskAllocationV16 {
-        allocation,
-        non_differentiable: variance == 0.0,
-    })
+    Ok(report)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -222,43 +228,98 @@ pub fn factor_risk_attribution<T: Real>(
     factor_covariance: &[Vec<T>],
     idiosyncratic_vars: &[T],
 ) -> FactorRiskAttribution<T> {
-    let n = weights
-        .len()
-        .min(factor_loadings.len())
-        .min(idiosyncratic_vars.len());
+    let n = weights.len();
     let k = factor_covariance.len();
-    let mut betas = vec![T::zero(); k];
-    for i in 0..n {
-        for f in 0..k.min(factor_loadings[i].len()) {
-            betas[f] += weights[i] * factor_loadings[i][f];
-        }
-    }
-    let mut sigma_f_beta = vec![T::zero(); k];
-    let mut sys_var = T::zero();
-    for a in 0..k {
-        for b in 0..k.min(factor_covariance[a].len()) {
-            sigma_f_beta[a] += factor_covariance[a][b] * betas[b];
-        }
-        sys_var += betas[a] * sigma_f_beta[a];
-    }
-    let mut idio_var = T::zero();
-    for i in 0..n {
-        idio_var += weights[i] * weights[i] * idiosyncratic_vars[i];
-    }
-    let tot_var = (sys_var + idio_var).max_val(T::from_f64(1e-16));
-    let tot_vol = tot_var.sqrt();
-    let frc: Vec<T> = (0..k)
-        .map(|a| betas[a] * sigma_f_beta[a] / tot_vol)
+    assert!(
+        factor_loadings.len() == n
+            && idiosyncratic_vars.len() == n
+            && factor_loadings
+                .iter()
+                .chain(factor_covariance)
+                .all(|row| row.len() == k),
+        "inconsistent factor dimensions"
+    );
+    let one = Wide::from_f64(1.);
+    let betas: Vec<_> = (0..k)
+        .map(|f| {
+            let terms: Vec<_> = (0..n)
+                .map(|i| (one, [weights[i], factor_loadings[i][f]]))
+                .collect();
+            T::sum_products(&terms)
+        })
         .collect();
-    let irc = idio_var / tot_vol;
+    if idiosyncratic_vars
+        .iter()
+        .all(|v| v.same_value_and_risk(&T::zero()))
+        && let Some((sigma, risk)) = rank_one_euler(factor_covariance, &betas)
+    {
+        return FactorRiskAttribution {
+            total_volatility: sigma,
+            systematic_volatility: sigma,
+            idiosyncratic_volatility: T::zero(),
+            portfolio_betas: betas,
+            factor_risk_contributions: risk,
+            idiosyncratic_risk_contribution: T::zero(),
+            r_squared: if sigma.val() == 0. {
+                T::zero()
+            } else {
+                T::one()
+            },
+        };
+    }
+    // Scale variance terms by a common exposure before rounding.
+    let systematic = betas.iter().enumerate().map(|(i, b)| {
+        let v = factor_covariance[i][i].val();
+        b.val().abs() * v.abs().sqrt()
+    });
+    let specific = weights
+        .iter()
+        .zip(idiosyncratic_vars)
+        .map(|(w, v)| w.val().abs() * v.val().abs().sqrt());
+    let peak = systematic.fold(0., f64::max);
+    let unit = exposure_unit(specific.fold(peak, f64::max));
+    let scale = one / unit / unit;
+    let components: Vec<_> = factor_covariance
+        .iter()
+        .zip(&betas)
+        .map(|(row, &b)| {
+            let terms: Vec<_> = row
+                .iter()
+                .zip(&betas)
+                .map(|(&c, &x)| (scale, [b, c, x]))
+                .collect();
+            T::sum_products(&terms)
+        })
+        .collect();
+    let sys_var = hedge_variance(
+        dot(&components, &vec![T::one(); k]),
+        peak / unit,
+        &betas,
+        scale,
+        |i, j| factor_covariance[i][j],
+    );
+    let terms: Vec<_> = (0..n)
+        .map(|i| (scale, [weights[i], weights[i], idiosyncratic_vars[i]]))
+        .collect();
+    let idio_var = T::sum_products(&terms);
+    // At the origin select the zero norm subgradient, as for Gaussian ES.
+    let volatility = |v: T| if v.val() <= 0. { T::zero() } else { v.sqrt() };
+    let tot_var = sys_var + idio_var;
+    let tot_vol = volatility(tot_var);
+    let (frc, irc, r_squared) = if tot_vol.val() == 0. {
+        (vec![T::zero(); k], T::zero(), T::zero())
+    } else {
+        let frc = components.iter().map(|&v| v / tot_vol * unit).collect();
+        (frc, idio_var / tot_vol * unit, sys_var / tot_var)
+    };
     FactorRiskAttribution {
-        total_volatility: tot_vol,
-        systematic_volatility: sys_var.max_val(T::zero()).sqrt(),
-        idiosyncratic_volatility: idio_var.max_val(T::zero()).sqrt(),
+        total_volatility: tot_vol * unit,
+        systematic_volatility: volatility(sys_var) * unit,
+        idiosyncratic_volatility: volatility(idio_var) * unit,
         portfolio_betas: betas,
         factor_risk_contributions: frc,
         idiosyncratic_risk_contribution: irc,
-        r_squared: sys_var / tot_var,
+        r_squared,
     }
 }
 
@@ -270,141 +331,141 @@ pub struct MinimumTorsionEnbReport<T: Real> {
     pub portfolio_variance: T,
 }
 
-fn invert_square_matrix_into<T: Real>(
-    mat: &[Vec<T>],
-    scratch_a: &mut [Vec<T>],
-    scratch_inv: &mut [Vec<T>],
-    out: &mut [Vec<T>],
-) -> Result<(), String> {
-    let n = mat.len();
-    for i in 0..n {
-        for j in 0..n {
-            scratch_a[i][j] = mat[i][j];
-            scratch_inv[i][j] = T::zero();
-        }
+// Apply the principal root of the correlation matrix to σ ∘ w.
+// The SVD of the validated correlation factor gives C = U D² Uᵀ.
+fn torsion_exposures<T: Real>(
+    weights: &[T],
+    cov: &[Vec<T>],
+    loading: &[Vec<f64>],
+) -> Result<Vec<T>, String> {
+    use nalgebra::{DMatrix, linalg::SVD};
+
+    let n = weights.len();
+    let sig: Vec<_> = (0..n).map(|i| cov[i][i].sqrt()).collect();
+    let x: Vec<_> = weights.iter().zip(&sig).map(|(&w, &s)| s * w).collect();
+    let correlation = |i: usize, j: usize| {
+        let (a, b) = if sig[i].val() < sig[j].val() {
+            (sig[i], sig[j])
+        } else {
+            (sig[j], sig[i])
+        };
+        (cov[i][j] / a / b + cov[j][i] / a / b) * 0.5
+    };
+    if n == 1 {
+        return Ok(x);
     }
-    for (i, row) in scratch_inv.iter_mut().enumerate().take(n) {
-        row[i] = T::one();
+    if n == 2 {
+        // Explicit common and spread modes also avoid cancellation in a near hedge.
+        let r = correlation(0, 1);
+        let plus = (T::one() + r).sqrt() * 0.5 * (x[0] + x[1]);
+        let minus = (T::one() - r).sqrt() * 0.5 * (x[0] - x[1]);
+        return Ok(vec![plus + minus, plus - minus]);
     }
-    for col in 0..n {
-        let mut pivot = col;
-        let mut max_abs = scratch_a[col][col].val().abs();
-        for (r, row) in scratch_a.iter().enumerate().take(n).skip(col + 1) {
-            let v = row[col].val().abs();
-            if v > max_abs {
-                max_abs = v;
-                pivot = r;
+    let factor = DMatrix::from_fn(n, n, |i, j| loading[i][j] / sig[i].val());
+    let svd = SVD::try_new_unordered(factor, true, false, f64::EPSILON, n.saturating_mul(64))
+        .ok_or("correlation square root did not converge")?;
+    let u = svd.u.ok_or("missing correlation modes")?;
+    let d = svd.singular_values;
+    if d.iter().any(|v| !v.is_finite() || *v <= 0.) {
+        return Err("singular correlation square root".into());
+    }
+    let rotate = |input: &[T], transpose: bool| -> Vec<T> {
+        (0..n)
+            .map(|i| {
+                (0..n).fold(T::zero(), |sum, j| {
+                    sum + input[j] * if transpose { u[(j, i)] } else { u[(i, j)] }
+                })
+            })
+            .collect()
+    };
+    let modes = rotate(&x, true);
+    let mut out: Vec<_> = (0..n).map(|i| modes[i] * d[i]).collect();
+    if cov
+        .iter()
+        .flatten()
+        .any(|x| x.has_nonzero_derivative_lanes())
+    {
+        // In the eigenbasis the first and quadratic corrections solve
+        // D K + K D = Uᵀ δC U and D L + L D = −K². Repeated roots are safe.
+        let mut delta_u = vec![vec![T::zero(); n]; n];
+        for i in 0..n {
+            for j in 0..i {
+                let r = correlation(i, j);
+                let delta = r - r.val();
+                for k in 0..n {
+                    delta_u[i][k] += delta * u[(j, k)];
+                    delta_u[j][k] += delta * u[(i, k)];
+                }
             }
         }
-        if max_abs < 1e-14 {
-            return Err("singular matrix in Denman-Beavers".into());
-        }
-        if pivot != col {
-            scratch_a.swap(pivot, col);
-            scratch_inv.swap(pivot, col);
-        }
-        let diag = scratch_a[col][col];
-        for j in 0..n {
-            scratch_a[col][j] /= diag;
-            scratch_inv[col][j] /= diag;
-        }
-        for r in 0..n {
-            if r == col {
-                continue;
+        let mut first = vec![vec![T::zero(); n]; n];
+        for i in 0..n {
+            for j in 0..=i {
+                let h = (0..n).fold(T::zero(), |v, k| v + delta_u[k][j] * u[(k, i)]);
+                first[i][j] = h / (d[i] + d[j]);
+                first[j][i] = first[i][j];
             }
-            let factor = scratch_a[r][col];
+        }
+        for i in 0..n {
             for j in 0..n {
-                let a_cj = scratch_a[col][j];
-                let inv_cj = scratch_inv[col][j];
-                scratch_a[r][j] -= factor * a_cj;
-                scratch_inv[r][j] -= factor * inv_cj;
+                let mut correction = first[i][j];
+                if T::needs_second_order() {
+                    let square = (0..n).fold(T::zero(), |v, k| v + first[i][k] * first[k][j]);
+                    correction -= square / (d[i] + d[j]);
+                }
+                out[i] += correction * modes[j];
             }
         }
     }
-    for i in 0..n {
-        for j in 0..n {
-            out[i][j] = scratch_inv[i][j];
-        }
-    }
-    Ok(())
+    Ok(rotate(&out, false))
 }
 
+/// Effective number of bets from Meucci's Riccati approximation to minimum
+/// torsion. This uses the principal correlation square root and requires
+/// a positive-definite covariance. The zero portfolio has no risk shares
+/// and retains the zero-entropy convention (one effective bet).
 pub fn try_effective_number_of_bets_minimum_torsion<T: Real>(
     weights: &[T],
     cov: &[Vec<T>],
 ) -> Result<MinimumTorsionEnbReport<T>, String> {
     TapeScope::rollback_on_err(|| {
-        let n = weights.len();
-        if n == 0
-            || cov.len() != n
-            || cov.iter().any(|r| r.len() != n)
-            || weights.iter().any(|x| !x.val().is_finite())
-            || cov.iter().flatten().any(|x| !x.val().is_finite())
-        {
-            return Err("invalid dimensions".into());
+        if weights.len() != cov.len() || weights.iter().any(|x| !x.all_lanes_finite()) {
+            return Err("invalid dimensions or weights".into());
         }
-        let mut sig = Vec::with_capacity(n);
-        for (i, row) in cov.iter().enumerate().take(n) {
-            if row[i].val() <= 0.0 {
-                return Err("non-positive diagonal variance".into());
+        let (_, loading) = ql_math::covariance_factors(cov, false)
+            .map_err(|_| "invalid or singular covariance")?;
+        let exposures = torsion_exposures(weights, cov, &loading)?;
+        let contributions: Vec<_> = exposures.iter().map(|&x| x * x).collect();
+        let variance = contributions.iter().fold(T::zero(), |s, &x| s + x);
+        if !variance.all_lanes_finite() || contributions.iter().any(|v| !v.all_lanes_finite()) {
+            return Err("non-finite torsion variance".into());
+        }
+        let scale = exposures.iter().map(|x| x.val().abs()).fold(0., f64::max);
+        let mut p = vec![T::zero(); weights.len()];
+        let mut entropy = T::zero();
+        if scale > 0. {
+            let mut total = T::zero();
+            for (v, &x) in p.iter_mut().zip(&exposures) {
+                let y = x / scale;
+                *v = y * y;
+                total += *v;
             }
-            sig.push(row[i].sqrt());
-        }
-        let mut y_mat = vec![vec![T::zero(); n]; n];
-        let mut z_mat = vec![vec![T::zero(); n]; n];
-        for i in 0..n {
-            z_mat[i][i] = T::one();
-            for j in 0..n {
-                y_mat[i][j] = if i == j {
-                    T::one()
-                } else {
-                    (cov[i][j] / (sig[i] * sig[j]))
-                        .max_val(T::from_f64(-0.999))
-                        .min_val(T::from_f64(0.999))
-                };
-            }
-        }
-        // 8-step Denman-Beavers quadratic iteration for C^{1/2} (y_mat) and C^{-1/2} (z_mat)
-        let mut y_inv = vec![vec![T::zero(); n]; n];
-        let mut z_inv = vec![vec![T::zero(); n]; n];
-        let mut scratch_a = vec![vec![T::zero(); n]; n];
-        let mut scratch_inv = vec![vec![T::zero(); n]; n];
-        for _ in 0..8 {
-            invert_square_matrix_into(&y_mat, &mut scratch_a, &mut scratch_inv, &mut y_inv)?;
-            invert_square_matrix_into(&z_mat, &mut scratch_a, &mut scratch_inv, &mut z_inv)?;
-            for i in 0..n {
-                for j in 0..n {
-                    y_mat[i][j] = (y_mat[i][j] + z_inv[i][j]) * 0.5;
-                    z_mat[i][j] = (z_mat[i][j] + y_inv[i][j]) * 0.5;
+            for v in &mut p {
+                *v /= total;
+                if v.val() > 0. {
+                    entropy -= *v * v.ln();
                 }
             }
         }
-        // Uncorrelated Riccati / minimum-torsion bet exposures b_i = \sum_j C^{1/2}_{ij} \sigma_j w_j
-        let mut v = Vec::with_capacity(n);
-        let mut total = T::zero();
-        for row in y_mat.iter().take(n) {
-            let mut b_i = T::zero();
-            for j in 0..n {
-                b_i += row[j] * sig[j] * weights[j];
-            }
-            let v_i = b_i * b_i;
-            v.push(v_i);
-            total += v_i;
+        let enb = entropy.exp();
+        if !enb.all_lanes_finite() || p.iter().any(|v| !v.all_lanes_finite()) {
+            return Err("non-finite torsion probabilities".into());
         }
-        let total_safe = total.max_val(T::from_f64(1e-30));
-        let p: Vec<T> = v.iter().map(|&x| x / total_safe).collect();
-        let ent = p
-            .iter()
-            .map(|&x| {
-                let q = x.max_val(T::from_f64(1e-16));
-                -q * q.ln()
-            })
-            .fold(T::zero(), |a, b| a + b);
         Ok(MinimumTorsionEnbReport {
-            enb: ent.exp(),
-            risk_contributions: v,
+            enb,
+            risk_contributions: contributions,
             probabilities: p,
-            portfolio_variance: total,
+            portfolio_variance: variance,
         })
     })
 }
@@ -431,111 +492,198 @@ pub struct BaconCarinoMultiPeriodBrinsonSpec<T: Real = f64> {
 pub struct BaconCarinoMultiPeriodBrinsonReport<T: Real = f64> {
     pub cumulative_portfolio_return: T,
     pub cumulative_benchmark_return: T,
+    /// Relative wealth, (1 + cumulative portfolio return) / (1 + cumulative benchmark return) − 1.
     pub total_geometric_active_return: T,
+    /// Cariño effects add to the arithmetic difference in cumulative returns.
     pub carino_linked_allocation_total: T,
     pub carino_linked_selection_total: T,
     pub carino_linked_interaction_total: T,
+    /// Arithmetic active return less the three linked effects.
     pub multi_period_linking_residual: T,
     pub karnosky_singer_currency_allocation: T,
     pub karnosky_singer_local_excess_allocation: T,
 }
 
-fn psi_bc<T: Real>(x: T, y: T) -> T {
-    let d = x - y;
-    let m = (T::from_f64(2.0) + x + y) / T::from_f64(2.0);
-    if d.val().abs() > 1e-7 {
-        ((T::one() + x).ln() - (T::one() + y).ln()) / d
+// Divided difference of log(1+r). Near equality the relative change
+// preserves both derivatives, including the curvature at a tie.
+fn carino<T: Real>(p: T, b: T) -> T {
+    // Reversing the same two returns must produce exactly the same multiplier.
+    let (p, b) = if p.val() < b.val() { (b, p) } else { (p, b) };
+    let d = p - b;
+    let base = b + 1.;
+    if d.val().abs() <= 0.25 * base.val() {
+        ql_math::ou_moments::log_ratio(d / base) / base
     } else {
-        (T::one() + d * d / (T::from_f64(12.0) * m * m)) / m
+        (p.ln_1p() - b.ln_1p()) / d
     }
 }
 
+struct Link<T> {
+    portfolio: T,
+    benchmark: T,
+    arithmetic: T,
+    log_relative: T,
+    carino: T,
+    menchero: T,
+}
+
+// Keep even small corrections when opposite periods offset. The active
+// return can be much smaller than either period's contribution.
+fn linked_total<T: Real>(terms: OrderedSum<T>) -> T {
+    let (main, correction) = terms.split_value();
+    main + correction
+}
+
+// Evaluate both logarithmic means in log wealth. Keep the paired log
+// differences separate, since rounded cumulative returns can coincide.
+fn link_returns<T: Real>(portfolio: &[T], benchmark: &[T]) -> Link<T> {
+    use ql_math::ou_moments::decay_ratio;
+    assert_eq!(
+        portfolio.len(),
+        benchmark.len(),
+        "unpaired return histories"
+    );
+    let compound = |returns: &[T]| {
+        let mut acc = OrderedSum::default();
+        for &r in returns {
+            acc.add(r.ln_1p());
+        }
+        acc.value()
+    };
+    let p = compound(portfolio);
+    let b = compound(benchmark);
+    let mut relative = OrderedSum::default();
+    for (&x, &y) in portfolio.iter().zip(benchmark) {
+        relative.add((x - y) * carino(x, y));
+    }
+    let d = linked_total(relative);
+    let (high, gap, sign) = if d.val() >= 0. {
+        (p, d, 1.)
+    } else {
+        (b, -d, -1.)
+    };
+    let ratio = decay_ratio(gap);
+    let n = portfolio.len() as f64;
+    let menchero = if n == 0. {
+        T::zero()
+    } else {
+        (high * ((n - 1.) / n)).exp() * ratio / decay_ratio(gap / n)
+    };
+    Link {
+        portfolio: p.exp_m1(),
+        benchmark: b.exp_m1(),
+        arithmetic: -(-gap).exp_m1() * high.exp() * sign,
+        log_relative: d,
+        carino: (-high).exp() / ratio,
+        menchero,
+    }
+}
+
+// Brinson–Fachler allocation, selection and interaction for beginning-of-period weights.
+fn brinson_period<T: Real>(wp: &[T], wb: &[T], rp: &[T], rb: &[T]) -> [T; 5] {
+    assert!(
+        wp.len() == wb.len() && wp.len() == rp.len() && wp.len() == rb.len(),
+        "inconsistent sector dimensions"
+    );
+    let p = dot(wp, rp);
+    let b = dot(wb, rb);
+    let mut allocation = T::zero();
+    let mut selection = T::zero();
+    let mut interaction = T::zero();
+    for i in 0..wp.len() {
+        let dw = wp[i] - wb[i];
+        let dr = rp[i] - rb[i];
+        allocation += dw * (rb[i] - b);
+        selection += wb[i] * dr;
+        interaction += dw * dr;
+    }
+    [p, b, allocation, selection, interaction]
+}
+
+fn active_allocation<T: Real>(wp: &[T], wb: &[T], returns: &[T]) -> T {
+    let base = dot(wb, returns);
+    let mut total = T::zero();
+    for i in 0..wp.len() {
+        total += (wp[i] - wb[i]) * (returns[i] - base);
+    }
+    total
+}
+
+/// Link simple period returns with Cariño's arithmetic attribution.
+/// The optional Karnosky–Singer breakdown uses first-period sector weights
+/// and additive local and currency premiums. Trailing sectors without FX
+/// and foreign cash inputs are domestic. Empty FX data omit this breakdown.
 #[inline]
 pub fn evaluate_bacon_carino_brinson_and_karnosky_singer_attribution<T: Real>(
     s: &BaconCarinoMultiPeriodBrinsonSpec<T>,
 ) -> BaconCarinoMultiPeriodBrinsonReport<T> {
     let m = s.portfolio_weights_by_period.len();
-    let mut rp = T::one();
-    let mut rb = T::one();
-    let mut aa = T::zero();
-    let mut ss = T::zero();
-    let mut ii = T::zero();
+    assert!(
+        s.benchmark_weights_by_period.len() == m
+            && s.portfolio_returns_by_period.len() == m
+            && s.benchmark_returns_by_period.len() == m,
+        "inconsistent attribution periods"
+    );
+    let n_fx = s.fx_spot_returns_by_sector.len();
+    assert_eq!(
+        n_fx,
+        s.foreign_cash_rates_by_sector.len(),
+        "unpaired FX and cash rates"
+    );
+    assert!(
+        n_fx == 0 || m > 0 && n_fx <= s.portfolio_weights_by_period[0].len(),
+        "FX data exceed first-period sectors"
+    );
+    let mut rp = Vec::with_capacity(m);
+    let mut rb = Vec::with_capacity(m);
+    let mut aa = OrderedSum::default();
+    let mut ss = OrderedSum::default();
+    let mut ii = OrderedSum::default();
     for t in 0..m {
-        let wp = &s.portfolio_weights_by_period[t];
-        let wb = &s.benchmark_weights_by_period[t];
-        let rp_t = wp
-            .iter()
-            .zip(&s.portfolio_returns_by_period[t])
-            .map(|(w, r)| *w * *r)
-            .fold(T::zero(), |a, x| a + x);
-        let rb_t = wb
-            .iter()
-            .zip(&s.benchmark_returns_by_period[t])
-            .map(|(w, r)| *w * *r)
-            .fold(T::zero(), |a, x| a + x);
-        rp *= T::one() + rp_t;
-        rb *= T::one() + rb_t;
-        let k = psi_bc(rp_t, rb_t);
-        for i in 0..wp.len().min(wb.len()) {
-            let rb_i = s.benchmark_returns_by_period[t][i];
-            let active_i = s.portfolio_returns_by_period[t][i] - rb_i;
-            aa += (wp[i] - wb[i]) * (rb_i - rb_t) * k;
-            ss += wb[i] * active_i * k;
-            ii += (wp[i] - wb[i]) * active_i * k;
+        let [p, b, a, selection, interaction] = brinson_period(
+            &s.portfolio_weights_by_period[t],
+            &s.benchmark_weights_by_period[t],
+            &s.portfolio_returns_by_period[t],
+            &s.benchmark_returns_by_period[t],
+        );
+        rp.push(p);
+        rb.push(b);
+        let k = carino(p, b);
+        aa.add(a * k);
+        ss.add(selection * k);
+        ii.add(interaction * k);
+    }
+    let link = link_returns(&rp, &rb);
+    let alloc = linked_total(aa) / link.carino;
+    let sel = linked_total(ss) / link.carino;
+    let inter = linked_total(ii) / link.carino;
+    let residual = link.arithmetic - (alloc + sel + inter);
+    let (kcur, kloc) = if n_fx == 0 {
+        (T::zero(), T::zero())
+    } else {
+        let wp = &s.portfolio_weights_by_period[0];
+        let wb = &s.benchmark_weights_by_period[0];
+        let mut currency = vec![T::zero(); wp.len()];
+        let mut local = s.benchmark_returns_by_period[0].clone();
+        for i in 0..wp.len() {
+            let cash = if i < n_fx {
+                let foreign = s.foreign_cash_rates_by_sector[i];
+                currency[i] = s.fx_spot_returns_by_sector[i] + foreign - s.domestic_cash_rate;
+                foreign
+            } else {
+                s.domestic_cash_rate
+            };
+            local[i] -= cash;
         }
-    }
-    let a = rp - T::one();
-    let b = rb - T::one();
-    let active = a - b;
-    let k_total = psi_bc(a, b).max_val(T::from_f64(1e-12));
-    let alloc = aa / k_total;
-    let sel = ss / k_total;
-    let inter = ii / k_total;
-    let residual = active - (alloc + sel + inter);
-    let mut rc = Vec::new();
-    let mut rl = Vec::new();
-    for i in 0..s.fx_spot_returns_by_sector.len() {
-        let foreign = s
-            .foreign_cash_rates_by_sector
-            .get(i)
-            .copied()
-            .unwrap_or(T::zero());
-        rc.push(s.fx_spot_returns_by_sector[i] + foreign - s.domestic_cash_rate);
-        let br = s
-            .benchmark_returns_by_period
-            .first()
-            .and_then(|v| v.get(i))
-            .copied()
-            .unwrap_or(T::zero());
-        rl.push(br - foreign);
-    }
-    let wb0 = s
-        .benchmark_weights_by_period
-        .first()
-        .cloned()
-        .unwrap_or_default();
-    let wp0 = s
-        .portfolio_weights_by_period
-        .first()
-        .cloned()
-        .unwrap_or_default();
-    let mut rcb = T::zero();
-    let mut rlb = T::zero();
-    for i in 0..rc.len().min(wb0.len()) {
-        rcb += wb0[i] * rc[i];
-        rlb += wb0[i] * rl[i];
-    }
-    let mut kcur = T::zero();
-    let mut kloc = T::zero();
-    for i in 0..rc.len().min(wp0.len()).min(wb0.len()) {
-        let dw = wp0[i] - wb0[i];
-        kcur += dw * (rc[i] - rcb);
-        kloc += dw * (rl[i] - rlb);
-    }
+        (
+            active_allocation(wp, wb, &currency),
+            active_allocation(wp, wb, &local),
+        )
+    };
     BaconCarinoMultiPeriodBrinsonReport {
-        cumulative_portfolio_return: a,
-        cumulative_benchmark_return: b,
-        total_geometric_active_return: active,
+        cumulative_portfolio_return: link.portfolio,
+        cumulative_benchmark_return: link.benchmark,
+        total_geometric_active_return: link.log_relative.exp_m1(),
         carino_linked_allocation_total: alloc,
         carino_linked_selection_total: sel,
         carino_linked_interaction_total: inter,
@@ -578,6 +726,9 @@ pub struct ColinBaconCampisiFixedIncomeAttributionReport<T: Real = f64> {
     pub karnosky_singer_unhedged_currency_surprise: T,
 }
 
+/// Coupon income and returns are for the attribution period. Yield and spread
+/// changes are decimal shifts. A widening spread lowers local return.
+/// The separate FX overlay uses additive spot and cash returns for that period.
 #[inline]
 pub fn evaluate_colin_bacon_campisi_fixed_income_attribution<T: Real>(
     s: &ColinBaconCampisiFixedIncomeAttributionSpec<T>,
@@ -628,73 +779,78 @@ pub struct KarnoskySingerMencheroAttributionReport<T: Real = f64> {
     pub karnosky_singer_currency_management: T,
     pub karnosky_singer_active_return_error: T,
     pub menchero_natural_scaling_multiplier: T,
+    /// Menchero links the arithmetic difference of the two compounded returns.
     pub cumulative_active_return: T,
     pub menchero_multi_period_linking_error: T,
 }
 
+/// Karnosky–Singer uses continuously compounded returns and separate market
+/// and currency weights. Each list indexes the same local cash rates from
+/// the first slot. A trailing cash position can share a currency with stock.
+/// Menchero uses the separate histories of simple period returns.
 #[inline]
 pub fn evaluate_karnosky_singer_multicurrency_and_menchero_attribution<T: Real>(
     s: &KarnoskySingerMencheroAttributionSpec<T>,
 ) -> KarnoskySingerMencheroAttributionReport<T> {
     let n = s.portfolio_asset_weights.len();
-    let mut rb_ex = T::zero();
-    let mut ccy_b = T::zero();
-    for i in 0..n {
-        let rb = s.local_benchmark_returns[i] - s.local_eurodollar_rates[i];
-        let ci = s.spot_fx_returns[i] + s.local_eurodollar_rates[i] - s.base_eurodollar_rate;
-        rb_ex += s.benchmark_asset_weights[i] * rb;
-        ccy_b += s.benchmark_currency_weights[i] * ci;
-    }
-    let mut mkt = T::zero();
+    let c = s.portfolio_currency_weights.len();
+    assert!(
+        s.benchmark_asset_weights.len() == n
+            && s.local_portfolio_returns.len() == n
+            && s.local_benchmark_returns.len() == n,
+        "inconsistent market dimensions"
+    );
+    assert!(
+        s.benchmark_currency_weights.len() == c
+            && s.spot_fx_returns.len() == c
+            && s.local_eurodollar_rates.len() == n.max(c),
+        "inconsistent currency dimensions"
+    );
+    let p = &s.multi_period_port_returns;
+    let b = &s.multi_period_bench_returns;
+    let link = link_returns(p, b);
+    let market: Vec<_> = (0..n)
+        .map(|i| s.local_benchmark_returns[i] - s.local_eurodollar_rates[i])
+        .collect();
+    let currency: Vec<_> = (0..c)
+        .map(|i| s.spot_fx_returns[i] + s.local_eurodollar_rates[i] - s.base_eurodollar_rate)
+        .collect();
+    let mkt = active_allocation(
+        &s.portfolio_asset_weights,
+        &s.benchmark_asset_weights,
+        &market,
+    );
+    let ccy = active_allocation(
+        &s.portfolio_currency_weights,
+        &s.benchmark_currency_weights,
+        &currency,
+    );
     let mut sec = T::zero();
-    let mut ccy = T::zero();
-    let mut portfolio_total = T::zero();
-    let mut benchmark_total = T::zero();
+    let mut portfolio_total = dot(&s.portfolio_currency_weights, &currency);
+    let benchmark_total =
+        dot(&s.benchmark_asset_weights, &market) + dot(&s.benchmark_currency_weights, &currency);
     for i in 0..n {
-        let rp = s.local_portfolio_returns[i] - s.local_eurodollar_rates[i];
-        let rb = s.local_benchmark_returns[i] - s.local_eurodollar_rates[i];
-        let ci = s.spot_fx_returns[i] + s.local_eurodollar_rates[i] - s.base_eurodollar_rate;
-        mkt += (s.portfolio_asset_weights[i] - s.benchmark_asset_weights[i]) * (rb - rb_ex);
-        sec += s.portfolio_asset_weights[i] * (rp - rb);
-        ccy += (s.portfolio_currency_weights[i] - s.benchmark_currency_weights[i]) * (ci - ccy_b);
-        portfolio_total += s.portfolio_asset_weights[i] * rp + s.portfolio_currency_weights[i] * ci;
-        benchmark_total += s.benchmark_asset_weights[i] * rb + s.benchmark_currency_weights[i] * ci;
+        let w = s.portfolio_asset_weights[i];
+        sec += w * (s.local_portfolio_returns[i] - s.local_benchmark_returns[i]);
+        portfolio_total += w * (s.local_portfolio_returns[i] - s.local_eurodollar_rates[i]);
     }
     let active = portfolio_total - benchmark_total;
-    let mut rp_cum = T::one();
-    let mut rb_cum = T::one();
-    for i in 0..s
-        .multi_period_port_returns
-        .len()
-        .min(s.multi_period_bench_returns.len())
-    {
-        rp_cum *= T::one() + s.multi_period_port_returns[i];
-        rb_cum *= T::one() + s.multi_period_bench_returns[i];
+    let multiplier = link.menchero;
+    let cumulative = link.arithmetic;
+    let diff: Vec<_> = p.iter().zip(b).map(|(&x, &y)| x - y).collect();
+    let norm = crate::allocation::column_norm(&diff);
+    let mut linked = OrderedSum::default();
+    if norm.val() > 0. {
+        let mut total = OrderedSum::default();
+        for &x in &diff {
+            total.add(x);
+        }
+        let correction = cumulative - multiplier * linked_total(total);
+        for x in diff {
+            let w = x / norm;
+            linked.add_pair(multiplier * x, correction * w * w);
+        }
     }
-    let rp = rp_cum - T::one();
-    let rb = rb_cum - T::one();
-    let cumulative = rp - rb;
-    let n_mp = s
-        .multi_period_port_returns
-        .len()
-        .min(s.multi_period_bench_returns.len());
-    let periods = T::from_f64(n_mp.max(1) as f64);
-    let diff_root = rp_cum.pow(T::one() / periods) - rb_cum.pow(T::one() / periods);
-    let diff_root_safe = if diff_root >= T::zero() {
-        diff_root.max_val(T::from_f64(1e-12))
-    } else {
-        diff_root.min_val(T::from_f64(-1e-12))
-    };
-    let multiplier = (cumulative / periods) / diff_root_safe;
-    let mut sum_a = T::zero();
-    let mut sum_a2 = T::zero();
-    for i in 0..n_mp {
-        let a_t = s.multi_period_port_returns[i] - s.multi_period_bench_returns[i];
-        sum_a += a_t;
-        sum_a2 += a_t * a_t;
-    }
-    let c_scale = (cumulative - multiplier * sum_a) / sum_a2.max_val(T::from_f64(1e-12));
-    let linked = multiplier * sum_a + c_scale * sum_a2;
     KarnoskySingerMencheroAttributionReport {
         karnosky_singer_market_allocation: mkt,
         karnosky_singer_security_selection: sec,
@@ -702,7 +858,7 @@ pub fn evaluate_karnosky_singer_multicurrency_and_menchero_attribution<T: Real>(
         karnosky_singer_active_return_error: (active - (mkt + sec + ccy)).abs(),
         menchero_natural_scaling_multiplier: multiplier,
         cumulative_active_return: cumulative,
-        menchero_multi_period_linking_error: (linked - cumulative).abs(),
+        menchero_multi_period_linking_error: (linked_total(linked) - cumulative).abs(),
     }
 }
 
@@ -729,100 +885,73 @@ pub struct DgtwTreynorMazuyTimingReport<T: Real = f64> {
     pub treynor_mazuy_r_squared: T,
 }
 
-fn solve_3x3_treynor_mazuy<T: Real>(mut a: [[T; 4]; 3]) -> [T; 3] {
-    for i in 0..3 {
-        let mut pivot = i;
-        for r in i + 1..3 {
-            if a[r][i].abs() > a[pivot][i].abs() {
-                pivot = r;
-            }
-        }
-        a.swap(i, pivot);
-        let d = if a[i][i].abs() < T::from_f64(1e-12) {
-            T::from_f64(1e-12)
-        } else {
-            a[i][i]
-        };
-        for value in a[i].iter_mut().skip(i) {
-            *value /= d;
-        }
-        for r in 0..3 {
-            if r != i {
-                let f = a[r][i];
-                for j in i..4 {
-                    a[r][j] -= f * a[i][j];
-                }
-            }
-        }
-    }
-    [a[0][3], a[1][3], a[2][3]]
-}
-
+/// DGTW (1997), equations 1–3. Holdings at t−1 and t−13 can differ.
+/// Both sets of characteristic benchmarks earn their returns in month t.
+///
+/// Fit portfolio excess returns to an intercept, market excess return
+/// and its square. Omit dependent columns in that order. A constant
+/// response is fitted by the intercept and has R²=1 by convention.
 #[inline]
 pub fn evaluate_dgtw_characteristic_and_treynor_mazuy_timing<T: Real>(
     s: &DgtwTreynorMazuyTimingSpec<T>,
 ) -> DgtwTreynorMazuyTimingReport<T> {
-    let n = s
-        .current_weights
-        .len()
-        .min(s.lagged_weights.len())
-        .min(s.stock_returns.len());
+    assert!(
+        s.current_weights.len() == s.stock_returns.len()
+            && s.current_weights.len() == s.current_char_bench_returns.len(),
+        "inconsistent current holdings"
+    );
+    assert_eq!(
+        s.lagged_weights.len(),
+        s.lagged_char_bench_returns.len(),
+        "inconsistent lagged holdings"
+    );
+    let xs = &s.market_excess_series;
+    let y = &s.portfolio_excess_series;
+    assert_eq!(xs.len(), y.len(), "unpaired return histories");
+    let rp = dot(&s.current_weights, &s.stock_returns);
+    let as_ = dot(&s.lagged_weights, &s.lagged_char_bench_returns);
+    let ct = dot(&s.current_weights, &s.current_char_bench_returns) - as_;
     let mut cs = T::zero();
-    let mut ct = T::zero();
-    let mut as_ = T::zero();
-    let mut rp = T::zero();
-    for i in 0..n {
-        let w_r = s.current_weights[i] * s.stock_returns[i];
-        let w_cb = s.current_weights[i] * s.current_char_bench_returns[i];
-        let lw_lcb = s.lagged_weights[i] * s.lagged_char_bench_returns[i];
-        cs += w_r - w_cb;
-        ct += w_cb - lw_lcb;
-        as_ += lw_lcb;
-        rp += w_r;
+    for i in 0..s.current_weights.len() {
+        cs += s.current_weights[i] * (s.stock_returns[i] - s.current_char_bench_returns[i]);
     }
-    let m = s
-        .portfolio_excess_series
-        .len()
-        .min(s.market_excess_series.len());
-    let mut normal = [[T::zero(); 4]; 3];
-    let mut sum_y = T::zero();
-    for i in 0..m {
-        let x = s.market_excess_series[i];
-        let y = s.portfolio_excess_series[i];
-        let row = [T::one(), x, x * x];
-        for a in 0..3 {
-            for b in a..3 {
-                normal[a][b] += row[a] * row[b];
-            }
-            normal[a][3] += row[a] * y;
-        }
-        sum_y += y;
+    let unit = xs.iter().fold(0_f64, |a, x| a.max(x.val().abs()));
+    let unit = if unit == 0. { 1. } else { unit };
+    let rows: Vec<_> = xs
+        .iter()
+        .map(|&x| {
+            let u = x / unit;
+            [T::one(), u, u * u]
+        })
+        .collect();
+    let coef = super::behavioral_microstructure_and_regime::fit_columns(&rows, y, T::zero());
+    let mut sample = ql_math::sample_moments::AntitheticMean::new(false);
+    for &price in y {
+        sample.push(price);
     }
-    for a in 0..3 {
-        for b in (a + 1)..3 {
-            normal[b][a] = normal[a][b];
-        }
-    }
-    let coef = solve_3x3_treynor_mazuy(normal);
-    let mean = sum_y / T::from_f64(m.max(1) as f64);
-    let mut sse = T::zero();
-    let mut sst = T::zero();
-    for i in 0..m {
-        let x = s.market_excess_series[i];
-        let y = s.portfolio_excess_series[i];
-        let fit = coef[0] + coef[1] * x + coef[2] * x * x;
-        sse += (y - fit) * (y - fit);
-        sst += (y - mean) * (y - mean);
-    }
+    let mean = sample.finish().unwrap_or_else(|_| T::zero());
+    let residual: Vec<_> = rows
+        .iter()
+        .zip(y)
+        .map(|(r, &price)| price - dot(r, &coef))
+        .collect();
+    let centered: Vec<_> = y.iter().map(|&price| price - mean).collect();
+    let scale = crate::allocation::column_norm(&centered);
+    let r2 = if scale.val() == 0. {
+        T::one()
+    } else {
+        let scaled: Vec<_> = residual.iter().map(|&x| x / scale).collect();
+        T::one() - dot(&scaled, &scaled)
+    };
     DgtwTreynorMazuyTimingReport {
         dgtw_characteristic_selectivity_cs: cs,
         dgtw_characteristic_timing_ct: ct,
         dgtw_average_style_as: as_,
         dgtw_decomposition_identity_error: (rp - (cs + ct + as_)).abs(),
         treynor_mazuy_selectivity_alpha: coef[0],
-        treynor_mazuy_market_beta: coef[1],
-        treynor_mazuy_timing_gamma: coef[2],
-        treynor_mazuy_r_squared: T::one() - sse / sst.max_val(T::from_f64(1e-12)),
+        treynor_mazuy_market_beta: coef[1] / unit,
+        treynor_mazuy_timing_gamma: coef[2] / unit / unit,
+        treynor_mazuy_r_squared: r2,
     }
 }
 
@@ -846,6 +975,7 @@ pub struct BaconBrinsonFachlerCarinoReport<T: Real = f64> {
     pub cumulative_portfolio_return: T,
     pub cumulative_benchmark_return: T,
     pub carino_total_linking_factor: T,
+    /// Arithmetic portfolio less benchmark return after compounding both histories.
     pub carino_smoothed_active_return: T,
     pub carino_linking_conservation_error: T,
 }
@@ -854,64 +984,34 @@ pub struct BaconBrinsonFachlerCarinoReport<T: Real = f64> {
 pub fn evaluate_bacon_brinson_fachler_and_carino_linking<T: Real>(
     s: &BaconBrinsonFachlerCarinoSpec<T>,
 ) -> BaconBrinsonFachlerCarinoReport<T> {
-    let n = s.portfolio_sector_weights.len();
-    let mut rp = T::zero();
-    let mut rb = T::zero();
-    for i in 0..n {
-        rp += s.portfolio_sector_weights[i] * s.portfolio_sector_returns[i];
-        rb += s.benchmark_sector_weights[i] * s.benchmark_sector_returns[i];
-    }
-    let mut a = T::zero();
-    let mut se = T::zero();
-    let mut inx = T::zero();
-    for i in 0..n {
-        let dw = s.portfolio_sector_weights[i] - s.benchmark_sector_weights[i];
-        let dr = s.portfolio_sector_returns[i] - s.benchmark_sector_returns[i];
-        a += dw * (s.benchmark_sector_returns[i] - rb);
-        se += s.benchmark_sector_weights[i] * dr;
-        inx += dw * dr;
-    }
-    let mut cp = T::one();
-    let mut cb = T::one();
-    for &x in &s.multi_period_port_returns {
-        cp *= T::one() + x;
-    }
-    for &x in &s.multi_period_bench_returns {
-        cb *= T::one() + x;
-    }
-    let cp = cp - T::one();
-    let cb = cb - T::one();
-    let log_link_ratio = |rp: T, rb: T| {
-        let diff = rp - rb;
-        if diff.abs() < T::from_f64(1e-10) {
-            T::one() / (T::one() + T::from_f64(0.5) * (rp + rb))
-        } else {
-            ((T::one() + rp).ln() - (T::one() + rb).ln()) / diff
-        }
-    };
-    let k = log_link_ratio(cp, cb);
-    let mut carino_sum = T::zero();
+    let [rp, rb, a, se, inx] = brinson_period(
+        &s.portfolio_sector_weights,
+        &s.benchmark_sector_weights,
+        &s.portfolio_sector_returns,
+        &s.benchmark_sector_returns,
+    );
+    let link = link_returns(&s.multi_period_port_returns, &s.multi_period_bench_returns);
+    let k = link.carino;
+    let mut carino_sum = OrderedSum::default();
     for (rpt, rbt) in s
         .multi_period_port_returns
         .iter()
         .zip(s.multi_period_bench_returns.iter())
     {
-        carino_sum += (log_link_ratio(*rpt, *rbt) / k) * (*rpt - *rbt);
+        carino_sum.add((carino(*rpt, *rbt) / k) * (*rpt - *rbt));
     }
+    let carino_sum = linked_total(carino_sum);
     BaconBrinsonFachlerCarinoReport {
         brinson_fachler_allocation: a,
         brinson_fachler_selection: se,
         brinson_fachler_interaction: inx,
         single_period_active_return: rp - rb,
         single_period_conservation_error: ((rp - rb) - (a + se + inx)).abs(),
-        cumulative_portfolio_return: cp,
-        cumulative_benchmark_return: cb,
+        cumulative_portfolio_return: link.portfolio,
+        cumulative_benchmark_return: link.benchmark,
         carino_total_linking_factor: k,
         carino_smoothed_active_return: carino_sum,
-        carino_linking_conservation_error: {
-            let d = carino_sum - (cp - cb);
-            (d * d + T::from_f64(1e-30)).sqrt()
-        },
+        carino_linking_conservation_error: (carino_sum - link.arithmetic).abs(),
     }
 }
 
@@ -938,63 +1038,67 @@ pub struct TreynorBlackAppraisalPortfolioReport<T: Real = f64> {
     pub sharpe_squared_orthogonality_residual: T,
 }
 
+/// Treynor–Black tangency for independent residuals. Relative active
+/// weights sum to one even for a negative signal sum, with a signed
+/// active allocation. At exactly zero net signal use unit gross exposure
+/// and keep a full unit of the market. All-zero alphas need no active
+/// investment. The reported Sharpe is a magnitude. A zero total budget
+/// cannot normalize the tangency direction and gives infinite allocation.
 #[inline]
 pub fn evaluate_treynor_black_appraisal_portfolio<T: Real>(
     spec: &TreynorBlackAppraisalPortfolioSpec<T>,
 ) -> TreynorBlackAppraisalPortfolioReport<T> {
-    let a0 = spec.security_alphas[0];
-    let a1 = spec.security_alphas[1];
-    let a2 = spec.security_alphas[2];
-
-    let b0 = spec.security_market_betas[0];
-    let b1 = spec.security_market_betas[1];
-    let b2 = spec.security_market_betas[2];
-
-    let v0 = spec.security_residual_variances[0].max_val(T::from_f64(1e-5));
-    let v1 = spec.security_residual_variances[1].max_val(T::from_f64(1e-5));
-    let v2 = spec.security_residual_variances[2].max_val(T::from_f64(1e-5));
-
-    let mu_m = spec.market_excess_return_mu_m.max_val(T::from_f64(1e-4));
-    let sig_m2 = spec
-        .market_return_variance_sigma_m2
-        .max_val(T::from_f64(1e-4));
-
-    // Treynor-Black relative weights within the active portfolio: z_i = alpha_i / sigma_{eps, i}^2
-    let z0 = a0 / v0;
-    let z1 = a1 / v1;
-    let z2 = a2 / v2;
-    let z_sum = z0 + z1 + z2;
-    let denom_z = (z_sum * z_sum + T::from_f64(1e-12)).sqrt();
-
-    let w0 = z0 / denom_z;
-    let w1 = z1 / denom_z;
-    let w2 = z2 / denom_z;
-
-    let alpha_a = w0 * a0 + w1 * a1 + w2 * a2;
-    let beta_a = w0 * b0 + w1 * b1 + w2 * b2;
-    let var_eps_a = (w0 * w0 * v0 + w1 * w1 * v1 + w2 * w2 * v2).max_val(T::from_f64(1e-6));
-
-    // Aggregate Appraisal Ratio squared AR_A^2 = sum_i (alpha_i^2 / sigma_{eps, i}^2):
-    let ar2_sum = (a0 * a0) / v0 + (a1 * a1) / v1 + (a2 * a2) / v2;
-    let ar_a = ar2_sum.sqrt();
-
-    // Unadjusted active weight w_A^0 and beta-adjusted weight w_A* (Treynor & Black 1973, Eqs. 16-18):
-    let w_a0 = (alpha_a / var_eps_a) / (mu_m / sig_m2);
-    let w_a_star = w_a0 / (T::one() + (T::one() - beta_a) * w_a0);
-
-    let sr_m2 = (mu_m * mu_m) / sig_m2;
-    let sr_p = (sr_m2 + ar2_sum).sqrt();
-    let ar2_from_agg = (alpha_a * alpha_a) / var_eps_a;
-    let ortho_res = (sr_p * sr_p) - (sr_m2 + ar2_from_agg);
-
+    use crate::execution::positive_or;
+    let alpha = spec.security_alphas;
+    let var = spec
+        .security_residual_variances
+        .map(|v| positive_or(v, 1e-5));
+    let vm = positive_or(spec.market_return_variance_sigma_m2, 1e-4);
+    let mu = spec.market_excess_return_mu_m;
+    let z = std::array::from_fn::<_, 3, _>(|i| alpha[i] / var[i]);
+    let ones = [T::one(); 3];
+    let net = dot(&z, &ones);
+    let scale = if net.val() == 0. {
+        dot(&z.map(|x| x.abs()), &ones)
+    } else {
+        net
+    };
+    let weights = if scale.val() == 0. {
+        [T::zero(); 3]
+    } else {
+        z.map(|x| x / scale)
+    };
+    // Tangency holds z in securities and μₘ/σₘ² − βᵀz in the market.
+    let budget = mu / vm + dot(&z, &spec.security_market_betas.map(|b| T::one() - b));
+    let active = if scale.val() == 0. {
+        T::zero()
+    } else {
+        scale / budget
+    };
+    let alpha_a = dot(&alpha, &weights);
+    let terms =
+        std::array::from_fn::<_, 3, _>(|i| (Wide::from_f64(1.), [weights[i], weights[i], var[i]]));
+    let variance = T::sum_products(&terms);
+    let appraisal = if variance.val() == 0. {
+        T::zero()
+    } else {
+        alpha_a / variance.sqrt()
+    };
+    let market = mu / vm.sqrt();
+    let sr2 = market * market + dot(&alpha, &z);
+    let sr = if sr2.val() == 0. {
+        T::zero()
+    } else {
+        sr2.sqrt()
+    };
     TreynorBlackAppraisalPortfolioReport {
-        active_portfolio_relative_weights: [w0, w1, w2],
+        active_portfolio_relative_weights: weights,
         aggregate_active_alpha: alpha_a,
-        aggregate_active_residual_variance: var_eps_a,
-        active_portfolio_appraisal_ratio: ar_a,
-        beta_adjusted_active_allocation_wa: w_a_star,
-        combined_tangency_sharpe_ratio: sr_p,
-        sharpe_squared_orthogonality_residual: ortho_res,
+        aggregate_active_residual_variance: variance,
+        active_portfolio_appraisal_ratio: appraisal,
+        beta_adjusted_active_allocation_wa: active,
+        combined_tangency_sharpe_ratio: sr,
+        sharpe_squared_orthogonality_residual: sr * sr - (market * market + appraisal * appraisal),
     }
 }
 
@@ -1022,51 +1126,40 @@ pub struct McneilFreyCopulaEulerAllocationReport<T: Real = f64> {
     pub euler_additivity_error: T,
 }
 
+/// Tail-dependence diagnostics accompany a separate mean-plus-volatility
+/// ES allocation with the supplied multiplier. A perfect hedge selects
+/// the zero norm subgradient and allocates only the signed means. An
+/// invalid Student input or active correlation at ±1 gives NaN only
+/// for the Student coefficient.
 #[inline]
 pub fn evaluate_mcneil_frey_copula_tail_and_euler_allocation<T: Real>(
     s: &McneilFreyCopulaEulerAllocationSpec<T>,
 ) -> McneilFreyCopulaEulerAllocationReport<T> {
-    let cl = T::from_f64(2.0).pow(-T::one() / s.clayton_theta);
-    let gu = T::from_f64(2.0) - T::from_f64(2.0).pow(T::one() / s.gumbel_theta);
-    let arg = ((s.student_t_df_nu + T::one()) * (T::one() - s.student_t_corr_rho)
-        / (T::one() + s.student_t_corr_rho))
-        .sqrt();
-    let st = T::from_f64(2.0) * (-arg).norm_cdf();
-    let mut sw = [T::zero(); 4];
-    for i in 0..4 {
-        for j in 0..4 {
-            sw[i] += s.loss_covariance_4x4[i][j] * s.desk_weights[j];
+    let ln2 = T::from_f64(std::f64::consts::LN_2);
+    let cl = if s.clayton_theta.val() == 0. {
+        T::zero()
+    } else {
+        (-ln2 / s.clayton_theta).exp()
+    };
+    let gu = -((T::one() - s.gumbel_theta) * ln2 / s.gumbel_theta).exp_m1() * 2.;
+    let st = ql_math::student_t_copula_tail(s.student_t_corr_rho, s.student_t_df_nu)
+        .unwrap_or_else(|_| T::from_f64(f64::NAN));
+    let w = &s.desk_weights;
+    let cov = s.loss_covariance_4x4.map(|row| row.to_vec());
+    let (sigma, contributions) = crate::euler_risk_contributions(&cov, w);
+    let m = s.es_tail_multiplier;
+    let mean = dot(w, &s.desk_expected_losses);
+    let es = mean + m * sigma;
+    let rc = std::array::from_fn(|i| w[i] * s.desk_expected_losses[i] + m * contributions[i]);
+    let stand_vol = std::array::from_fn::<_, 4, _>(|i| {
+        if cov[i][i].val() == 0. {
+            T::zero()
+        } else {
+            cov[i][i].sqrt()
         }
-    }
-    let var = s
-        .desk_weights
-        .iter()
-        .enumerate()
-        .map(|(i, w)| *w * sw[i])
-        .fold(T::zero(), |a, x| a + x);
-    let vol = var.sqrt();
-    let mean = s
-        .desk_weights
-        .iter()
-        .zip(s.desk_expected_losses.iter())
-        .map(|(w, m)| *w * *m)
-        .fold(T::zero(), |a, x| a + x);
-    let es = mean + s.es_tail_multiplier * vol;
-    let mut rc = [T::zero(); 4];
-    for i in 0..4 {
-        rc[i] = s.desk_weights[i] * s.desk_expected_losses[i]
-            + s.es_tail_multiplier * s.desk_weights[i] * sw[i] / vol;
-    }
-    let stand = s
-        .desk_weights
-        .iter()
-        .enumerate()
-        .map(|(i, w)| {
-            *w * s.desk_expected_losses[i]
-                + s.es_tail_multiplier * w.abs() * s.loss_covariance_4x4[i][i].sqrt()
-        })
-        .fold(T::zero(), |a, x| a + x);
-    let sum_rc = rc.iter().copied().fold(T::zero(), |a, x| a + x);
+    });
+    let stand = mean + m * dot(&w.map(|x| x.abs()), &stand_vol);
+    let sum_rc = dot(&rc, &[T::one(); 4]);
     McneilFreyCopulaEulerAllocationReport {
         clayton_lower_tail_lambda: cl,
         gumbel_upper_tail_lambda: gu,
@@ -1075,15 +1168,11 @@ pub fn evaluate_mcneil_frey_copula_tail_and_euler_allocation<T: Real>(
         standalone_es_sum: stand,
         euler_desk_allocations: rc,
         portfolio_diversification_benefit: stand - es,
-        euler_additivity_error: {
-            let e_err = es - sum_rc;
-            (e_err * e_err + T::from_f64(1e-30)).sqrt()
-        },
+        euler_additivity_error: (es - sum_rc).abs(),
     }
 }
 
-// Litterman (1996, Risk, "Hot Spots and Hedges") & Tasche (2002, J. Banking & Finance)
-// Component Expected Shortfall (Hot Spots), Best-Hedge Trade Sizing & Post-Hedge Risk Reduction Engine.
+// Litterman (1996), “Hot Spots and Hedges”, and Tasche (2002), “Expected Shortfall and Beyond”.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TascheLittermanHotSpotsBestHedgeSpec<T: Real = f64> {
@@ -1108,55 +1197,79 @@ pub struct TascheLittermanHotSpotsBestHedgeReport<T: Real = f64> {
     pub best_hedge_es_reduction: T,
 }
 
+// Return total volatility, the first asset's projection on the portfolio,
+// and its signed volatility exposure after accounting for the core.
+fn risk_projection<T: Real>(w1: T, sig1: T, w2: T, sig2: T, rho: T) -> (T, T, T) {
+    let peak = (w1.val() * sig1.val())
+        .abs()
+        .max((w2.val() * sig2.val()).abs());
+    let unit = if peak == 0. { 1. } else { binary_unit(peak) };
+    let scale = Wide::from_f64(1.) / unit;
+    let x = T::sum_products(&[(scale, [w1, sig1, T::one()]), (scale, [rho, w2, sig2])]);
+    let signed = x * unit;
+    if rho.val().abs() == 1. && !rho.has_nonzero_derivative_lanes() && x.val() != 0. {
+        return (signed.abs(), T::from_f64(x.val().signum()), signed);
+    }
+    let y = w2 * sig2 / unit;
+    let v = x * x + (T::one() - rho) * (T::one() + rho) * y * y;
+    if v.val() == 0. {
+        return (T::zero(), T::zero(), signed);
+    }
+    let vol = v.sqrt();
+    (vol * unit, x / vol, signed)
+}
+
+/// The hedge minimizes variance in the focal asset, holding the core
+/// fixed. Its ES reduction can be negative once expected returns enter.
+/// A riskless focal asset needs no trade. The percentage uses signed ES
+/// and follows IEEE division at zero.
 #[inline]
 pub fn evaluate_tasche_litterman_hot_spots_best_hedge_es_decomposition<T: Real>(
     spec: &TascheLittermanHotSpotsBestHedgeSpec<T>,
 ) -> TascheLittermanHotSpotsBestHedgeReport<T> {
     let w1 = spec.focal_position_weight_w1;
     let w2 = spec.core_portfolio_weight_w2;
-    let sig1 = spec
-        .focal_asset_volatility_sigma1
-        .max_val(T::from_f64(0.01));
-    let sig2 = spec
-        .core_portfolio_volatility_sigma2
-        .max_val(T::from_f64(0.01));
+    let sig1 = spec.focal_asset_volatility_sigma1.max_val(T::zero());
+    let sig2 = spec.core_portfolio_volatility_sigma2.max_val(T::zero());
     let rho = spec
         .asset_core_correlation_rho12
-        .max_val(T::from_f64(-0.95))
-        .min_val(T::from_f64(0.95));
+        .max_val(-T::one())
+        .min_val(T::one());
     let mu1 = spec.focal_expected_return_mu1;
     let mu2 = spec.core_expected_return_mu2;
-    let m_alpha = spec
-        .gaussian_es_tail_multiplier_m_alpha
-        .max_val(T::from_f64(1.5));
+    let m = spec.gaussian_es_tail_multiplier_m_alpha.max_val(T::zero());
 
-    let cov1p = w1 * sig1 * sig1 + w2 * rho * sig1 * sig2;
-    let var_p = (w1 * w1 * sig1 * sig1
-        + T::from_f64(2.0) * w1 * w2 * rho * sig1 * sig2
-        + w2 * w2 * sig2 * sig2)
-        .max_val(T::from_f64(1e-6));
-    let sig_p = var_p.sqrt();
-
-    let es_total = m_alpha * sig_p - (w1 * mu1 + w2 * mu2);
-    let mes1 = m_alpha * (cov1p / sig_p) - mu1;
+    let core = w2 * sig2;
+    let (sigma, projection, signed) = risk_projection(w1, sig1, w2, sig2, rho);
+    let es_total = m * sigma - (w1 * mu1 + w2 * mu2);
+    let mes1 = m * (sig1 * projection) - mu1;
     let ces1 = w1 * mes1;
-    let hot_spot_pct = (ces1 / es_total.max_val(T::from_f64(1e-4))) * T::from_f64(100.0);
-
-    // Litterman (1996) Best-Hedge trade size in asset 1 that orthogonalizes portfolio against asset 1:
-    let delta_w1_best = -cov1p / (sig1 * sig1);
-    let w1_hedged = w1 + delta_w1_best;
-    let sig_p_hedged = (w2.abs() * sig2 * (T::one() - rho * rho).sqrt()).max_val(T::from_f64(1e-4));
-    let es_hedged = m_alpha * sig_p_hedged - (w1_hedged * mu1 + w2 * mu2);
-    let es_reduction = es_total - es_hedged;
-
+    let (hedge, residual, delta) = if sig1.val() == 0. {
+        (w1, sigma, T::zero())
+    } else {
+        let v = (T::one() - rho) * (T::one() + rho);
+        let residual = if v.val() == 0. {
+            T::zero()
+        } else {
+            core.abs() * v.sqrt()
+        };
+        (-rho * core / sig1, residual, -signed / sig1)
+    };
+    let es_hedged = m * residual - (hedge * mu1 + w2 * mu2);
+    // σ² − σ_hedged² equals the squared signed exposure.
+    let vol_reduction = if sigma.val() == 0. || sig1.val() == 0. {
+        T::zero()
+    } else {
+        signed * projection / (T::one() + residual / sigma)
+    };
     TascheLittermanHotSpotsBestHedgeReport {
         total_portfolio_expected_shortfall: es_total,
         focal_marginal_expected_shortfall: mes1,
         focal_component_expected_shortfall: ces1,
-        focal_hot_spot_percentage_share: hot_spot_pct,
-        litterman_best_hedge_trade_delta_w1: delta_w1_best,
+        focal_hot_spot_percentage_share: ces1 / es_total * 100.,
+        litterman_best_hedge_trade_delta_w1: delta,
         post_best_hedge_expected_shortfall: es_hedged,
-        best_hedge_es_reduction: es_reduction,
+        best_hedge_es_reduction: m * vol_reduction + delta * mu1,
     }
 }
 
@@ -1195,45 +1308,31 @@ pub struct GlsTascheCornishFisherRarocAnalytics<T: Real> {
     pub subportfolio_euler_raroc: T,
 }
 
-/// Evaluates the Favre & Galeano (2002) / Gouriéroux, Laurent & Scaillet (2000) / Tasche (1999)
-/// Cornish–Fisher Modified Value-at-Risk, marginal risk contribution $\partial \text{mVaR}_\alpha / \partial w_i$,
-/// and Euler-consistent RAROC for a skewed, leptokurtic subportfolio.
+/// Hold standardized portfolio skewness and kurtosis fixed when taking
+/// the Euler derivative. Higher co-moments are unavailable. The signed
+/// marginal VaR enters RAROC directly, with IEEE division at zero.
 #[inline]
 pub fn evaluate_gourieroux_laurent_scaillet_tasche_cornish_fisher_euler_var_raroc<T: Real>(
     spec: &GlsTascheCornishFisherRarocSpec<T>,
 ) -> GlsTascheCornishFisherRarocAnalytics<T> {
-    let z = spec.normal_tail_quantile_z_alpha;
-    let z2 = z * z;
-    let z3 = z2 * z;
-    // For left-tail loss (-R_P), loss skewness is -S_P > 0 when return skewness S_P < 0
-    let skew_loss = -spec.portfolio_skewness_s_p;
-    let kurt = spec.portfolio_excess_kurtosis_k_p;
-
-    let z_cf = z
-        + (z2 - T::one()) / T::from_f64(6.0) * skew_loss
-        + (z3 - T::from_f64(3.0) * z) / T::from_f64(24.0) * kurt
-        - (T::from_f64(2.0) * z3 - T::from_f64(5.0) * z) / T::from_f64(36.0)
-            * skew_loss
-            * skew_loss;
-
+    let z_cf = super::coherent_spectral_and_expectiles::cornish_fisher_quantile(
+        spec.normal_tail_quantile_z_alpha,
+        spec.portfolio_skewness_s_p,
+        spec.portfolio_excess_kurtosis_k_p,
+    );
     let mvar_p =
         -spec.portfolio_expected_excess_return_mu_p + z_cf * spec.portfolio_volatility_sigma_p;
-
-    // Portfolio Cornish-Fisher capital intensity factor mVaR_P / (z_alpha * sigma_P)
-    let port_capital_factor = mvar_p / (z * spec.portfolio_volatility_sigma_p);
-    // Marginal volatility contribution d(sigma_P)/dw_i = rho_{i,P} * sigma_i
-    let marg_sigma_i =
-        spec.subportfolio_portfolio_correlation_rho * spec.subportfolio_volatility_sigma_i;
-    let marg_mvar_i = (-spec.subportfolio_expected_excess_return_mu_i + z_cf * marg_sigma_i)
-        * port_capital_factor;
-
-    let raroc_i = spec.subportfolio_expected_excess_return_mu_i / marg_mvar_i;
-
+    let rho = capital_correlation(
+        spec.subportfolio_portfolio_correlation_rho,
+        spec.portfolio_volatility_sigma_p,
+    );
+    let mu = spec.subportfolio_expected_excess_return_mu_i;
+    let marginal = -mu + z_cf * (rho * spec.subportfolio_volatility_sigma_i);
     GlsTascheCornishFisherRarocAnalytics {
         cornish_fisher_adjusted_quantile: z_cf,
         portfolio_modified_var: mvar_p,
-        subportfolio_marginal_modified_var: marg_mvar_i,
-        subportfolio_euler_raroc: raroc_i,
+        subportfolio_marginal_modified_var: marginal,
+        subportfolio_euler_raroc: mu / marginal,
     }
 }
 
@@ -1269,46 +1368,32 @@ pub struct TascheEulerCapitalAllocationMetrics<S: Real> {
     pub subportfolio_euler_rorac: S,
 }
 
-/// Evaluates the Tasche (2002) Euler capital allocation theorem for Expected Shortfall,
-/// proving that $\frac{\partial \text{ES}_\alpha}{\partial w_i} = \mathbb{E}[L_i \mid L \ge \text{VaR}_\alpha(L)]$
-/// is the unique capital allocation rule compatible with RORAC-based portfolio optimization.
+/// Gaussian ES at 99% with centered losses. The expected return enters
+/// only the RORAC numerator. Use signed Euler capital, preserving IEEE
+/// division at a zero contribution.
 #[inline]
 pub fn evaluate_tasche_euler_expected_shortfall_capital_allocation<S: Real>(
     spec: &TascheEulerCapitalAllocationSpec<S>,
 ) -> TascheEulerCapitalAllocationMetrics<S> {
     let wi = spec
         .subportfolio_weight
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-    let sig_i = spec.subportfolio_volatility.max_val(S::from_f64(1e-3));
-    let sig_r = spec.rest_of_portfolio_volatility.max_val(S::from_f64(1e-3));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let own = spec.subportfolio_volatility.max_val(S::zero());
+    let other = spec.rest_of_portfolio_volatility.max_val(S::zero());
     let rho = spec
         .portfolio_tail_correlation
-        .max_val(S::from_f64(-0.90))
-        .min_val(S::from_f64(0.98));
-    let mu_i = spec.subportfolio_expected_return.max_val(S::from_f64(1e-4));
-
-    let wr = S::one() - wi;
-    let cov_i_p = wi * sig_i * sig_i + wr * rho * sig_i * sig_r;
-    let var_p = wi * wi * sig_i * sig_i
-        + S::from_f64(2.0) * wi * wr * rho * sig_i * sig_r
-        + wr * wr * sig_r * sig_r;
-    let sig_p = var_p.max_val(S::from_f64(1e-6)).sqrt();
-
-    // 99% Gaussian/Cornish-Fisher ES multiplier phi(Phi^{-1}(0.99)) / 0.01 = 2.6652
-    let es_mult = S::from_f64(2.665214);
-    let port_es = es_mult * sig_p;
-    let marginal_es_i = es_mult * (cov_i_p / sig_p);
-    let euler_cap = wi * marginal_es_i;
-    let standalone_es = wi * es_mult * sig_i;
-    let div_benefit = standalone_es - euler_cap;
-    let rorac = (wi * mu_i) / euler_cap.max_val(S::from_f64(1e-4));
-
+        .max_val(-S::one())
+        .min_val(S::one());
+    let (sigma, projection, _) = risk_projection(wi, own, S::one() - wi, other, rho);
+    let m = ql_math::norm_pdf(ql_math::inv_norm_cdf(0.01)) / 0.01;
+    let standalone = wi * own * m;
+    let capital = standalone * projection;
     TascheEulerCapitalAllocationMetrics {
-        portfolio_expected_shortfall: port_es,
-        euler_allocated_es_capital: euler_cap,
-        standalone_es_diversification_benefit: div_benefit,
-        subportfolio_euler_rorac: rorac,
+        portfolio_expected_shortfall: sigma * m,
+        euler_allocated_es_capital: capital,
+        standalone_es_diversification_benefit: standalone - capital,
+        subportfolio_euler_rorac: wi * spec.subportfolio_expected_return / capital,
     }
 }
 
@@ -1471,42 +1556,40 @@ pub struct KalkbrenerAxiomaticAllocationReport<S> {
     pub marginal_es_beta: S,
 }
 
-/// Evaluates the Kalkbrener (2005) axiomatic capital allocation rule (satisfying linearity,
-/// diversification $\Lambda_\rho(X_i, X_P) \le \rho(X_i)$, and continuity) via the Gâteaux
-/// directional derivative of positively homogeneous, subadditive coherent risk measures.
+fn capital_correlation<S: Real>(rho: S, portfolio_sigma: S) -> S {
+    if portfolio_sigma.val() <= 0. {
+        S::zero()
+    } else {
+        rho.max_val(-S::one()).min_val(S::one())
+    }
+}
+
+/// For jointly normal centered losses, the ES Euler allocation equals
+/// correlation times standalone ES. The same tail multiplier applies
+/// to all losses. A constant aggregate selects zero loading and beta.
 #[inline]
 pub fn evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk<S: Real>(
     cfg: &KalkbrenerAxiomaticAllocationConfig<S>,
 ) -> KalkbrenerAxiomaticAllocationReport<S> {
-    let sig_i = cfg.subportfolio_loss_volatility.max_val(S::from_f64(0.10));
-    let sig_p = cfg
-        .total_portfolio_loss_volatility
-        .max_val(S::from_f64(1.0));
-    let rho = cfg
-        .tail_loss_correlation
-        .max_val(S::from_f64(-0.95))
-        .min_val(S::from_f64(0.99));
+    let sig_i = cfg.subportfolio_loss_volatility.max_val(S::zero());
+    let sig_p = cfg.total_portfolio_loss_volatility;
+    let rho = capital_correlation(cfg.tail_loss_correlation, sig_p);
     let p_tail = cfg
         .tail_probability_complement
         .max_val(S::from_f64(0.002))
         .min_val(S::from_f64(0.20));
-    let kurt = cfg.tail_kurtosis_multiplier.max_val(S::from_f64(1.0));
-
-    let z_approx = (-S::from_f64(2.0) * p_tail.ln()).sqrt() - S::from_f64(0.32);
-    let inv_sqrt_2pi = S::from_f64(0.3989422804014327);
-    let phi_z = inv_sqrt_2pi * (-S::from_f64(0.5) * z_approx * z_approx).exp();
-    let es_mult = (phi_z / p_tail) * kurt;
-
-    let standalone_es = sig_i * es_mult;
-    let kalk_alloc = rho * standalone_es;
-    let div_ben = standalone_es - kalk_alloc;
-    let beta_es = (rho * sig_i) / sig_p;
-
+    let kurt = cfg.tail_kurtosis_multiplier.max_val(S::one());
+    let standalone_es = sig_i * (ql_math::norm_pdf(ql_math::inv_norm_cdf(p_tail)) / p_tail) * kurt;
+    let allocated = rho * standalone_es;
     KalkbrenerAxiomaticAllocationReport {
         standalone_subportfolio_es: standalone_es,
-        kalkbrener_allocated_capital: kalk_alloc,
-        axiomatic_diversification_benefit: div_ben,
-        marginal_es_beta: beta_es,
+        kalkbrener_allocated_capital: allocated,
+        axiomatic_diversification_benefit: standalone_es - allocated,
+        marginal_es_beta: if sig_p.val() > 0. {
+            rho * sig_i / sig_p
+        } else {
+            S::zero()
+        },
     }
 }
 
@@ -1535,47 +1618,114 @@ pub struct ChernyWeightedVarAllocationMetrics<S: Real> {
     pub standalone_weighted_var: S,
     /// Cherny L2-gradient coherent capital allocation $\text{WCov}_\mu(X_i, X_P)$ ($ millions).
     pub cherny_allocated_capital: S,
-    /// Concave distortion tail-risk multiplier relative to standard Expected Shortfall (> 1).
+    /// Concave distortion tail-risk multiplier relative to standard Expected Shortfall (≥ 1).
     pub distortion_tail_multiplier: S,
     /// Coherent subadditivity diversification benefit ($ millions).
     pub subadditivity_diversification_benefit: S,
 }
 
-/// Evaluates Cherny's (2006) Weighted VaR (`WVaR`) under concave distortion measures and its
-/// directional-derivative coherent capital allocation.
-#[inline]
+// Standard normal upper tail above q, distorted by MINMAXVAR. Integrate
+// in y=(z−q)/√c, c=1+γ. At fixed z write a=log(Q(z)/α)/c, J=c log(1−exp(a)),
+// P=−∂J/∂a. Then α∂W/∂α = −∫ exp(J) P/c dz (boundary terms cancel).
+// Differentiate that integral at fixed z−q for the second α derivative.
+fn minmaxvar_es<S: Real>(alpha: S, gamma: S) -> S {
+    let c = 1. + gamma.val();
+    let mode = c.ln();
+    let root = c.sqrt();
+    let q = -ql_math::inv_norm_cdf(alpha.val());
+    let hq = ql_math::normal_mills_ratio(q).recip();
+    // In y²/2 the integrand is one below this interval and negligible above.
+    let lo = (mode - 9.).max(0.5);
+    let start = if lo > 0.5 {
+        root * (2. * lo).sqrt()
+    } else {
+        0.
+    };
+    let mut jets = [q + start, 0., 0., 0., 0., 0.];
+    let mut add = |y: f64, weight: f64| {
+        let w = weight * root;
+        let hz = ql_math::normal_mills_ratio(q + root * y).recip();
+        let a = if y < 1e-9 {
+            -y * hq / root
+        } else {
+            -y * (q / root + y * 0.5) + (hq / hz).ln() / c
+        };
+        if a + mode > 4.4 {
+            jets[0] += w;
+            return;
+        }
+        let (j, p, d) = if a < -35. {
+            let p = (a + mode).exp();
+            (-p, p, 1. - p)
+        } else {
+            let u = -a.exp_m1();
+            let j = if a > -0.5 { u.ln() } else { (-a.exp()).ln_1p() };
+            let p = c * a.exp() / u;
+            (c * j, p, u.recip() - p)
+        };
+        let f = w * j.exp();
+        let mass = f * p / c;
+        jets[0] -= w * j.exp_m1();
+        jets[1] -= mass;
+        jets[2] -= f * (j + p * a);
+        jets[3] += mass * (1. - d * ((hz / hq - 1.) / c));
+        jets[4] -= mass * (j - a * d);
+        jets[5] += f * (p * d * a * a - j * (2. * a * p + j));
+    };
+    let rule = ql_math::quadrature::gauss_legendre(16);
+    if start == 0. {
+        // y=t⁶ resolves the logarithmic derivatives at γ=0, z=q.
+        for i in [1., 3., 5., 7.] {
+            for (&node, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let t = (i + node) / 8.;
+                add(t.powi(6), 0.75 * w * t.powi(5));
+            }
+        }
+    }
+    let half = (mode + 45. - lo) / 64.;
+    for i in 0..32 {
+        for (&node, &w) in rule.nodes().iter().zip(rule.weights()) {
+            let y = (2. * (lo + half * ((2 * i + 1) as f64 + node))).sqrt();
+            add(y, half * w / y);
+        }
+    }
+    // Both jets use relative input coordinates, so derivatives stay in
+    // range even when the distortion is large.
+    S::lift_jet2_fn(
+        &[alpha / alpha.val(), gamma / c],
+        if gamma.val() == 0. { hq } else { jets[0] },
+        |i| Wide::from_f64(jets[1 + i]),
+        |i, j| Wide::from_f64(jets[3 + i + j]),
+    )
+}
+
+/// Compose the ES tail distortion min(u/α, 1) with Cherny–Madan
+/// MINMAXVAR, Ψ(v)=1−(1−v^(1/c))^c, c=1+γ. At γ=0 this gives ordinary
+/// ES. Centered jointly normal losses allocate by correlation, selecting
+/// zero loading for a constant aggregate.
 pub fn evaluate_cherny_weighted_var_concave_distortion_capital_allocation<S: Real>(
     spec: &ChernyWeightedVarAllocationSpec<S>,
 ) -> ChernyWeightedVarAllocationMetrics<S> {
-    let sig_i = spec.subportfolio_loss_volatility.max_val(S::from_f64(0.10));
-    let sig_p = spec.aggregate_portfolio_volatility.max_val(sig_i);
-    let rho = spec
-        .tail_correlation_with_portfolio
-        .max_val(S::from_f64(-0.95))
-        .min_val(S::from_f64(0.99));
-    let gam = spec.distortion_concavity_gamma.max_val(S::from_f64(0.05));
+    let sig_i = spec.subportfolio_loss_volatility.max_val(S::zero());
+    let rho = capital_correlation(
+        spec.tail_correlation_with_portfolio,
+        spec.aggregate_portfolio_volatility,
+    );
+    let gamma = spec.distortion_concavity_gamma.max_val(S::zero());
     let alpha = spec
         .base_tail_probability
         .max_val(S::from_f64(0.005))
         .min_val(S::from_f64(0.15));
-    let neg_ln_alpha = -alpha.ln();
-
-    // Standard Gaussian Expected Shortfall quantile factor
-    let es_base_factor = (S::from_f64(2.0) * neg_ln_alpha).sqrt() + S::from_f64(0.35);
-    // Concave distortion parameter gamma weights extreme quantiles more heavily than uniform ES
-    let dist_mult =
-        S::one() + S::from_f64(0.42) * gam * (S::one() + neg_ln_alpha * S::from_f64(0.15));
-    let wvar_i = sig_i * es_base_factor * dist_mult;
-
-    // Cherny Theorem 4.3: gradient capital allocation for elliptical/tail-correlated losses equals rho * WVaR(X_i)
-    let alloc_cap = rho * wvar_i * (S::one() + S::from_f64(0.05) * (sig_i / sig_p));
-    let div_benefit = wvar_i - alloc_cap;
+    let weighted = minmaxvar_es(alpha, gamma);
+    let standalone = sig_i * weighted;
+    let allocated = rho * standalone;
 
     ChernyWeightedVarAllocationMetrics {
-        standalone_weighted_var: wvar_i,
-        cherny_allocated_capital: alloc_cap,
-        distortion_tail_multiplier: dist_mult,
-        subadditivity_diversification_benefit: div_benefit,
+        standalone_weighted_var: standalone,
+        cherny_allocated_capital: allocated,
+        distortion_tail_multiplier: weighted * alpha
+            / ql_math::norm_pdf(ql_math::inv_norm_cdf(alpha)),
+        subadditivity_diversification_benefit: standalone - allocated,
     }
 }
 
@@ -1600,7 +1750,7 @@ pub struct FischerOneSidedMomentRiskAllocationSpec<S: Real> {
 /// Output metrics for [`evaluate_fischer_one_sided_moment_coherent_risk_allocation`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FischerOneSidedMomentRiskAllocationMetrics<S: Real> {
-    /// Aggregate portfolio one-sided moment coherent risk capital $\rho_{a,p}(X)$.
+    /// Aggregate risk using estimated mean 2.5 μᵢ, $\rho_{a,p}(X)$.
     pub aggregate_coherent_risk_capital: S,
     /// Standalone one-sided moment risk capital for sub-portfolio $i$, $\rho_{a,p}(X_i)$.
     pub standalone_subportfolio_risk_capital: S,
@@ -1610,39 +1760,40 @@ pub struct FischerOneSidedMomentRiskAllocationMetrics<S: Real> {
     pub subportfolio_diversification_benefit: S,
 }
 
-/// Evaluates the Fischer (2003) one-sided $p$-th upper semideviation coherent risk measure and
-/// directional-derivative risk capital allocation (*Insurance: Mathematics and Economics* 32(1), 135-146).
+/// Gaussian upper semideviation risk μ + a σ ‖Z₊‖ₚ and its Euler
+/// allocation. The API has no aggregate mean, so only the aggregate
+/// report retains the original proxy 2.5 μᵢ. A constant aggregate
+/// selects zero loading on semideviation risk.
 #[inline]
 pub fn evaluate_fischer_one_sided_moment_coherent_risk_allocation<S: Real>(
     spec: &FischerOneSidedMomentRiskAllocationSpec<S>,
 ) -> FischerOneSidedMomentRiskAllocationMetrics<S> {
     let mu_i = spec.subportfolio_expected_loss;
-    let sig_i = spec.subportfolio_loss_volatility.max_val(S::from_f64(0.01));
-    let sig_x = spec.aggregate_loss_volatility.max_val(S::from_f64(0.01));
-    let rho = spec
-        .subportfolio_aggregate_correlation
-        .max_val(S::from_f64(-0.98))
-        .min_val(S::from_f64(0.98));
+    let sig_i = spec.subportfolio_loss_volatility.max_val(S::zero());
+    let sig_x = spec.aggregate_loss_volatility.max_val(S::zero());
+    let rho = capital_correlation(spec.subportfolio_aggregate_correlation, sig_x);
     let a = spec
         .semideviation_weight_a
-        .max_val(S::from_f64(0.05))
+        .max_val(S::zero())
         .min_val(S::one());
     let p = spec.moment_exponent_p.max_val(S::one());
 
-    // Smooth approximation to the half-normal L_p norm ||Z_+||_p for standard normal Z:
-    let pdf0 = S::zero().norm_pdf();
-    let half_normal_lp_norm = pdf0 * (S::one() + S::from_f64(0.32) * (p - S::one()));
-    let aggregate_coherent_risk_capital = S::from_f64(2.5) * mu_i + a * sig_x * half_normal_lp_norm;
-    let standalone_subportfolio_risk_capital = mu_i + a * sig_i * half_normal_lp_norm;
-    let euler_allocated_subportfolio_capital = mu_i + a * rho * sig_i * half_normal_lp_norm;
-    let subportfolio_diversification_benefit =
-        standalone_subportfolio_risk_capital - euler_allocated_subportfolio_capital;
-
+    // E[Z₊^p] = 2^(p/2−1) Γ((p+1)/2) / √π. For large p, expand
+    // its log after division by p so the intermediate cannot overflow.
+    let ln2 = std::f64::consts::LN_2;
+    let log_norm = if p.val() > 1e10 {
+        (p.ln() - 1.) * 0.5 - S::from_f64(0.5 * ln2) / p
+    } else {
+        let gamma = crate::execution::log_gamma_positive_v16((p + 1.) * 0.5);
+        ((p * 0.5 - 1.) * ln2 + gamma - 0.5 * std::f64::consts::PI.ln()) / p
+    };
+    let loading = a * log_norm.exp();
+    let premium = loading * sig_i;
     FischerOneSidedMomentRiskAllocationMetrics {
-        aggregate_coherent_risk_capital,
-        standalone_subportfolio_risk_capital,
-        euler_allocated_subportfolio_capital,
-        subportfolio_diversification_benefit,
+        aggregate_coherent_risk_capital: mu_i * 2.5 + loading * sig_x,
+        standalone_subportfolio_risk_capital: mu_i + premium,
+        euler_allocated_subportfolio_capital: mu_i + rho * premium,
+        subportfolio_diversification_benefit: (S::one() - rho) * premium,
     }
 }
 
@@ -1651,9 +1802,11 @@ pub fn evaluate_fischer_one_sided_moment_coherent_risk_allocation<S: Real>(
 pub struct KalkbrenerAxiomaticAllocationSpec<S: Real = f64> {
     pub expected_return: S,
     pub volatility: S,
+    /// Correlation of the unscaled position with the total portfolio.
     pub correlation: S,
     pub risk_aversion: S,
     pub capital: S,
+    /// Maximum absolute weight as a fraction of capital.
     pub concentration_limit: S,
 }
 
@@ -1667,8 +1820,15 @@ impl<S: Real> KalkbrenerAxiomaticAllocationSpec<S> {
             self.capital,
             self.concentration_limit,
         ];
-        if values.iter().any(|x| !x.to_f64().is_finite()) {
+        if values.iter().any(|x| !x.all_lanes_finite()) {
             return Err("non-finite parameter");
+        }
+        if self.volatility.val() < 0.
+            || self.correlation.val().abs() > 1.
+            || self.risk_aversion.val() < 0.
+            || self.concentration_limit.val() < 0.
+        {
+            return Err("invalid constrained allocation inputs");
         }
         Ok(())
     }
@@ -1682,27 +1842,55 @@ pub struct KalkbrenerAxiomaticAllocationMetrics<S: Real = f64> {
     pub diversification_benefit: S,
 }
 
-#[inline]
+/// Choose one position against cash by maximizing μw−γσ²w²/2 subject
+/// to the absolute weight cap. With no risk penalty use the favorable
+/// endpoint, or zero when indifferent. The separate Euler allocation
+/// of volatility for signed amount A is Aσρ. Its diversification benefit
+/// is relative to the standalone risk |A|σ.
 pub fn evaluate_kalkbrener_axiomatic_allocation<S: Real>(
     spec: &KalkbrenerAxiomaticAllocationSpec<S>,
 ) -> KalkbrenerAxiomaticAllocationMetrics<S> {
-    let expected_return = spec.expected_return;
-    let volatility = spec.volatility;
-    let correlation = spec.correlation;
-    let risk_aversion = spec.risk_aversion;
+    let mu = spec.expected_return;
+    let vol = spec.volatility;
+    let gamma = spec.risk_aversion;
+    let cap = spec.concentration_limit.max_val(S::zero());
     let capital = spec.capital;
-    let concentration_limit = spec.concentration_limit;
-    let optimal_allocation = capital * expected_return
-        / (volatility * (S::one() + S::from_f64(0.5) * correlation)
-            + S::from_f64(0.01) * risk_aversion)
-        * (S::one() - concentration_limit);
-    let risk_contribution = optimal_allocation * volatility;
-    let return_contribution = optimal_allocation * expected_return;
-    let diversification_benefit = optimal_allocation * (S::one() - correlation);
+    let rho = spec.correlation;
+    let unit = Wide::from_f64(1.);
+    let (numerator, scale, denominator) = if vol.val() == 0. || gamma.val() == 0. {
+        let w = if mu.val() == 0. {
+            S::zero()
+        } else {
+            cap * mu.val().signum()
+        };
+        (w, unit, S::one())
+    } else {
+        // Compare weights before converting them to cash. A representable
+        // cash amount or exposure need not have a representable weight.
+        let scale = unit / vol.val() / gamma.val() / vol.val();
+        let w = mu.val() / vol.val() / gamma.val() / vol.val();
+        // Keep the original division order for an exact tie at a normal cap.
+        let capped = if w.is_normal() {
+            w.abs() > cap.val()
+        } else {
+            (scale * mu.val().abs() - Wide::from_f64(cap.val())).hi > 0.
+        };
+        if capped {
+            (cap * mu.val().signum(), unit, S::one())
+        } else {
+            (mu, scale, S::sum_products(&[(scale, [gamma, vol, vol])]))
+        }
+    };
+    let negative = capital.val() != 0.
+        && numerator.val() != 0.
+        && (capital.val() < 0.) != (numerator.val() < 0.);
+    let direction = S::from_f64(if negative { -1. } else { 1. });
+    let exposure =
+        |factor| S::sum_products(&[(scale, [capital, numerator, vol, factor])]) / denominator;
     KalkbrenerAxiomaticAllocationMetrics {
-        optimal_allocation,
-        risk_contribution,
-        return_contribution,
-        diversification_benefit,
+        optimal_allocation: S::sum_products(&[(scale, [capital, numerator])]) / denominator,
+        risk_contribution: exposure(rho),
+        return_contribution: S::sum_products(&[(scale, [capital, numerator, mu])]) / denominator,
+        diversification_benefit: exposure(direction - rho),
     }
 }

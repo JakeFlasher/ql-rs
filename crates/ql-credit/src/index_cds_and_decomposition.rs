@@ -5,14 +5,12 @@
 //! hazard-pillar CS01 / jump-to-default (`JTD`) sensitivity decomposition.
 
 use crate::{ProtectionSide, SurvivalProbabilityCurve, sort_knots};
-use ql_ad::{Dual2, Real, TapeScope, TapeVar, try_ift_lift_1d};
-use ql_curves::YieldTermStructure;
-use ql_math::brent_solve;
+use ql_ad::{Real, ScaledJetCoeff, TapeScope, TapeVar, sum_products, try_ift_lift_1d_fallible};
+use ql_curves::{YieldTermStructure, curve_time};
+use ql_math::solve_monotone_spread_with_bracket;
 use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Schedule};
 use std::marker::PhantomData;
 use thiserror::Error;
-
-const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 
 /// Domain and numerical errors for credit index swaps, options, and decomposition.
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -78,9 +76,18 @@ impl<'a, T: Real, D: YieldTermStructure<T> + ?Sized> Ctx<'a, T, D> {
             df0,
         })
     }
-    fn rel_df(&self, dt: f64) -> Res<T> {
-        let t = self.t0 + dt;
-        ensure!(t.is_finite() && t >= 0.0, BadDate("discount time"));
+    fn time(&self, date: Date) -> Res<f64> {
+        let t = yf(self.dc, self.disc.reference_date(), date)?;
+        ensure!(t >= self.t0, BadDate("discount time"));
+        Ok(t)
+    }
+    fn df(&self, date: Date) -> Res<T> {
+        self.rel_df(self.time(date)?)
+    }
+    fn rel_df(&self, t: f64) -> Res<T> {
+        if t == self.t0 {
+            return Ok(T::one());
+        }
         let raw = self.disc.discount_factor(t);
         ensure!(raw.all_lanes_finite() && raw.val() > 0.0, NonFin("df"));
         Ok(raw / self.df0)
@@ -111,7 +118,7 @@ impl<T: Real, S: Real, D: YieldTermStructure<T> + ?Sized> YieldTermStructure<S>
 #[inline]
 fn yf(dc: &DayCounter, a: Date, b: Date) -> Res<f64> {
     ensure!(b >= a, BadDate("target precedes reference"));
-    let t = dc.year_fraction(a, b, None, None);
+    let t = curve_time(dc, a, b);
     ensure!(t.is_finite() && t >= 0.0, BadDate("curve time"));
     Ok(t)
 }
@@ -141,63 +148,14 @@ fn map_curves<T: Real, S: Real>(curves: &[Crv<T>]) -> Vec<Crv<S>> {
         .collect()
 }
 
-fn solve_root(
-    (mut lo, mut hi): (f64, f64),
-    (min_lo, max_hi, tol): (f64, f64, f64),
-    msg: &'static str,
-    mut f: impl FnMut(f64) -> Res<f64>,
-) -> Res<f64> {
-    let (mut fl, mut fh) = (f(lo)?, f(hi)?);
-    while fl > 0.0 && lo > min_lo {
-        lo = (lo * 0.1).max(min_lo);
-        fl = f(lo)?;
-    }
-    while fh < 0.0 && hi < max_hi {
-        hi = (hi * 2.0).min(max_hi);
-        fh = f(hi)?;
-    }
-    ensure!(
-        fl.is_finite() && fh.is_finite() && fl <= 0.0 && fh >= 0.0,
-        Unbr(msg)
-    );
-    if fl == 0.0 || fh == 0.0 {
-        return Ok(if fl == 0.0 { lo } else { hi });
-    }
-    let mut err = None;
-    let eval = |x| match f(x) {
-        Ok(v) => v,
-        Err(e) => {
-            err = Some(e);
-            f64::NAN
-        }
-    };
-    let r = brent_solve(eval, lo, hi, tol, 250)
-        .map_err(|e| err.clone().unwrap_or_else(|| Solv(e.to_string())))?;
-    err.map_or(Ok(r), Err)
-}
-
-fn lift_root_1d<T: Real>(x_star: f64, f_x: T, f_xx: f64, f: impl FnOnce(T) -> Res<T>) -> Res<T> {
-    let mut err = None;
-    let eval = |x| match f(x) {
-        Ok(v) => v,
-        Err(e) => {
-            err = Some(e);
-            T::from_f64(f64::NAN)
-        }
-    };
-    let r = try_ift_lift_1d(x_star, eval, f_x, f_xx)
-        .map_err(|e| err.clone().unwrap_or_else(|| Solv(e.to_string())))?;
-    err.map_or(Ok(r), Err)
-}
-
 #[derive(Clone, Copy)]
 struct ResCpn {
-    t_s: f64,
-    t_eff: f64,
-    t_e: f64,
-    t_p: f64,
+    effective: Date,
+    end: Date,
+    payment: Date,
     alpha: f64,
-    scale: f64,
+    accrued: f64,
+    accrued_end: f64,
     reb: f64,
 }
 
@@ -212,92 +170,73 @@ fn add_legs<T: Real>(tot: &mut UnitLegs<T>, l: UnitLegs<T>, w: f64, lgd: T) {
     }
 }
 
-#[inline]
-fn interval_prot_aod_db<T: Real>(
-    (p0, p1): (T, T),
-    (q0, dq0): (T, T),
-    (q1, dq1): (T, T),
-    (hh, dhh): (T, T),
-    (a, b, ts): (f64, f64, f64),
-) -> [T; 4] {
-    let fh = if (p0.val() - p1.val()).abs() <= 0.5 * p1.val() {
-        ((p0 - p1) / p1).ln_1p()
+// Use exact dated endpoints on each curve's own clock. Intervening forward
+// and hazard knots share the fractional progress through the covered period.
+fn map_time(x: f64, (a, b): (f64, f64), (l, r): (f64, f64)) -> f64 {
+    if (a, b) == (l, r) {
+        return x;
+    }
+    if x == a {
+        return l;
+    }
+    if x == b {
+        return r;
+    }
+    if x - a <= b - x {
+        ((x - a) / (b - a)).mul_add(r - l, l)
     } else {
-        p0.ln() - p1.ln()
-    };
-    let (x, dx, du, tau0) = (fh + hh, dhh, b - a, a - ts);
-    if x.val().abs() < 1e-4 {
-        let (x2, x3) = (x * x, x * x * x);
-        let (x4, x5) = (x2 * x2, x2 * x3);
-        let p1t = T::one() - x * 0.5 + x2 / 6.0 - x3 / 24.0 + x4 / 120.0 - x5 / 720.0;
-        let dp1 = (T::from_f64(-0.5) + x / 3.0 - x2 / 8.0 + x3 / 30.0 - x4 / 144.0) * dx;
-        let p2t = T::from_f64(0.5) - x / 3.0 + x2 / 8.0 - x3 / 30.0 + x4 / 144.0 - x5 / 840.0;
-        let dp2 = (T::from_f64(-1.0 / 3.0) + x * 0.25 - x2 * 0.1 + x3 / 36.0 - x4 / 168.0) * dx;
-        let (base, db) = (hh * p0 * q0, p0 * (dhh * q0 + hh * dq0));
-        let (c, dc) = (p1t * tau0 + p2t * du, dp1 * tau0 + dp2 * du);
-        [
-            base * p1t,
-            db * p1t + base * dp1,
-            base * c,
-            db * c + base * dc,
-        ]
-    } else {
-        let (r, dr) = (hh / x, (dhh * x - hh * dx) / (x * x));
-        let (p0q0, p1q1, dp0q0, dp1q1) = (p0 * q0, p1 * q1, p0 * dq0, p1 * dq1);
-        let (dpq, ddpq) = (p0q0 - p1q1, dp0q0 - dp1q1);
-        let (qx, dqx) = (dpq / x, (ddpq * x - dpq * dx) / (x * x));
-        let (inn, dinn) = (
-            (qx - p1q1) * du + dpq * tau0,
-            (dqx - dp1q1) * du + ddpq * tau0,
-        );
-        [r * dpq, dr * dpq + r * ddpq, r * inn, dr * inn + r * dinn]
+        ((b - x) / (b - a)).mul_add(l - r, r)
     }
 }
 
 fn integrate_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
     cpns: &[ResCpn],
     (settles_aod, at_def): (bool, bool),
-    t_reb: f64,
+    rebate_date: Date,
     ctx: &Ctx<'_, T, D>,
     crv: &Crv<T>,
     beta: T,
 ) -> Res<UnitLegs<T>> {
     let tc0 = yf(ctx.dc, crv.reference_date, ctx.as_of)?;
-    let mut knots = Vec::with_capacity(ctx.disc.integration_knots().len() + crv.pillar_times.len());
-    for &(sl, off) in &[
-        (ctx.disc.integration_knots(), ctx.t0),
-        (crv.pillar_times.as_slice(), tc0),
-    ] {
-        for &k in sl {
-            if k.is_finite() && k > off {
-                knots.push(k - off);
-            }
-        }
-    }
-    sort_knots(&mut knots);
-    let surv_db = |dt: f64| -> [T; 2] {
-        if dt <= 0.0 {
+    let credit_time = |date| {
+        let t = yf(ctx.dc, crv.reference_date, date)?;
+        ensure!(t >= tc0, BadDate("credit time"));
+        Ok(t)
+    };
+    let surv_db = |t: f64| -> [T; 2] {
+        if t == tc0 {
             return [T::one(), T::zero()];
         }
-        let h = crv.integrated_hazard(tc0, tc0 + dt);
+        let h = crv.integrated_hazard(tc0, t);
         let q = (-(beta * h)).exp();
         [q, -h * q]
     };
+    let mut knots = Vec::with_capacity(ctx.disc.integration_knots().len() + crv.pillar_times.len());
     let mut out = [T::zero(); 7];
     for c in cpns {
-        let (p_pay, qp) = (ctx.rel_df(c.t_p)?, surv_db(c.t_p));
+        // A delayed premium has already vested at accrual end.
+        let p_pay = ctx.df(c.payment)?;
+        let qp = surv_db(credit_time(c.payment.min(c.end))?);
         out[2] += p_pay * qp[0] * c.alpha;
         out[3] += p_pay * qp[1] * c.alpha;
         if c.reb > 0.0 {
-            out[6] += ctx.rel_df(t_reb)? * surv_db(t_reb)[0] * c.reb;
+            out[6] += ctx.df(rebate_date)? * surv_db(credit_time(rebate_date)?)[0] * c.reb;
         }
-        if c.t_eff >= c.t_e {
+        if c.effective >= c.end {
             continue;
         }
+        let credit = (credit_time(c.effective)?, credit_time(c.end)?);
+        ensure!(credit.1 >= credit.0, BadDate("credit interval"));
+        if credit.1 == credit.0 {
+            continue;
+        }
+        let [mut q0, mut dq0] = surv_db(credit.0);
         if !at_def {
-            let (q0, q1) = (surv_db(c.t_eff), surv_db(c.t_e));
-            for k in 0..2 {
-                let dp = q0[k] - q1[k];
+            let h = crv.integrated_hazard(credit.0, credit.1);
+            let log_surv = -(beta * h);
+            let loss = -log_surv.exp_m1();
+            let dloss = h * log_surv.exp();
+            for (k, dp) in [q0 * loss, dq0 * loss + q0 * dloss].into_iter().enumerate() {
                 out[k] += p_pay * dp;
                 if settles_aod {
                     out[4 + k] += p_pay * dp * c.alpha;
@@ -305,30 +244,42 @@ fn integrate_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
             }
             continue;
         }
-        let mut a = c.t_eff;
-        for b in knots
-            .iter()
-            .copied()
-            .filter(|&x| x > c.t_eff && x < c.t_e)
-            .chain([c.t_e])
-        {
-            let (p0, p1) = (ctx.rel_df(a)?, ctx.rel_df(b)?);
-            let ([q0, dq0], [q1, dq1]) = (surv_db(a), surv_db(b));
-            let dhh = crv.integrated_hazard(tc0 + a, tc0 + b);
-            let r = interval_prot_aod_db(
-                (p0, p1),
-                (q0, dq0),
-                (q1, dq1),
-                (beta * dhh, dhh),
-                (a, b, c.t_s),
+        let funding = (ctx.time(c.effective)?, ctx.time(c.end)?);
+        ensure!(funding.1 >= funding.0, BadDate("discount interval"));
+        knots.clear();
+        knots.extend(
+            crv.pillar_times
+                .iter()
+                .copied()
+                .filter(|&t| credit.0 < t && t < credit.1),
+        );
+        for &t in ctx.disc.integration_knots() {
+            if funding.0 < t && t < funding.1 {
+                let x = map_time(t, funding, credit);
+                if credit.0 < x && x < credit.1 {
+                    knots.push(x);
+                }
+            }
+        }
+        sort_knots(&mut knots);
+        let (mut a, mut p0, mut accrued) = (credit.0, ctx.rel_df(funding.0)?, c.accrued);
+        for b in knots.iter().copied().chain([credit.1]) {
+            let p1 = ctx.rel_df(map_time(b, credit, funding))?;
+            let [q1, dq1] = surv_db(b);
+            let dhh = crv.integrated_hazard(a, b);
+            let fraction = map_time(b, credit, (c.accrued, c.accrued_end));
+            let r = crate::default_interval(
+                [p0, p1, q0, q1, beta * dhh],
+                (accrued, fraction, 0.),
+                Some([dq0, dq1, dhh]),
             );
             for k in 0..2 {
                 out[k] += r[k];
                 if settles_aod {
-                    out[4 + k] += r[k + 2] * c.scale;
+                    out[4 + k] += r[k + 2];
                 }
             }
-            a = b;
+            (a, p0, q0, dq0, accrued) = (b, p1, q1, dq1, fraction);
         }
     }
     ensure!(all_fin(&out), NonFin("CDS leg"));
@@ -341,6 +292,8 @@ fn integrate_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
 pub struct IndexCdsCoupon {
     pub accrual_start: Date,
     pub accrual_end: Date,
+    /// Paying before accrual end leaves protection live but ends premium
+    /// accrual on default. This requires settlement at default time.
     pub payment_date: Date,
     pub accrual_fraction: f64,
 }
@@ -433,6 +386,36 @@ pub struct IndexBasisCalibration<T: Real = f64> {
 }
 
 impl<T: Real> DatedIndexCds<T> {
+    fn validate(&self) -> Res<()> {
+        let ok = self.notional.all_lanes_finite()
+            && self.notional.val() > 0.0
+            && self.running_coupon.all_lanes_finite()
+            && self.running_coupon.val() >= 0.0
+            && !self.coupons.is_empty()
+            && !self.constituents.is_empty();
+        ensure!(ok, Inv("invalid index CDS terms"));
+        for (i, c) in self.coupons.iter().enumerate() {
+            let c_ok = c.accrual_end > c.accrual_start
+                && c.payment_date > c.accrual_start
+                && (self.pays_at_default_time || c.payment_date >= c.accrual_end)
+                && c.accrual_fraction.is_finite()
+                && c.accrual_fraction > 0.0;
+            ensure!(c_ok, BadDate("invalid coupon"));
+            let ord = i == 0
+                || (c.accrual_start >= self.coupons[i - 1].accrual_end
+                    && c.payment_date >= self.coupons[i - 1].payment_date);
+            ensure!(ord, BadDate("coupons not ordered"));
+        }
+        for c in &self.constituents {
+            c.validate()?;
+        }
+        ensure!(
+            self.surviving_notional_factor().is_finite(),
+            NonFin("index weight")
+        );
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         side: ProtectionSide,
@@ -445,28 +428,7 @@ impl<T: Real> DatedIndexCds<T> {
         pays_at_default_time: bool,
     ) -> Res<Self> {
         TapeScope::rollback_on_err(|| {
-            let ok = notional.all_lanes_finite()
-                && notional.val() > 0.0
-                && running_coupon.all_lanes_finite()
-                && running_coupon.val() >= 0.0
-                && !coupons.is_empty()
-                && !constituents.is_empty();
-            ensure!(ok, Inv("invalid index CDS terms"));
-            for (i, c) in coupons.iter().enumerate() {
-                let c_ok = c.accrual_end > c.accrual_start
-                    && c.payment_date > c.accrual_start
-                    && c.accrual_fraction.is_finite()
-                    && c.accrual_fraction > 0.0;
-                ensure!(c_ok, BadDate("invalid coupon"));
-                let ord = i == 0
-                    || (c.accrual_start >= coupons[i - 1].accrual_end
-                        && c.payment_date >= coupons[i - 1].payment_date);
-                ensure!(ord, BadDate("coupons not ordered"));
-            }
-            for c in &constituents {
-                c.validate()?;
-            }
-            Ok(Self {
+            let cds = Self {
                 side,
                 notional,
                 running_coupon,
@@ -475,7 +437,9 @@ impl<T: Real> DatedIndexCds<T> {
                 constituents,
                 settles_accrual,
                 pays_at_default_time,
-            })
+            };
+            cds.validate()?;
+            Ok(cds)
         })
     }
 
@@ -560,11 +524,19 @@ impl<T: Real> DatedIndexCds<T> {
         }
     }
 
-    fn resolve_coupons(&self, as_of: Date, floor: Date, dc: &DayCounter) -> Res<Vec<ResCpn>> {
+    fn resolve_coupons(
+        &self,
+        as_of: Date,
+        forward_start: Option<Date>,
+        dc: &DayCounter,
+    ) -> Res<Vec<ResCpn>> {
+        let floor = forward_start.unwrap_or(as_of);
         let p_floor = self.protection_start.max(floor);
         let mut out = Vec::with_capacity(self.coupons.len());
         for c in &self.coupons {
-            if c.payment_date <= floor || c.accrual_end <= floor {
+            if (c.payment_date <= floor && c.accrual_end <= p_floor)
+                || forward_start.is_some_and(|s| c.accrual_end <= s)
+            {
                 continue;
             }
             let t_s = if c.accrual_start >= as_of {
@@ -572,38 +544,82 @@ impl<T: Real> DatedIndexCds<T> {
             } else {
                 -yf(dc, c.accrual_start, as_of)?
             };
-            let (t_e, t_p) = (
-                yf(dc, as_of, c.accrual_end)?,
-                yf(dc, as_of, c.payment_date)?,
-            );
-            let t_eff = yf(dc, as_of, c.accrual_start.max(p_floor))?;
-            let scale = c.accrual_fraction / (t_e - t_s).max(1e-12);
-            let reb = if floor > c.accrual_start {
-                scale * (yf(dc, as_of, floor)? - t_s).max(0.0)
-            } else {
-                0.0
+            let end = c.accrual_end.max(as_of);
+            let effective = c.accrual_start.max(p_floor);
+            let tenor = yf(dc, as_of, end)? - t_s;
+            let accrued = |date| -> Res<f64> {
+                if date <= c.accrual_start || tenor == 0. {
+                    return Ok(0.);
+                }
+                let w = (yf(dc, as_of, date)? - t_s) / tenor;
+                ensure!((0. ..=1.).contains(&w), BadDate("coupon accrual"));
+                Ok(c.accrual_fraction * w)
             };
-            out.push(ResCpn {
-                t_s,
-                t_eff,
-                t_e,
-                t_p,
-                alpha: c.accrual_fraction,
-                scale,
-                reb,
-            });
+            if c.payment_date > floor {
+                let last = end.min(c.payment_date);
+                out.push(ResCpn {
+                    effective,
+                    end: last,
+                    payment: c.payment_date,
+                    alpha: c.accrual_fraction,
+                    accrued: if effective < last {
+                        accrued(effective)?
+                    } else {
+                        0.
+                    },
+                    accrued_end: if last < end {
+                        accrued(last)?
+                    } else {
+                        c.accrual_fraction
+                    },
+                    reb: if forward_start.is_some() {
+                        accrued(floor)?
+                    } else {
+                        0.
+                    },
+                });
+            }
+            // After an advance payment the remaining interval has only
+            // protection. In particular no second premium is due on default.
+            if effective.max(c.payment_date) < end {
+                out.push(ResCpn {
+                    effective: effective.max(c.payment_date),
+                    end,
+                    payment: end,
+                    alpha: 0.,
+                    accrued: 0.,
+                    accrued_end: 0.,
+                    reb: 0.,
+                });
+            }
         }
         Ok(out)
     }
 
+    // Price and calibrate the same signed currency amounts. Multiplying
+    // the notional by the coupon alone can lose a finite payment.
+    fn buyer_residual(&self, prot: T, sched: T, aod: T, target: T) -> T {
+        let w = ScaledJetCoeff::from_f64(1.);
+        let (n, c, one) = (self.notional, self.running_coupon, T::one());
+        sum_products(&[
+            (w, [n, prot, one]),
+            (-w, [n, c, sched]),
+            (-w, [n, c, aod]),
+            (-w, [target, one, one]),
+        ])
+    }
+
     fn finalize(&self, prot: T, sched: T, aod: T, surv: f64) -> Res<DatedIndexCdsValuation<T>> {
         let (ann, prot_npv) = (sched + aod, self.notional * prot);
-        let (sch_npv, aod_npv) = (
-            self.notional * self.running_coupon * sched,
-            self.notional * self.running_coupon * aod,
-        );
+        let premium = |u| {
+            sum_products(&[(
+                ScaledJetCoeff::from_f64(1.),
+                [self.notional, self.running_coupon, u],
+            )])
+        };
+        let (sch_npv, aod_npv) = (premium(sched), premium(aod));
         let prem_npv = sch_npv + aod_npv;
-        let net = prot_npv - prem_npv;
+        let net = self.buyer_residual(prot, sched, aod, T::zero());
         let npv = if self.side == ProtectionSide::Buyer {
             net
         } else {
@@ -611,7 +627,7 @@ impl<T: Real> DatedIndexCds<T> {
         };
         let fair_spread = (ann.val() > 0.0).then(|| prot / ann);
         ensure!(
-            all_fin(&[npv, prot_npv, sch_npv, aod_npv, ann])
+            all_fin(&[npv, prot_npv, sch_npv, aod_npv, prem_npv, ann])
                 && fair_spread.is_none_or(|s| s.all_lanes_finite()),
             NonFin("CDS")
         );
@@ -636,6 +652,7 @@ impl<T: Real> DatedIndexCds<T> {
         curve_clock: &DayCounter,
     ) -> Res<DatedIndexCdsValuation<T>> {
         TapeScope::rollback_on_err(|| {
+            self.validate()?;
             let ok =
                 index_recovery.all_lanes_finite() && (0.0..1.0).contains(&index_recovery.val());
             ensure!(ok, Inv("index_recovery"));
@@ -645,9 +662,9 @@ impl<T: Real> DatedIndexCds<T> {
             if surv == 0.0 {
                 return self.finalize(T::zero(), T::zero(), T::zero(), 0.0);
             }
-            let cpns = self.resolve_coupons(as_of, as_of, curve_clock)?;
+            let cpns = self.resolve_coupons(as_of, None, curve_clock)?;
             let fl = (self.settles_accrual, self.pays_at_default_time);
-            let l = integrate_curve(&cpns, fl, 0.0, &ctx, index_curve, T::one())?;
+            let l = integrate_curve(&cpns, fl, as_of, &ctx, index_curve, T::one())?;
             let lgd = T::one() - index_recovery;
             self.finalize(l[0] * lgd * surv, l[2] * surv, l[4] * surv, surv)
         })
@@ -656,11 +673,12 @@ impl<T: Real> DatedIndexCds<T> {
     fn eval_intrinsic_db<D: YieldTermStructure<T> + ?Sized>(
         &self,
         ctx: &Ctx<'_, T, D>,
-        floor: Date,
+        forward_start: Option<Date>,
         curves: &[Crv<T>],
         beta: T,
     ) -> Res<(UnitLegs<T>, f64)> {
         ensure!(curves.len() == self.constituents.len(), Inv("curve count"));
+        let floor = forward_start.unwrap_or(ctx.as_of);
         ensure!(floor >= ctx.as_of, BadDate("floor < as_of"));
         for crv in curves {
             check_crv(crv, ctx.as_of)?;
@@ -670,14 +688,11 @@ impl<T: Real> DatedIndexCds<T> {
         if surv == 0.0 {
             return Ok((tot, 0.0));
         }
-        let (t_reb, cpns) = (
-            yf(ctx.dc, ctx.as_of, floor)?,
-            self.resolve_coupons(ctx.as_of, floor, ctx.dc)?,
-        );
+        let cpns = self.resolve_coupons(ctx.as_of, forward_start, ctx.dc)?;
         let fl = (self.settles_accrual, self.pays_at_default_time);
         for (c, crv) in self.constituents.iter().zip(curves) {
             if !c.settled_default {
-                let l = integrate_curve(&cpns, fl, t_reb, ctx, crv, beta)?;
+                let l = integrate_curve(&cpns, fl, floor, ctx, crv, beta)?;
                 add_legs(&mut tot, l, c.weight, T::one() - c.recovery_rate);
             }
         }
@@ -691,7 +706,7 @@ impl<T: Real> DatedIndexCds<T> {
         target: IndexBasisTarget<T>,
         beta: T,
     ) -> Res<(T, T)> {
-        let (l, _) = self.eval_intrinsic_db(ctx, ctx.as_of, curves, beta)?;
+        let (l, _) = self.eval_intrinsic_db(ctx, None, curves, beta)?;
         let (ann, dann) = (l[2] + l[4], l[3] + l[5]);
         ensure!(ann.val() > 0.0, ZeroAnn);
         Ok(match target {
@@ -702,12 +717,13 @@ impl<T: Real> DatedIndexCds<T> {
                     -v
                 };
                 (
-                    self.notional * (l[0] - self.running_coupon * ann) - tb,
-                    self.notional * (l[1] - self.running_coupon * dann),
+                    self.buyer_residual(l[0], l[2], l[4], tb),
+                    self.buyer_residual(l[1], l[3], l[5], T::zero()),
                 )
             }
             IndexBasisTarget::MarketSpread(s) => {
-                (l[0] / ann - s, (l[1] * ann - l[0] * dann) / (ann * ann))
+                let spread = l[0] / ann;
+                (spread - s, (-spread).mul_add(dann, l[1]) / ann)
             }
         })
     }
@@ -720,8 +736,9 @@ impl<T: Real> DatedIndexCds<T> {
         curve_clock: &DayCounter,
     ) -> Res<DatedIndexCdsValuation<T>> {
         TapeScope::rollback_on_err(|| {
+            self.validate()?;
             let ctx = Ctx::new(as_of, discount, curve_clock)?;
-            let (l, surv) = self.eval_intrinsic_db(&ctx, as_of, constituent_curves, T::one())?;
+            let (l, surv) = self.eval_intrinsic_db(&ctx, None, constituent_curves, T::one())?;
             self.finalize(l[0], l[2], l[4], surv)
         })
     }
@@ -748,30 +765,38 @@ impl<T: Real> DatedIndexCds<T> {
                     ensure!(s.all_lanes_finite() && s.val() > 0.0, Inv("target spread"))
                 }
             }
-            let dv = ValDisc(discount, PhantomData);
-            let (cf, vf, tf, xf) = (
-                self.map_scalar::<f64>(),
-                map_curves::<T, f64>(constituent_curves),
-                target.map(),
-                Ctx::new(as_of, &dv, curve_clock)?,
-            );
-            let b_star = solve_root((1e-8, 2.0), (1e-15, 1e4, 1e-15), "basis", |b| {
-                Ok(cf.basis_res_db(&xf, &vf, tf, b)?.0)
+            // Primal bracket trials and the scalar slope can query an
+            // active funding curve. Keep these probes off the caller's tape.
+            let (b_star, slope) = TapeScope::probe(|| -> Res<_> {
+                let dv = ValDisc(discount, PhantomData);
+                let (cf, vf, tf, xf) = (
+                    self.map_scalar::<f64>(),
+                    map_curves::<T, f64>(constituent_curves),
+                    target.map(),
+                    Ctx::new(as_of, &dv, curve_clock)?,
+                );
+                let residual = |b| cf.basis_res_db(&xf, &vf, tf, b).map(|p| p.0);
+                let at_zero = residual(0.)?;
+                ensure!(at_zero < 0., Unbr("basis"));
+                let (b_star, _) =
+                    solve_monotone_spread_with_bracket(at_zero, 2., 250, Unbr("basis"), |b| {
+                        match residual(b) {
+                            Err(ZeroAnn) => Ok(None),
+                            value => value.map(Some),
+                        }
+                    })?;
+                let slope = cf.basis_res_db(&xf, &vf, tf, b_star)?.1;
+                Ok((b_star, slope))
             })?;
-            let (x2, v2) = (
-                Ctx::new(as_of, &dv, curve_clock)?,
-                map_curves::<T, Dual2<1>>(constituent_curves),
-            );
-            let f_xx = self
-                .map_scalar::<Dual2<1>>()
-                .basis_res_db(&x2, &v2, target.map(), Dual2::<1>::variable(b_star, 0))?
-                .0
-                .d2[0][0];
-            let (_, f_x) =
-                self.basis_res_db(&ctx, constituent_curves, target, T::from_f64(b_star))?;
-            let beta = lift_root_1d(b_star, f_x, f_xx, |b_t| {
-                Ok(self.basis_res_db(&ctx, constituent_curves, target, b_t)?.0)
-            })?;
+            let beta = try_ift_lift_1d_fallible(
+                b_star,
+                slope,
+                |b| {
+                    self.basis_res_db(&ctx, constituent_curves, target, b)
+                        .map(|p| p.0)
+                },
+                |e| Solv(e.to_string()),
+            )?;
             ensure!(beta.all_lanes_finite() && beta.val() > 0.0, NonFin("beta"));
             let mut adj_curves = Vec::with_capacity(constituent_curves.len());
             for c in constituent_curves {
@@ -881,48 +906,59 @@ fn eval_spread_opt<T: Real>(
     is_payer: bool,
     (fwd, strike, rpv01, vol): (T, T, T, T),
     t_exp: f64,
-) -> Res<(T, T, f64)> {
+    gap: T,
+) -> Res<(T, T)> {
     use IndexCdsOptionVolModel as VM;
+    use ql_ad::Jet1;
     ensure!(vol.all_lanes_finite() && vol.val() >= 0.0, Inv("vol"));
-    let (sqrt_t, sgn) = (
-        t_exp.max(0.0).sqrt(),
-        if is_payer { T::one() } else { -T::one() },
-    );
-    let (std, diff) = (vol * sqrt_t, fwd - strike);
-    if std.val() == 0.0 {
-        let is_blk = model == VM::BlackLognormal;
-        let atm = t_exp > 0.0
-            && diff.val() == 0.0
-            && (!is_blk || (fwd.val() > 0.0 && strike.val() > 0.0));
-        let atm_v = rpv01 * if is_blk { fwd } else { T::one() } * (sqrt_t * INV_SQRT_2PI);
-        let npv = if (sgn * diff).val() > 0.0 {
-            rpv01 * sgn * diff
-        } else if atm && vol.val() == 0.0 && !diff.has_nonzero_derivative_lanes() {
-            vol * atm_v
-        } else {
-            T::zero()
-        };
-        return Ok((npv, if atm { atm_v } else { T::zero() }, 0.0));
+    let expiry = T::from_f64(t_exp);
+    if model == VM::BlackLognormal && t_exp > 0. && vol.val() > 0. {
+        ensure!(fwd.val() > 0. && strike.val() > 0., Inv("Black F,K<=0"));
     }
-    match model {
-        VM::BlackLognormal => {
-            ensure!(fwd.val() > 0.0 && strike.val() > 0.0, Inv("Black F,K<=0"));
-            let d1 = ((fwd / strike).ln() + std * std * 0.5) / std;
-            let d2 = d1 - std;
-            let npv = rpv01 * sgn * (fwd * (sgn * d1).norm_cdf() - strike * (sgn * d2).norm_cdf());
-            let vega = rpv01 * fwd * (d1.norm_pdf() * sqrt_t);
-            Ok((npv, vega, vega.val() * d1.val() * d2.val() / vol.val()))
-        }
+    // Differentiate the same premium from the unrounded exercise cash.
+    let c = Jet1::<T>::constant;
+    let v = Jet1::variable(vol);
+    let mark = match model {
+        VM::BlackLognormal => ql_vol::black76_price_with_difference(
+            c(fwd),
+            c(strike),
+            c(gap),
+            v,
+            c(expiry),
+            c(rpv01),
+            is_payer,
+        ),
         VM::BachelierNormal => {
-            let (d, pdf) = (diff / std, (diff / std).norm_pdf());
-            let npv = rpv01 * (sgn * diff * (sgn * d).norm_cdf() + std * pdf);
-            let vega = rpv01 * (pdf * sqrt_t);
-            Ok((npv, vega, vega.val() * d.val() * d.val() / vol.val()))
+            ql_vol::bachelier_price(c(gap), c(T::zero()), v, c(expiry), c(rpv01), is_payer)
         }
-    }
+    };
+    // On the zero-volatility tie only the fixed-ATM right vega is identified.
+    let price = if (t_exp == 0. || vol.val() == 0.)
+        && gap.val() == 0.
+        && (t_exp == 0. || gap.has_nonzero_derivative_lanes())
+    {
+        T::zero()
+    } else {
+        mark.v
+    };
+    Ok((price, mark.dv))
 }
 
 impl<T: Real> DatedIndexCdsOption<T> {
+    fn validate(&self) -> Res<()> {
+        self.underlying.validate()?;
+        ensure!(self.strike_spread.all_lanes_finite(), Inv("strike"));
+        ensure!(
+            self.realized_fep_unit.all_lanes_finite() && self.realized_fep_unit.val() >= 0.0,
+            Inv("realized_fep_unit")
+        );
+        ensure!(
+            self.underlying.maturity_date() > self.expiry_date,
+            BadDate("expiry>=mat")
+        );
+        Ok(())
+    }
+
     pub fn new(
         option_type: IndexCdsOptionType,
         expiry_date: Date,
@@ -931,28 +967,37 @@ impl<T: Real> DatedIndexCdsOption<T> {
         include_fep: bool,
     ) -> Res<Self> {
         TapeScope::rollback_on_err(|| {
-            ensure!(strike_spread.all_lanes_finite(), Inv("strike"));
-            ensure!(
-                underlying.maturity_date() > expiry_date,
-                BadDate("expiry>=mat")
-            );
-            Ok(Self {
+            let opt = Self {
                 option_type,
                 expiry_date,
                 strike_spread,
                 underlying,
                 include_fep,
                 realized_fep_unit: T::zero(),
-            })
+            };
+            opt.validate()?;
+            Ok(opt)
         })
     }
 
     pub fn with_realized_fep(mut self, realized_fep_unit: T) -> Res<Self> {
         TapeScope::rollback_on_err(|| {
-            let ok = realized_fep_unit.all_lanes_finite() && realized_fep_unit.val() >= 0.0;
-            ensure!(ok, Inv("realized_fep_unit"));
             self.realized_fep_unit = realized_fep_unit;
+            self.validate()?;
             Ok(self)
+        })
+    }
+
+    fn exercise_gap(&self, annuity: T, protection: T, fep: T) -> Option<T> {
+        // Keep the quoted forward tie when no front-end cash is due.
+        (fep.val() != 0.).then(|| {
+            crate::cds_option::index_exercise_cash(
+                protection,
+                fep,
+                annuity,
+                self.strike_spread,
+                T::zero(),
+            ) / annuity
         })
     }
 
@@ -961,21 +1006,24 @@ impl<T: Real> DatedIndexCdsOption<T> {
         ctx: &Ctx<'_, T, D>,
         curves: &[Crv<T>],
     ) -> Res<(f64, T, T, T, T, T)> {
+        self.validate()?;
         ensure!(self.expiry_date >= ctx.as_of, BadDate("option expired"));
         let t_e = yf(ctx.dc, ctx.as_of, self.expiry_date)?;
-        let p_te = ctx.rel_df(t_e)?;
-        let (l, _) = self
-            .underlying
-            .eval_intrinsic_db(ctx, self.expiry_date, curves, T::one())?;
+        let p_te = ctx.df(self.expiry_date)?;
+        let (l, _) =
+            self.underlying
+                .eval_intrinsic_db(ctx, Some(self.expiry_date), curves, T::one())?;
         let u_rpv01 = l[2] + l[4] - l[6];
         ensure!(u_rpv01.all_lanes_finite() && u_rpv01.val() > 0.0, ZeroAnn);
         let u_fep = if self.include_fep {
             let mut loss = self.realized_fep_unit;
             for (c, crv) in self.underlying.constituents.iter().zip(curves) {
-                if !c.settled_default && t_e > 0.0 {
+                if !c.settled_default && self.expiry_date > ctx.as_of {
                     let tc = yf(ctx.dc, crv.reference_date, ctx.as_of)?;
-                    let q = (-crv.integrated_hazard(tc, tc + t_e)).exp();
-                    loss += (T::one() - c.recovery_rate) * (T::one() - q) * c.weight;
+                    let end = yf(ctx.dc, crv.reference_date, self.expiry_date)?;
+                    ensure!(end >= tc, BadDate("credit expiry"));
+                    let dp = crv.conditional_default_probability(tc, end);
+                    loss += (T::one() - c.recovery_rate) * dp * c.weight;
                 }
             }
             p_te * loss
@@ -1000,11 +1048,15 @@ impl<T: Real> DatedIndexCdsOption<T> {
                 self.fwd_parts(&ctx, constituent_curves)?;
             let rpv01 = self.underlying.notional * u_rpv01;
             let is_payer = self.option_type == IndexCdsOptionType::Payer;
-            let (npv, vega, _) = eval_spread_opt(
+            let gap = self
+                .exercise_gap(u_rpv01, u_prot, u_fep)
+                .unwrap_or_else(|| fwd_fep - self.strike_spread);
+            let (npv, vega) = eval_spread_opt(
                 vol_model,
                 is_payer,
                 (fwd_fep, self.strike_spread, rpv01, volatility),
                 t_e,
+                gap,
             )?;
             let (fwd_s, fep_pv) = (u_prot / u_rpv01, self.underlying.notional * u_fep);
             ensure!(
@@ -1039,6 +1091,7 @@ impl<T: Real> DatedIndexCdsOption<T> {
         curve_clock: &DayCounter,
     ) -> Res<DatedIndexCdsOptionValuation<T>> {
         TapeScope::rollback_on_err(|| {
+            self.validate()?;
             ensure!(
                 index_recovery.all_lanes_finite() && (0.0..1.0).contains(&index_recovery.val()),
                 Inv("index_recovery")
@@ -1067,7 +1120,7 @@ impl<T: Real> DatedIndexCdsOption<T> {
                 Inv("target_npv")
             );
             let ctx = Ctx::new(as_of, discount, curve_clock)?;
-            let (t_e, _, u_rpv01, _, _, fwd_fep) = self.fwd_parts(&ctx, constituent_curves)?;
+            let (t_e, _, u_rpv01, prot, fep, fwd_fep) = self.fwd_parts(&ctx, constituent_curves)?;
             ensure!(t_e > 0.0, BadDate("T_e <= 0"));
             let (rpv01, is_payer) = (
                 self.underlying.notional * u_rpv01,
@@ -1079,7 +1132,9 @@ impl<T: Real> DatedIndexCdsOption<T> {
                 rpv01.val(),
                 target_npv.val(),
             );
-            let intr = a0 * if is_payer { f0 - k0 } else { k0 - f0 }.max(0.0);
+            let gap = self.exercise_gap(u_rpv01, prot, fep);
+            let d = gap.map_or(f0 - k0, Real::val);
+            let intr = a0 * if is_payer { d } else { -d }.max(0.0);
             ensure!(tgt0 > intr, Arb("target <= intrinsic"));
             if vol_model == IndexCdsOptionVolModel::BlackLognormal {
                 ensure!(f0 > 0.0 && k0 > 0.0, Inv("Black F,K<=0"));
@@ -1088,27 +1143,23 @@ impl<T: Real> DatedIndexCdsOption<T> {
                     Arb("exceeds Black bound")
                 );
             }
-            let hi0 = if vol_model == IndexCdsOptionVolModel::BlackLognormal {
-                0.5
-            } else {
-                ((tgt0 - intr) / (a0 * t_e.sqrt()) * 4.0).max(1e-3)
+            let model = match vol_model {
+                IndexCdsOptionVolModel::BlackLognormal => {
+                    ql_vol::OptionletModel::ShiftedLognormal { shift: T::zero() }
+                }
+                IndexCdsOptionVolModel::BachelierNormal => ql_vol::OptionletModel::Normal,
             };
-            let sig = solve_root((1e-12, hi0), (1e-15, 100.0, 1e-14), "implied vol", |s| {
-                Ok(eval_spread_opt(vol_model, is_payer, (f0, k0, a0, s), t_e)?.0 - tgt0)
-            })?;
-            let k_t = self.strike_spread;
-            let (_, vega, volga) = eval_spread_opt(
-                vol_model,
-                is_payer,
-                (fwd_fep, k_t, rpv01, T::from_f64(sig)),
-                t_e,
-            )?;
-            let sig_ad = lift_root_1d(sig, vega, volga, |s_t| {
-                Ok(
-                    eval_spread_opt(vol_model, is_payer, (fwd_fep, k_t, rpv01, s_t), t_e)?.0
-                        - target_npv,
+            let sig_ad = model
+                .implied_from_discounted_price(
+                    fwd_fep,
+                    self.strike_spread,
+                    gap,
+                    t_e,
+                    target_npv,
+                    rpv01,
+                    is_payer,
                 )
-            })?;
+                .map_err(|e| Solv(e.to_string()))?;
             ensure!(
                 sig_ad.all_lanes_finite() && sig_ad.val() > 0.0,
                 NonFin("implied vol")
@@ -1175,6 +1226,7 @@ fn compute_jtds<D: YieldTermStructure<f64> + ?Sized>(
     trade: CreditIndexTrade<'_>,
     ctx: &Ctx<'_, f64, D>,
     curves: &[Crv<f64>],
+    market: Option<(&Crv<f64>, f64)>,
 ) -> Res<Vec<f64>> {
     let mut out = Vec::new();
     match trade {
@@ -1184,40 +1236,34 @@ fn compute_jtds<D: YieldTermStructure<f64> + ?Sized>(
             } else {
                 -1.0
             };
-            let cpns = cds.resolve_coupons(ctx.as_of, ctx.as_of, ctx.dc)?;
-            let c0 = cpns.iter().find(|c| c.t_eff == 0.0 && c.t_e > 0.0);
+            // Coupons earned before the jump remain payable in either state.
+            let cpns = cds.resolve_coupons(ctx.as_of, Some(ctx.as_of), ctx.dc)?;
+            let c0 = cpns
+                .iter()
+                .find(|c| c.effective == ctx.as_of && c.end > ctx.as_of);
             let fl = (cds.settles_accrual, cds.pays_at_default_time);
             for (c, crv) in cds.constituents.iter().zip(curves) {
                 if c.settled_default {
                     out.push(0.0);
                     continue;
                 }
-                let l = integrate_curve(&cpns, fl, 0.0, ctx, crv, 1.0)?;
-                let lgd = 1.0 - c.recovery_rate;
-                let npv =
-                    s * cds.notional * c.weight * (l[0] * lgd - cds.running_coupon * (l[2] + l[4]));
-                let post_npv = match c0 {
-                    None => 0.0,
-                    Some(c0) => {
-                        let (df_def, aod_u) = if cds.pays_at_default_time {
-                            (
-                                1.0,
-                                if cds.settles_accrual {
-                                    c0.scale * (-c0.t_s).max(0.0)
-                                } else {
-                                    0.0
-                                },
-                            )
-                        } else {
-                            (
-                                ctx.rel_df(c0.t_p)?,
-                                if cds.settles_accrual { c0.alpha } else { 0.0 },
-                            )
-                        };
-                        s * cds.notional * c.weight * df_def * (lgd - cds.running_coupon * aod_u)
-                    }
+                let (mark_curve, mark_recovery) = market.unwrap_or((crv, c.recovery_rate));
+                let l = integrate_curve(&cpns, fl, ctx.as_of, ctx, mark_curve, 1.0)?;
+                let (df, accrued) = match c0 {
+                    None => (0., 0.),
+                    Some(p) if cds.pays_at_default_time => (1., p.accrued),
+                    Some(p) => (ctx.df(p.payment)?, p.alpha),
                 };
-                out.push(post_npv - npv);
+                let aod = if cds.settles_accrual { accrued } else { 0. };
+                let w = ScaledJetCoeff::from_f64(s * cds.notional) * c.weight;
+                let coupon = cds.running_coupon;
+                out.push(sum_products(&[
+                    (w, [df, 1. - c.recovery_rate, 1.]),
+                    (-w, [df, coupon, aod]),
+                    (-w, [l[0], 1. - mark_recovery, 1.]),
+                    (w, [l[2], coupon, 1.]),
+                    (w, [l[4], coupon, 1.]),
+                ]));
             }
         }
         CreditIndexTrade::IndexCdsOption {
@@ -1225,8 +1271,12 @@ fn compute_jtds<D: YieldTermStructure<f64> + ?Sized>(
             volatility: v,
             vol_model: m,
         } => {
-            let pre = o.price(ctx.as_of, ctx.disc, curves, v, m, ctx.dc)?.npv;
-            let p_te = ctx.rel_df(yf(ctx.dc, ctx.as_of, o.expiry_date)?)?;
+            let price = |opt: &DatedIndexCdsOption| match market {
+                Some((crv, rec)) => opt.price_market(ctx.as_of, ctx.disc, crv, rec, v, m, ctx.dc),
+                None => opt.price(ctx.as_of, ctx.disc, curves, v, m, ctx.dc),
+            };
+            let pre = price(o)?.npv;
+            let p_te = ctx.df(o.expiry_date)?;
             let n_surv = o
                 .underlying
                 .constituents
@@ -1238,22 +1288,27 @@ fn compute_jtds<D: YieldTermStructure<f64> + ?Sized>(
                     out.push(0.0);
                     continue;
                 }
-                let loss = c.weight * (1.0 - c.recovery_rate);
-                let post = if n_surv == 1 {
-                    if o.include_fep && o.option_type == IndexCdsOptionType::Payer {
-                        o.underlying.notional * p_te * (o.realized_fep_unit + loss)
+                let lgd = 1. - c.recovery_rate;
+                if n_surv == 1 {
+                    let jump = if o.include_fep && o.option_type == IndexCdsOptionType::Payer {
+                        let w = ScaledJetCoeff::from_f64(o.underlying.notional) * p_te;
+                        sum_products(&[
+                            (w, [o.realized_fep_unit, 1.]),
+                            (w, [c.weight, lgd]),
+                            (ScaledJetCoeff::from_f64(-1.), [pre, 1.]),
+                        ])
                     } else {
-                        0.0
-                    }
-                } else {
-                    let mut p = o.clone();
-                    p.underlying.constituents[i].settled_default = true;
-                    if p.include_fep {
-                        p.realized_fep_unit += loss;
-                    }
-                    p.price(ctx.as_of, ctx.disc, curves, v, m, ctx.dc)?.npv
-                };
-                out.push(post - pre);
+                        -pre
+                    };
+                    out.push(jump);
+                    continue;
+                }
+                let mut p = o.clone();
+                p.underlying.constituents[i].settled_default = true;
+                if p.include_fep {
+                    p.realized_fep_unit += c.weight * lgd;
+                }
+                out.push(price(&p)?.npv - pre);
             }
         }
     }
@@ -1315,10 +1370,11 @@ fn tape_cs01(
 ) -> Res<(f64, Vec<Vec<f64>>)> {
     let guard = TapeScope::guard_with_capacity(cap);
     let (out, vl) = f()?;
-    let adj = TapeScope::gradient_from(out);
+    // Scale before reversing so the unscaled hazard derivative need not fit in f64.
+    let adj = TapeScope::gradient_from(out * 1e-4);
     let cs01s = vl
         .iter()
-        .map(|vs| vs.iter().map(|&v| 1e-4 * adj.gradient(v)).collect())
+        .map(|vs| vs.iter().map(|&v| adj.gradient(v)).collect())
         .collect();
     let npv = out.val;
     if let Some(mut t) = guard.stop() {
@@ -1329,6 +1385,8 @@ fn tape_cs01(
 
 /// Decompose credit index swap or option CS01 and Jump-to-Default (`JTD`) exposures down to
 /// constituent single-name hazard pillars with exact CS01 sum conservation.
+/// Weighted methods mark both sides of each jump on the supplied market curve.
+/// The defaulted name settles at its own recovery rate.
 #[allow(clippy::too_many_arguments)]
 pub fn decompose_credit_index_sensitivities<D: YieldTermStructure<f64> + ?Sized>(
     trade: CreditIndexTrade<'_>,
@@ -1344,6 +1402,7 @@ pub fn decompose_credit_index_sensitivities<D: YieldTermStructure<f64> + ?Sized>
         CreditIndexTrade::IndexCds(cds) => cds,
         CreditIndexTrade::IndexCdsOption { option, .. } => &option.underlying,
     };
+    und.validate()?;
     ensure!(
         constituent_curves.len() == und.constituents.len(),
         Inv("curve count")
@@ -1356,16 +1415,17 @@ pub fn decompose_credit_index_sensitivities<D: YieldTermStructure<f64> + ?Sized>
         Ctx::new(as_of, discount, curve_clock)?,
         ValDisc(discount, PhantomData),
     );
-    let jtds = compute_jtds(trade, &ctx, constituent_curves)?;
-
-    let (trade_npv, total_index_cs01, pillars, cs01s, dws) = if let Some((idx_c, idx_r)) =
-        market_index_curve.filter(|_| method != M::ExactConstituentAd)
-    {
+    let market = market_index_curve.filter(|_| method != M::ExactConstituentAd);
+    if let Some((idx_c, idx_r)) = market {
         check_crv(idx_c, as_of)?;
         ensure!(
             idx_r.is_finite() && (0.0..1.0).contains(&idx_r),
             Inv("index_recovery")
         );
+    }
+    let jtds = compute_jtds(trade, &ctx, constituent_curves, market)?;
+
+    let (trade_npv, total_index_cs01, pillars, cs01s, dws) = if let Some((idx_c, idx_r)) = market {
         let (npv, idx_v) = tape_cs01(16_384, || {
             let (ic, vs) = make_tape_crv(idx_c, true);
             Ok((
@@ -1380,18 +1440,29 @@ pub fn decompose_credit_index_sensitivities<D: YieldTermStructure<f64> + ?Sized>
                 vec![vs],
             ))
         })?;
-        let (idx_cs01, t_mat) = (&idx_v[0], yf(curve_clock, as_of, und.maturity_date())?);
+        let idx_cs01 = &idx_v[0];
         let mut raw_w = Vec::with_capacity(m);
         for (c, crv) in und.constituents.iter().zip(constituent_curves) {
             let w = if c.settled_default {
                 0.0
             } else {
                 let tc = yf(curve_clock, crv.reference_date, as_of)?;
-                let q = (-crv.integrated_hazard(tc, tc + t_mat)).exp();
+                let end = yf(
+                    curve_clock,
+                    crv.reference_date,
+                    und.maturity_date().max(as_of),
+                )?;
+                ensure!(end >= tc, BadDate("credit maturity"));
                 match method {
                     M::NotionalWeighted => c.weight,
-                    M::LossWeighted => c.weight * (1.0 - c.recovery_rate) * (1.0 - q),
-                    M::DeltaWeighted => c.weight * t_mat * q,
+                    M::LossWeighted => {
+                        c.weight
+                            * (1.0 - c.recovery_rate)
+                            * crv.conditional_default_probability(tc, end)
+                    }
+                    M::DeltaWeighted => {
+                        c.weight * (end - tc) * (-crv.integrated_hazard(tc, end)).exp()
+                    }
                     M::ExactConstituentAd => unreachable!(),
                 }
             };
@@ -1437,7 +1508,7 @@ pub fn decompose_credit_index_sensitivities<D: YieldTermStructure<f64> + ?Sized>
         let dws = cs01s
             .iter()
             .map(|v| {
-                if tot.abs() > 1e-18 {
+                if tot != 0.0 {
                     v.iter().sum::<f64>() / tot
                 } else {
                     0.0
@@ -1457,25 +1528,36 @@ pub fn decompose_credit_index_sensitivities<D: YieldTermStructure<f64> + ?Sized>
     };
 
     let mut constituents = Vec::with_capacity(m);
-    for (i, c) in und.constituents.iter().enumerate() {
+    for (i, (pillar_times, pillar_cs01)) in pillars.into_iter().zip(cs01s).enumerate() {
+        let c = &und.constituents[i];
         constituents.push(ConstituentCreditSensitivity {
             name: c.name.clone(),
             weight: c.weight,
             decomposition_weight: dws[i],
             settled_default: c.settled_default,
-            pillar_times: pillars[i].clone(),
-            total_cs01: cs01s[i].iter().sum(),
-            pillar_cs01: cs01s[i].clone(),
+            pillar_times,
+            total_cs01: pillar_cs01.iter().sum(),
+            pillar_cs01,
             jump_to_default: jtds[i],
         });
     }
     let decomposed_cs01_sum: f64 = constituents.iter().map(|c| c.total_cs01).sum();
     let total_jump_to_default: f64 = constituents.iter().map(|c| c.jump_to_default).sum();
+    let cs01_conservation_error = (decomposed_cs01_sum - total_index_cs01).abs();
+    ensure!(
+        all_fin(&[
+            trade_npv,
+            total_index_cs01,
+            cs01_conservation_error,
+            total_jump_to_default
+        ]) && all_fin(&dws),
+        NonFin("index sensitivities")
+    );
     Ok(CreditIndexSensitivityDecomposition {
         trade_npv,
         total_index_cs01,
         decomposed_cs01_sum,
-        cs01_conservation_error: (decomposed_cs01_sum - total_index_cs01).abs(),
+        cs01_conservation_error,
         total_jump_to_default,
         constituents,
     })

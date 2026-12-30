@@ -1,3 +1,4 @@
+use crate::crif_simm::SIMM_V26_PSI as SIMM_PSI;
 use ql_ad::Real;
 
 /// The six ISDA SIMM risk classes (in the ordering used by the v2.6
@@ -18,16 +19,6 @@ impl SimmRiskClass {
     #[allow(non_upper_case_globals)]
     pub const Ir: Self = Self::InterestRate;
 }
-
-// ISDA SIMM v2.6, Table 2.2.  The matrix is symmetric with unit diagonal.
-const SIMM_PSI: [[f64; 6]; 6] = [
-    [1.00, 0.04, 0.04, 0.07, 0.37, 0.14],
-    [0.04, 1.00, 0.54, 0.70, 0.27, 0.37],
-    [0.04, 0.54, 1.00, 0.46, 0.24, 0.15],
-    [0.07, 0.70, 0.46, 1.00, 0.35, 0.39],
-    [0.37, 0.27, 0.24, 0.35, 1.00, 0.35],
-    [0.14, 0.37, 0.15, 0.39, 0.35, 1.00],
-];
 
 /// Aggregate class margins using the ISDA SIMM v2.6 cross-risk-class matrix.
 /// The input ordering is `[IR, CreditQ, CreditNQ, Equity, Commodity, FX]`.
@@ -55,6 +46,10 @@ pub fn compute_isda_simm_6_risk_classes<T: Real>(class_margins: &[T; 6]) -> T {
             .any(|x| x.has_nonzero_derivative_lanes())
     {
         return T::zero();
+    }
+    if scale > 0. && !(1e-140..=1e140).contains(&scale) {
+        return try_compute_isda_simm_6_risk_classes(class_margins)
+            .map_or_else(|_| T::from_f64(f64::NAN), |out| out.margin);
     }
     let u = if scale == 0.0 {
         *class_margins
@@ -85,6 +80,145 @@ pub struct SimmBucket<T: Real> {
     pub concentration_threshold: f64,
     pub intra_corr: Vec<Vec<f64>>,
 }
+fn concentration<T: Real>(s: T, threshold: f64, midpoint: bool) -> T {
+    let magnitude = s.val().abs();
+    if magnitude > threshold {
+        if (magnitude / threshold).is_finite() {
+            (s.abs() / threshold).sqrt()
+        } else {
+            s.abs().sqrt() / threshold.sqrt()
+        }
+    } else if midpoint && magnitude == threshold {
+        // Mean of the two one-sided slopes for the compatibility API.
+        T::one() + (s.abs() / threshold - T::one()) * 0.25
+    } else {
+        T::one()
+    }
+}
+
+// For a concentrated position W = s * sqrt(|s| / threshold) * rw.
+// The concentration factor's Hessian can overflow even when W'' fits.
+fn weighted_sensitivity<T: Real>(s: T, cr: T, rw: f64, threshold: f64) -> T {
+    use ql_ad::ScaledJetCoeff as Wide;
+    if rw == 0. {
+        return T::zero();
+    }
+    let x = s.val();
+    if x.abs() <= threshold
+        || ((1e-140..=1e140).contains(&x.abs())
+            && cr.all_lanes_finite()
+            && (x * cr.val()).is_normal())
+    {
+        return s * cr * rw;
+    }
+    let c = if cr.val().is_finite() {
+        Wide::from_f64(cr.val())
+    } else {
+        Wide::from_f64(x.abs().sqrt()) / threshold.sqrt()
+    };
+    let factor = c * rw;
+    let raw = x * cr.val();
+    let cash = if raw.is_normal() {
+        raw * rw
+    } else {
+        (factor * x).to_f64()
+    };
+    T::lift_jet2_fn(&[s], cash, |_| factor * 1.5, |_, _| factor * 0.75 / x)
+}
+
+pub(crate) fn margin_cash_product<T: Real, const N: usize>(factors: [T; N]) -> T {
+    let mut cash = 1.;
+    let mut normal = true;
+    let mut active = false;
+    for x in &factors {
+        cash *= x.val();
+        normal &= cash.is_normal();
+        active |= x.has_nonzero_derivative_lanes();
+    }
+    if normal && !active {
+        return T::from_f64(cash);
+    }
+    if !normal
+        && factors
+            .iter()
+            .any(|x| x.val() == 0. && !x.has_nonzero_derivative_lanes())
+        && factors.iter().all(Real::all_lanes_finite)
+    {
+        return T::zero();
+    }
+    // Even ordinary cash can have a tiny or huge intermediate tangent.
+    let product = T::sum_products(&[(ql_ad::ScaledJetCoeff::from_f64(1.), factors)]);
+    if normal {
+        T::from_f64(cash) + (product - product.val())
+    } else {
+        product
+    }
+}
+
+// Keep each API's concentration floor, tie slope and reduction order.
+fn simm_bucket_terms<T: Real>(
+    b: &SimmBucket<T>,
+    midpoint: bool,
+    ratios: &mut Vec<T>,
+    weighted: &mut Vec<T>,
+) -> Result<(T, T, bool), crate::SaCvaErrorV16> {
+    let threshold = if midpoint {
+        b.concentration_threshold.max(1e-12)
+    } else {
+        b.concentration_threshold
+    };
+    ratios.clear();
+    ratios.extend(
+        b.sensitivities
+            .iter()
+            .map(|&s| concentration(s, threshold, midpoint)),
+    );
+    weighted.clear();
+    weighted.extend(
+        b.sensitivities
+            .iter()
+            .zip(&b.risk_weights)
+            .zip(ratios.iter())
+            .map(|((&s, &rw), &cr)| weighted_sensitivity(s, cr, rw, threshold)),
+    );
+    let (k, mut kink) = crate::sa_cva::norm_v16(weighted, |i, j| {
+        let rho = T::from_f64(b.intra_corr[i][j]);
+        if i == j || rho.val() == 0. || ratios[i].val() == ratios[j].val() {
+            return rho;
+        }
+        let lo = ratios[i].min_val(ratios[j]);
+        let hi = ratios[i].max_val(ratios[j]);
+        if midpoint {
+            rho * (lo / hi)
+        } else {
+            rho * lo / hi
+        }
+    })?;
+    let sum = crate::sa_cva::net_sensitivities(weighted.iter().copied());
+    if !midpoint {
+        if !sum.all_lanes_finite() {
+            return Err(crate::SaCvaErrorV16::Numerical("SIMM sum".into()));
+        }
+        let n = weighted.len();
+        kink |= b.sensitivities.iter().any(|s| s.val().abs() == threshold);
+        kink |= (0..n).any(|i| {
+            (i + 1..n).any(|j| {
+                b.intra_corr[i][j] != 0.0
+                    && weighted[i].val() != 0.0
+                    && weighted[j].val() != 0.0
+                    && ratios[i].val() > 1.0
+                    && ratios[i].val() == ratios[j].val()
+            })
+        });
+        if n > 1 && sum.val().abs() == k.val() {
+            // With identical unit correlations K = |sum| throughout a neighbourhood.
+            kink |= !b.intra_corr.iter().flatten().all(|&rho| rho == 1.)
+                || !ratios.windows(2).all(|p| p[0].val() == p[1].val());
+        }
+    }
+    Ok((k, sum, kink))
+}
+
 pub fn compute_isda_simm<T: Real>(b: &[SimmBucket<T>], corr: &[Vec<f64>]) -> T {
     assert_eq!(
         corr.len(),
@@ -104,84 +238,16 @@ pub fn compute_isda_simm<T: Real>(b: &[SimmBucket<T>], corr: &[Vec<f64>]) -> T {
     }
     let mut ks = Vec::with_capacity(b.len());
     let mut ss = Vec::with_capacity(b.len());
-    let mut concentration_ratios = Vec::new();
-    let mut ws = Vec::new();
+    let mut ratios = Vec::new();
+    let mut weighted = Vec::new();
     for x in b {
-        let threshold = x.concentration_threshold.max(1e-12);
-        concentration_ratios.clear();
-        concentration_ratios.extend(x.sensitivities.iter().map(|s| {
-            let abs_ratio = s.abs() / threshold;
-            // Keep the concentration multiplier in the AD domain.  Using
-            // only `s.val()` here would silently drop the derivative of
-            // the ISDA concentration adjustment for large sensitivities.
-            if abs_ratio.val() > 1.0 {
-                abs_ratio.sqrt()
-            } else if abs_ratio.val() == 1.0 {
-                // At the kink use the symmetric finite-difference
-                // subgradient (the mean of the two one-sided slopes).
-                T::one() + (abs_ratio - T::one()) * 0.25
-            } else {
-                T::one()
-            }
-        }));
-        ws.clear();
-        ws.extend(
-            x.sensitivities
-                .iter()
-                .zip(&x.risk_weights)
-                .zip(&concentration_ratios)
-                .map(|((s, w), concentration)| *s * *concentration * *w),
-        );
-        let mut k2 = T::zero();
-        for i in 0..ws.len() {
-            for j in 0..ws.len() {
-                // SIMM v2.6 scales off-diagonal correlations by the ratio of
-                // concentration factors.  Compute this in T so AD sensitivities
-                // remain exact through the concentration adjustment.
-                let concentration_corr = if i == j {
-                    T::one()
-                } else {
-                    let lo = concentration_ratios[i].min_val(concentration_ratios[j]);
-                    let hi = concentration_ratios[i].max_val(concentration_ratios[j]);
-                    if hi.val().abs() > 1e-14 {
-                        lo / hi
-                    } else {
-                        T::one()
-                    }
-                };
-                k2 += T::from_f64(
-                    x.intra_corr
-                        .get(i)
-                        .and_then(|r| r.get(j))
-                        .copied()
-                        .unwrap_or(if i == j { 1. } else { 0. }),
-                ) * concentration_corr
-                    * ws[i]
-                    * ws[j];
-            }
-        }
-        let k = k2.max_val(T::zero()).sqrt();
+        let Ok((k, sum, _)) = simm_bucket_terms(x, true, &mut ratios, &mut weighted) else {
+            return T::from_f64(f64::NAN);
+        };
         ks.push(k);
-        ss.push(
-            ws.iter()
-                .copied()
-                .fold(T::zero(), |a, z| a + z)
-                .min_val(k)
-                .max_val(-k),
-        );
+        ss.push(sum.min_val(k).max_val(-k));
     }
-    let mut total = T::zero();
-    for i in 0..ks.len() {
-        total += ks[i] * ks[i];
-        for j in 0..ks.len() {
-            if i != j {
-                total += T::from_f64(corr.get(i).and_then(|r| r.get(j)).copied().unwrap_or(0.))
-                    * ss[i]
-                    * ss[j];
-            }
-        }
-    }
-    total.max_val(T::zero()).sqrt()
+    crate::sa_cva::capped_bucket_norm(&ks, &ss, corr).unwrap_or_else(|_| T::from_f64(f64::NAN))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -665,6 +731,9 @@ impl CheckedSensitivityImModel {
         // Roundoff tolerance is proportional to the factorization dimension, not
         // to portfolio size. Zero pivots are admitted only with a zero residual row.
         let tolerance = 64.0 * f64::EPSILON * n as f64;
+        if !ql_math::consistent_correlation_loadings(n, |i, j| correlation[i][j]) {
+            return Err("IM correlation is not PSD");
+        }
         let mut lower = vec![vec![0.0; n]; n];
         for i in 0..n {
             for j in 0..n {
@@ -677,11 +746,19 @@ impl CheckedSensitivityImModel {
                     return Err("IM correlation must be symmetric with unit diagonal");
                 }
             }
+            // Recomputing a perfectly shared loading via a rounded pivot
+            // leaves a nonzero margin on an exact hedge.
+            if let Some(j) = (0..i).find(|&j| correlation[i][j].abs() == 1.) {
+                for k in 0..=j {
+                    lower[i][k] = correlation[i][j] * lower[j][k];
+                }
+                continue;
+            }
             for j in 0..=i {
                 let residual = 0.5 * (correlation[i][j] + correlation[j][i])
                     - (0..j).map(|k| lower[i][k] * lower[j][k]).sum::<f64>();
                 if i == j {
-                    if residual < -tolerance {
+                    if !residual.is_finite() || residual < -tolerance {
                         return Err("IM correlation is not PSD");
                     }
                     lower[i][j] = residual.max(0.0).sqrt();
@@ -713,6 +790,13 @@ impl CheckedSensitivityImModel {
         &self,
         sensitivities: &[(&str, T)],
     ) -> Result<SensitivityImResult<T>, &'static str> {
+        self.evaluate_netted(&self.net(sensitivities)?)
+    }
+
+    fn net<T: SensitivityImScalar>(
+        &self,
+        sensitivities: &[(&str, T)],
+    ) -> Result<Vec<T>, &'static str> {
         let mut groups = vec![Vec::new(); self.factors.len()];
         for &(id, value) in sensitivities {
             let i = self
@@ -735,7 +819,7 @@ impl CheckedSensitivityImModel {
                 )
             })
             .collect();
-        self.evaluate_netted(&net)
+        Ok(net)
     }
 
     /// Input order is the validated factor registry, one net amount per factor.
@@ -753,6 +837,19 @@ impl CheckedSensitivityImModel {
                 status: result.status,
             });
         }
+        let (weighted, kink) = self.weighted(net);
+        let margin = self.norm(&weighted)?;
+        Ok(SensitivityImResult {
+            margin,
+            status: if kink || margin.val() == 0.0 {
+                SensitivityImStatus::AtKink
+            } else {
+                SensitivityImStatus::Smooth
+            },
+        })
+    }
+
+    fn weighted<T: SensitivityImScalar>(&self, net: &[T]) -> (Vec<T>, bool) {
         let mut kink = false;
         let weighted: Vec<_> = net
             .iter()
@@ -787,15 +884,7 @@ impl CheckedSensitivityImModel {
                 }
             })
             .collect();
-        let margin = self.norm(&weighted)?;
-        Ok(SensitivityImResult {
-            margin,
-            status: if kink || margin.val() == 0.0 {
-                SensitivityImStatus::AtKink
-            } else {
-                SensitivityImStatus::Smooth
-            },
-        })
+        (weighted, kink)
     }
 
     /// At an exact hedge ordinary gradients do not exist; the right directional
@@ -836,22 +925,31 @@ impl CheckedSensitivityImModel {
                 let end = offset + model.factors.len();
                 let base = &net[offset..end];
                 let direction = &direction[offset..end];
-                d[r] = if model.evaluate_netted(base)?.margin == 0.0 {
-                    model.directional_derivative_at_nullspace(base, direction)?
+                // A nonzero class can lie at a concentration cutoff while
+                // the outer norm is zero. Differentiate its weights one-sidedly.
+                let dw = model.weighted_direction(base, direction);
+                let jets: Vec<_> = model
+                    .weighted(base)
+                    .0
+                    .into_iter()
+                    .zip(&dw)
+                    .map(|(val, &d)| ql_ad::Dual::<1> { val, d: [d] })
+                    .collect();
+                let margin = model.norm(&jets)?;
+                d[r] = if margin.val == 0. {
+                    model.norm(&dw)?
                 } else {
-                    let jets: Vec<_> = base
-                        .iter()
-                        .zip(direction)
-                        .map(|(&v, &d)| ql_ad::Dual::<1> { val: v, d: [d] })
-                        .collect();
-                    model.evaluate_netted(&jets)?.margin.d[0]
+                    margin.d[0]
                 };
                 offset = end;
             }
             return cross.outer.norm(&d);
         }
-        let weighted: Vec<_> = net
-            .iter()
+        self.norm(&self.weighted_direction(net, direction))
+    }
+
+    fn weighted_direction(&self, net: &[f64], direction: &[f64]) -> Vec<f64> {
+        net.iter()
             .zip(direction)
             .zip(&self.factors)
             .map(|((&s, &d), f)| {
@@ -871,8 +969,30 @@ impl CheckedSensitivityImModel {
                 }
                 balanced_product(&[d, f.risk_weight], &[])
             })
-            .collect();
-        self.norm(&weighted)
+            .collect()
+    }
+
+    // At zero the selected norm jet vanishes. Check input directions for
+    // both derivative orders before calling the composed margin smooth.
+    fn active_nullspace<T: SensitivityImScalar>(&self, inputs: &[T]) -> Result<bool, &'static str> {
+        if T::LANES == 0 {
+            return Ok(false);
+        }
+        let mut active = false;
+        let base: Vec<_> = inputs.iter().map(|x| x.val()).collect();
+        let moves = |direction: Vec<_>| {
+            self.norm(&self.weighted_direction(&base, &direction))
+                .map(|d| d != 0.)
+        };
+        for i in 0..T::LANES {
+            active |= moves(inputs.iter().map(|x| x.first(i)).collect())?;
+            if T::ORDER == 2 {
+                for j in 0..T::LANES {
+                    active |= moves(inputs.iter().map(|x| x.second(i, j)).collect())?;
+                }
+            }
+        }
+        Ok(active)
     }
 
     fn norm<T: SensitivityImScalar>(&self, weighted: &[T]) -> Result<T, &'static str> {
@@ -973,7 +1093,7 @@ impl CheckedCrossClassImModel {
     ) -> Result<Self, &'static str> {
         Self::new(
             classes,
-            [[1.0, 0.04, 0.07], [0.04, 1.0, 0.70], [0.07, 0.70, 1.0]],
+            Self::CLASSES.map(|a| Self::CLASSES.map(|b| SIMM_PSI[a as usize][b as usize])),
         )
     }
     pub fn classes(&self) -> &[CheckedSensitivityImModel; 3] {
@@ -985,24 +1105,11 @@ impl CheckedCrossClassImModel {
     ) -> Result<CrossClassImResult<T>, &'static str> {
         let mut net = Vec::new();
         for (model, inputs) in self.classes.iter().zip(inputs) {
-            if inputs
-                .iter()
-                .any(|(id, x)| !x.finite() || !model.factors.iter().any(|f| f.id == *id))
-            {
-                return Err("invalid cross-class sensitivity");
-            }
-            for f in &model.factors {
-                let rows: Vec<_> = inputs
-                    .iter()
-                    .filter(|(id, _)| *id == f.id)
-                    .map(|(_, x)| *x)
-                    .collect();
-                net.push(T::jet(
-                    compensated(rows.iter().map(|x| x.val())),
-                    |i| compensated(rows.iter().map(|x| x.first(i))),
-                    |i, j| compensated(rows.iter().map(|x| x.second(i, j))),
-                ));
-            }
+            net.extend(
+                model
+                    .net(inputs)
+                    .map_err(|_| "invalid cross-class sensitivity")?,
+            );
         }
         self.evaluate_netted(&net)
     }
@@ -1030,30 +1137,13 @@ impl CheckedCrossClassImModel {
                 f.risk_weight != 0.0 && f.concentration_threshold == Some(x.val().abs())
             });
             if nullspace[r] {
-                // A zero norm can hide an active direction even when its selected AD jet is zero.
-                for i in 0..T::LANES {
-                    let direction: Vec<_> = xs.iter().map(|x| x.first(i)).collect();
-                    let base: Vec<_> = xs.iter().map(|x| x.val()).collect();
-                    nondiff |= model.directional_derivative_at_nullspace(&base, &direction)? != 0.0;
-                    if T::ORDER == 2 {
-                        for j in 0..T::LANES {
-                            let d: Vec<_> = xs.iter().map(|x| x.second(i, j)).collect();
-                            nondiff |= model.directional_derivative_at_nullspace(&base, &d)? != 0.0;
-                        }
-                    }
-                }
+                nondiff |= model.active_nullspace(xs)?;
             }
         }
         let margin = self.outer.evaluate_netted(&margins)?.margin;
         let outer_nullspace = margin.val() == 0.0;
         if outer_nullspace {
-            let base = margins.map(|x| x.val());
-            for i in 0..T::LANES {
-                nondiff |= self
-                    .outer
-                    .directional_derivative_at_nullspace(&base, &margins.map(|x| x.first(i)))?
-                    != 0.0;
-            }
+            nondiff |= self.outer.active_nullspace(&margins)?;
         }
         nondiff |= boundary;
         Ok(CrossClassImResult {
@@ -1128,8 +1218,10 @@ pub fn try_compute_isda_simm<T: Real>(
         }
         crate::frtb::psd_symmetric(corr, "SIMM outer")
             .map_err(|e| E::InvalidParameter(e.to_string()))?;
-        let mut ks = Vec::new();
-        let mut sums = Vec::new();
+        let mut ks = Vec::with_capacity(buckets.len());
+        let mut sums = Vec::with_capacity(buckets.len());
+        let mut ratios = Vec::new();
+        let mut weighted = Vec::new();
         let mut kink = false;
         for b in buckets {
             let n = b.sensitivities.len();
@@ -1147,45 +1239,8 @@ pub fn try_compute_isda_simm<T: Real>(
             if b.sensitivities.iter().any(|x| !x.all_lanes_finite()) {
                 return Err(E::NonFinite("SIMM sensitivity".into()));
             }
-            let ratios: Vec<_> = b
-                .sensitivities
-                .iter()
-                .map(|&s| {
-                    let ratio = s.abs() / b.concentration_threshold;
-                    kink |= ratio.val() == 1.0;
-                    if ratio.val() > 1.0 {
-                        ratio.sqrt()
-                    } else {
-                        T::one()
-                    }
-                })
-                .collect();
-            let weighted: Vec<_> = b
-                .sensitivities
-                .iter()
-                .zip(&b.risk_weights)
-                .zip(&ratios)
-                .map(|((&s, &rw), &r)| s * r * rw)
-                .collect();
-            let (k, kink_b) = crate::sa_cva::norm_v16(&weighted, |i, j| {
-                T::from_f64(b.intra_corr[i][j]) * ratios[i].min_val(ratios[j])
-                    / ratios[i].max_val(ratios[j])
-            })?;
+            let (k, sum, kink_b) = simm_bucket_terms(b, false, &mut ratios, &mut weighted)?;
             kink |= kink_b;
-            kink |= (0..n).any(|i| {
-                (i + 1..n).any(|j| {
-                    b.intra_corr[i][j] != 0.0
-                        && weighted[i].val() != 0.0
-                        && weighted[j].val() != 0.0
-                        && ratios[i].val() > 1.0
-                        && ratios[i].val() == ratios[j].val()
-                })
-            });
-            let sum = weighted.iter().copied().fold(T::zero(), |a, x| a + x);
-            if !sum.all_lanes_finite() {
-                return Err(E::Numerical("SIMM sum".into()));
-            }
-            kink |= n > 1 && sum.val().abs() == k.val();
             ks.push(k);
             sums.push(sum.max_val(-k).min_val(k));
         }
@@ -1257,18 +1312,31 @@ pub fn try_evaluate_gregory_bilateral_simm_vs_ccp_mva<T: Real>(
         let im_b = spec.portfolio_annual_volatility * sqrt_b * 2.326_347_874_040_840_8;
         let im_c = spec.portfolio_annual_volatility * sqrt_c * 2.326_347_874_040_840_8;
         let ann = crate::try_discounted_annuity_v16(
-            spec.risk_free_rate + spec.cpty_hazard_rate + spec.exposure_decay_kappa,
+            crate::sa_cva::net_sensitivities(
+                [
+                    spec.risk_free_rate,
+                    spec.cpty_hazard_rate,
+                    spec.exposure_decay_kappa,
+                ]
+                .into_iter(),
+            ),
             spec.maturity_years,
         )?;
-        let mva_b = spec.im_funding_spread * im_b * ann;
-        let mva_c = spec.im_funding_spread * im_c * ann;
-        let residual = spec.cpty_lgd
-            * spec.cpty_hazard_rate
-            * spec.portfolio_annual_volatility
-            * sqrt_b
-            * 0.398_942_280_401_432_7
-            * ann;
-        let kva = spec.capital_hurdle_rate * spec.ccp_default_fund_contribution * ann;
+        let mva_b = margin_cash_product([spec.im_funding_spread, im_b, ann]);
+        let mva_c = margin_cash_product([spec.im_funding_spread, im_c, ann]);
+        let residual = margin_cash_product([
+            spec.cpty_lgd,
+            spec.cpty_hazard_rate,
+            spec.portfolio_annual_volatility,
+            sqrt_b,
+            T::from_f64(0.398_942_280_401_432_7),
+            ann,
+        ]);
+        let kva = margin_cash_product([
+            spec.capital_hurdle_rate,
+            spec.ccp_default_fund_contribution,
+            ann,
+        ]);
         let report = GregoryBilateralSimmVsCcpMvaReport {
             bilateral_simm_initial_margin: im_b,
             ccp_initial_margin: im_c,
@@ -1279,7 +1347,9 @@ pub fn try_evaluate_gregory_bilateral_simm_vs_ccp_mva<T: Real>(
             ccp_mva_charge: mva_c,
             ccp_default_fund_kva: kva,
             total_ccp_cleared_xva: mva_c + kva,
-            central_clearing_xva_savings: mva_b + residual - mva_c - kva,
+            central_clearing_xva_savings: crate::sa_cva::net_sensitivities(
+                [mva_b, residual, -mva_c, -kva].into_iter(),
+            ),
         };
         if [
             im_b,

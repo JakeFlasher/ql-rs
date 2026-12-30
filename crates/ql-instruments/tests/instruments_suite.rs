@@ -571,6 +571,33 @@ fn ingersoll_structural_convertible_decomposes_merton_debt_warrant_call_barrier_
         firm_volatility_sigma: 0.30,
     };
     let report = evaluate(&spec).expect("Ingersoll structural convertible report");
+    // Integrate the terminal call times Brownian bridge survival. A barrier
+    // at the strike leaves no surviving payoff.
+    for (call, expected) in [
+        (80., 0.),
+        (80.000001, 5.597603662721036e-24),
+        (80.001, 5.59815367567999e-15),
+        (81., 6.131216836467867e-6),
+        (90., 0.009585161539559593),
+        (120., 0.7047985639634318),
+    ] {
+        let r = evaluate(&Spec {
+            aggregate_call_price_k: call,
+            call_notice_period_years: 0.,
+            ..spec
+        })
+        .unwrap();
+        assert_close_abs(
+            r.callable_up_and_out_warrant_value,
+            expected,
+            (expected * 2e-12).min(3e-13),
+        );
+        assert_close_abs(
+            r.issuer_call_right_value + r.callable_up_and_out_warrant_value,
+            r.non_callable_conversion_warrant_value,
+            3e-13,
+        );
+    }
     assert_eq!(report.conversion_firm_threshold_at_maturity, 80.0 / 0.60);
     assert_eq!(report.optimal_forced_conversion_firm_barrier, 90.0 / 0.60);
     assert_normal_positive(&[
@@ -771,9 +798,36 @@ fn ingersoll_structural_convertible_decomposes_merton_debt_warrant_call_barrier_
             stable.callable_convertible_value_with_notice,
         ]);
     }
+    for s in [
+        Spec {
+            firm_value_v0: 1e20,
+            aggregate_debt_face_b: 1.0,
+            aggregate_call_price_k: 1e21,
+            ..spec
+        },
+        Spec {
+            firm_value_v0: 1e200,
+            aggregate_debt_face_b: 1e-200,
+            dilution_factor_gamma: 1e-200,
+            aggregate_call_price_k: 1e100,
+            ..spec
+        },
+        Spec {
+            firm_value_v0: 1e20,
+            aggregate_debt_face_b: 1.0,
+            dilution_factor_gamma: 2e-21,
+            aggregate_call_price_k: 2.,
+            ..spec
+        },
+    ] {
+        let v = evaluate(&s).unwrap();
+        tol.rel(
+            v.merton_risky_straight_debt_value / s.aggregate_debt_face_b,
+            (-s.risk_free_rate_r * s.maturity_years_t).exp(),
+        );
+    }
     assert_err_mutations!(evaluate, is_invalid_request, spec: Spec [
-        { firm_value_v0: 1e20, aggregate_debt_face_b: 1.0, aggregate_call_price_k: 1e21 },
-        { firm_value_v0: 1e200, aggregate_debt_face_b: 1e-200, dilution_factor_gamma: 1e-200, aggregate_call_price_k: 1e100 },
+        { aggregate_call_price_k: f64::MAX, dilution_factor_gamma: 0.1 },
         { firm_value_v0: 120.0e-310, aggregate_debt_face_b: 80.0e-310, aggregate_call_price_k: 90.0e-310 },
     ]);
 }
@@ -997,6 +1051,47 @@ mod instruments_suite {
             ki0 + ko0 - vanilla
         );
         assert!(ki1 > ki0);
+    }
+
+    #[test]
+    fn conversion_prices_use_decimal_half_up_and_obey_reset_bounds() {
+        for (price, expected) in [(1.005_f64.next_down(), 1.), (1.005, 1.01), (9.995, 10.)] {
+            assert_eq!(round_half_up_decimals(price, 2), expected);
+            assert_eq!(round_half_up_decimals(-price, 2), -expected);
+        }
+        assert_eq!(round_half_up_decimals(123.45, u32::MAX), 123.45);
+        assert_eq!(round_half_up_decimals(f64::MAX, 2), f64::MAX);
+        let reset = |current, proposal, floor| {
+            apply_corporate_action_conversion_price(
+                current,
+                EquityCorporateAction::DownwardReset {
+                    proposed_price: proposal,
+                    avg_20d_spot: floor,
+                    prev_1d_spot: 7.,
+                    audited_bps: 7.,
+                    par_floor: 1.,
+                    minimum_conversion_price: 1.,
+                },
+                Some(2),
+            )
+        };
+        assert_eq!(reset(10., 8.11, 8.124), 8.13);
+        assert_eq!(reset(10., 8.11, 8.12_f64.next_up()), 8.13);
+        assert_eq!(reset(10., 12., 8.), 10.);
+        assert_eq!(reset(10., 8., 11.), 10.);
+        assert_eq!(reset(8.125, 8., 8.124), 8.125);
+        assert_eq!(
+            apply_corporate_action_conversion_price(
+                10.,
+                EquityCorporateAction::CashDividend {
+                    cash_dividend_per_share: 10.,
+                    cum_dividend_spot: None,
+                    policy: DividendAdjustmentPolicy::CashSubtract,
+                },
+                Some(2),
+            ),
+            0.01
+        );
     }
 
     #[test]
@@ -1594,6 +1689,458 @@ fn bond_rolldown_and_barbell_vs_bullet_horizon_analysis() {
 }
 
 #[test]
+fn bond_horizon_reinvests_entitled_coupons_through_the_horizon() {
+    use ql_instruments::{
+        BondHorizonScenarioSpec, FixedRateBondSpec, evaluate_bond_rolldown_and_barbell_vs_bullet,
+    };
+    use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Frequency};
+    use std::sync::Arc;
+
+    for (day, dirty, collected) in [(30, 120.0, 10.0), (31, 115.0, 5.0)] {
+        let settlement = Date::from_ymd(2025, 1, day).unwrap();
+        let bond = |expiry| {
+            FixedRateBondSpec::new(
+                Date::from_ymd(2024, 1, 31).unwrap(),
+                Date::from_ymd(expiry, 1, 31).unwrap(),
+                0.05,
+                Frequency::Annual,
+                100.0,
+                Arc::new(BitsetCalendar::weekend_only()),
+                BusinessDayConvention::Unadjusted,
+                DayCounter::Thirty360Euro,
+            )
+            .resolve(settlement)
+        };
+        let curve = ql_curves::FlatForwardCurve::new(settlement, 0.0);
+        let scenario = BondHorizonScenarioSpec {
+            horizon_years: 1.0,
+            reinvestment_rate: 0.0,
+            parallel_yield_shift: 0.0,
+            short_end_twist_shift: 0.0,
+            long_end_twist_shift: 0.0,
+        };
+        // The first payment is at curve time zero on both dates. Only one settlement owns it.
+        let report = evaluate_bond_rolldown_and_barbell_vs_bullet(
+            &curve,
+            &bond(2027),
+            &bond(2028),
+            &bond(2029),
+            &scenario,
+        )
+        .unwrap()
+        .bullet_breakdown;
+        assert_eq!(report.initial_dirty_price, dirty);
+        assert_close_abs(
+            report.coupon_and_reinvestment_return,
+            collected / dirty,
+            1e-14,
+        );
+        assert_close_abs(report.total_horizon_return, 0.0, 1e-13);
+    }
+}
+
+#[test]
+fn horizon_yield_changes_preserve_small_shocks_and_face_units() {
+    use ql_instruments::{
+        BondHorizonScenarioSpec, FixedRateBondSpec, evaluate_bond_rolldown_and_barbell_vs_bullet,
+    };
+    use ql_time::{
+        BitsetCalendar, BusinessDayConvention::Unadjusted, Date, DayCounter, Frequency::Monthly,
+    };
+
+    let a = Date::from_ymd(2025, 1, 1).unwrap();
+    for face in [1e-160, 100., 1e160] {
+        let bond = |n| {
+            FixedRateBondSpec::new(
+                a,
+                a.add_days(n),
+                0.,
+                Monthly,
+                face,
+                BitsetCalendar::weekend_only().into(),
+                Unadjusted,
+                DayCounter::Act360,
+            )
+            .resolve(a)
+        };
+        let scenario = |rate, shift| {
+            evaluate_bond_rolldown_and_barbell_vs_bullet(
+                &ql_curves::FlatForwardCurve::new(a, rate),
+                &bond(11),
+                &bond(16),
+                &bond(31),
+                &BondHorizonScenarioSpec {
+                    horizon_years: 1. / 360.,
+                    reinvestment_rate: 0.,
+                    parallel_yield_shift: shift,
+                    short_end_twist_shift: 0.,
+                    long_end_twist_shift: 0.,
+                },
+            )
+            .unwrap()
+            .bullet_breakdown
+            .scenario_shift_return
+        };
+        // The middle zero has half a monthly period left after the one-day roll.
+        let y = (-12_f64).next_up();
+        let expected = ((12. + y) / 12.).sqrt().recip() - 1.;
+        assert_close_abs(scenario(0., y) / expected, 1., 1e-12);
+        assert_eq!(scenario(0.03, 0.), 0.);
+        let shift = 1e-14;
+        let relative = shift / (12. * (0.03_f64 / 12.).exp());
+        let expected = (-0.5 * relative.ln_1p()).exp_m1() * (0.03_f64 / 360.).exp();
+        assert_close_abs(scenario(0.03, shift) / expected, 1., 1e-12);
+    }
+}
+
+#[test]
+fn bond_horizon_long_maturities_match_flat_curve_cashflows() {
+    use ql_instruments::{
+        BondHorizonScenarioSpec, FixedRateBondSpec, evaluate_bond_rolldown_and_barbell_vs_bullet,
+    };
+    use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Frequency};
+    use std::sync::Arc;
+
+    let settlement = Date::from_ymd(2025, 1, 1).unwrap();
+    for freq in [
+        Frequency::Semiannual,
+        Frequency::Quarterly,
+        Frequency::Monthly,
+    ] {
+        let bond = |years| {
+            FixedRateBondSpec::new(
+                settlement,
+                Date::from_ymd(2025 + years, 1, 1).unwrap(),
+                0.05,
+                freq,
+                100.0,
+                Arc::new(BitsetCalendar::weekend_only()),
+                BusinessDayConvention::Unadjusted,
+                DayCounter::Thirty360Euro,
+            )
+            .resolve(settlement)
+        };
+        let m = freq.periods_per_year() as f64;
+        let coupon = 5.0 / m;
+        for r in [-0.01_f64, 0.03] {
+            let curve = ql_curves::FlatForwardCurve::new(settlement, r);
+            for shift in [0.0, 0.0025] {
+                let scenario = BondHorizonScenarioSpec {
+                    horizon_years: 1.0,
+                    reinvestment_rate: r,
+                    parallel_yield_shift: shift,
+                    short_end_twist_shift: 0.0,
+                    long_end_twist_shift: 0.0,
+                };
+                let report = evaluate_bond_rolldown_and_barbell_vs_bullet(
+                    &curve,
+                    &bond(5),
+                    &bond(30),
+                    &bond(50),
+                    &scenario,
+                )
+                .unwrap()
+                .bullet_breakdown;
+                let base = (r / m).exp() + shift / m;
+                let horizon_price = (1..=29 * freq.periods_per_year())
+                    .map(|k| coupon / base.powi(k))
+                    .sum::<f64>()
+                    + 100.0 / base.powi((29.0 * m) as i32);
+                let actual = report.initial_dirty_price
+                    * (1.0 + report.total_horizon_return - report.coupon_and_reinvestment_return);
+                assert_close_rel(actual, horizon_price, 2e-11);
+                if shift == 0.0 {
+                    assert_close_abs(report.total_horizon_return, r.exp_m1(), 2e-11);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rolling_trigger_observes_full_history_and_window() {
+    use ql_instruments::{RollingWindowTrigger, TriggerDirection};
+    let claim = |window, k, steps, history| {
+        RollingWindowTrigger::new(window, k, 1., TriggerDirection::AtOrAbove)
+            .markov_active_probability(100., 100., 0.5, 0.125, 0., 1., steps, history)
+    };
+    // Daily probability 1/2. With no history, day 30 is a binomial tail.
+    let mut term = 1_u64;
+    let mut below = 1_u64;
+    for i in 1..15 {
+        term = term * (31 - i) / i;
+        below += term;
+    }
+    let by30 = 1. - below as f64 / 2_f64.powi(30);
+    assert!((claim(30, 15, 30, 0) - by30).abs() < 2e-15);
+    // First hit on day 31 has 0 then exactly 14 of 29 then 1.
+    let by31 = by30 + term as f64 * (16. / 30.) / 2_f64.powi(31);
+    assert!((claim(30, 15, 31, 0) - by31).abs() < 2e-15);
+    // Survival of a 60-day block is below 9%. For 21 independent
+    // blocks even that upper bound rounds the hit probability to one.
+    assert!(claim(30, 15, 60, 0) > 0.91);
+    assert_eq!(claim(30, 15, 1260, 0), 1.);
+    assert_eq!(claim(30, 15, 0, 0x7fff), 1.);
+    assert_eq!(claim(30, 15, 100, 0x7fff), 1.);
+    assert_eq!(claim(30, 15, 1, 0x3fff), 0.5);
+    assert_eq!(claim(30, 15, 1, 0x3fff << 16), 0.);
+    assert!((claim(30, 30, 31, 0) - 3. * 2_f64.powi(-31)).abs() < 1e-21);
+    assert_eq!(claim(30, 31, 100, 0), 0.);
+    assert_eq!(claim(13, 2, 1, 1 << 31), 0.);
+    assert!(claim(10000, 5000, 20000, 0).is_nan());
+}
+
+#[test]
+fn wide_run_and_pair_scans_recover_exact_short_horizons() {
+    use ql_instruments::{RollingWindowTrigger, TriggerDirection};
+    let w = 10000;
+    let n = w + 10;
+    let rule = |k| RollingWindowTrigger::new(w, k, 1., TriggerDirection::AtOrAbove);
+    let at = |k, r, h| rule(k).markov_active_probability(100., 100., 1., r, 0., 1., n, h);
+    let p = rule(w).step_qualifying_probability(100., 100., 1., 4., 0., 1.);
+    // The initial three active days can extend into a full run. Each later
+    // fresh run must have a preceding miss and cannot overlap the first.
+    let runs = (9997. * p.ln()).exp() + 10. * (1. - p) * (10000. * p.ln()).exp();
+    assert!((at(w, 4., 7) - runs).abs() < 2e-14);
+    let p = rule(2).step_qualifying_probability(100., 100., 1., -4., 0., 1.);
+    // Of paths with two successes, exactly 1+...+10 pairs are too far apart.
+    let all = ql_math::try_incomplete_beta_tails_f64(2., 10009., p)
+        .unwrap()
+        .0;
+    let pairs = all - 55. * p * p * (1. - p).powi(10008);
+    assert!((at(2, -4., 0) - pairs).abs() < 2e-14);
+}
+
+#[test]
+fn rolling_trigger_matches_enumeration_with_expiring_history() {
+    use ql_instruments::{RollingWindowTrigger, TriggerDirection};
+    let hit = |mut mask: u32, mut path: u32, n, window, k| {
+        let keep = (1_u32 << window) - 1;
+        for _ in 0..n {
+            mask = ((mask << 1) | (path & 1)) & keep;
+            if mask.count_ones() >= k {
+                return true;
+            }
+            path >>= 1;
+        }
+        false
+    };
+    for (w, k, n, h) in [
+        (13, 6, 16, 0b10_0100_0000_0010),
+        (14, 7, 17, 0b100_1000_1000_1001),
+        (15, 12, 16, 0b110_1101_1101_1100),
+    ] {
+        let rule = RollingWindowTrigger::new(w, k, 1., TriggerDirection::AtOrBelow);
+        let p = rule.step_qualifying_probability(106., 100., 0.2, 0.02, 0., 1.);
+        let expected = (0..1_u32 << n)
+            .filter(|&path| hit(h, path, n, w, k as u32))
+            .map(|path| {
+                let x = path.count_ones() as i32;
+                p.powi(x) * (1. - p).powi(n - x)
+            })
+            .sum::<f64>();
+        let v = rule.markov_active_probability(106., 100., 0.2, 0.02, 0., 1., n as usize, h);
+        assert!((v - expected).abs() < 2e-12);
+    }
+}
+
+#[test]
+fn rolling_threshold_respects_units_and_inclusive_observations() {
+    use ql_instruments::{RollingWindowTrigger, TriggerDirection};
+    for direction in [TriggerDirection::AtOrAbove, TriggerDirection::AtOrBelow] {
+        let rule = RollingWindowTrigger::new(30, 15, 1., direction);
+        for unit in [1e-100, 1., 1e100] {
+            let at = |vol, dt| rule.step_qualifying_probability(unit, unit, vol, 0., 0., dt);
+            assert_eq!(at(0.2, 0.), 1.);
+            assert_eq!(at(0., 1.), 1.);
+            assert!((at(1e-14, 1.) - 0.5).abs() < 1e-13);
+            let low = rule.qualifies(unit * 0.9, unit);
+            assert_eq!(low, direction == TriggerDirection::AtOrBelow);
+        }
+    }
+}
+
+#[test]
+fn mixed_dividends_apply_subsequent_percentages_to_ex_cash_equity() {
+    use ql_ad::Dual;
+    use ql_instruments::{CashOrProportionalDividend as Dividend, DividendSchedule, EquitySpec};
+    let c = Dual::<1>::from_value;
+    let curve =
+        ql_curves::FlatForwardCurve::new(ql_time::Date::from_ymd(2026, 1, 1).unwrap(), c(0.));
+    let cash = Dividend::cash(0.25, Dual::variable(10., 0));
+    let pct = |t| Dividend::proportional(t, c(0.2));
+    for (events, expected, delta) in [
+        (vec![pct(0.5), cash], 72., -0.8),
+        (vec![cash, pct(0.25)], 72., -0.8),
+        (vec![pct(0.25), cash], 70., -1.),
+    ] {
+        let equity =
+            EquitySpec::new(c(100.), c(0.), c(0.)).with_dividends(DividendSchedule::new(events));
+        let f = equity.forward_price(0., 1., &curve);
+        assert_eq!((f.val, f.d[0]), (expected, delta));
+    }
+}
+
+#[test]
+fn tiny_carry_survives_parity_and_borrow_curve_bootstrap() {
+    use ql_instruments::{
+        DividendSchedule, EquityForwardParityQuote, bootstrap_equity_dividend_and_borrow_curve,
+        extract_implied_forward_and_carry,
+    };
+    for unit in [1e-200, 1., 1e200] {
+        let v = extract_implied_forward_and_carry(unit, unit, 1., 0., 0., 0., 0.1 * unit);
+        assert!((v.implied_carry_drain + 0.9_f64.ln()).abs() < 1e-14);
+    }
+    let v = extract_implied_forward_and_carry(1e20, 1e20, 1., 1e-20, 0., 1., 3.);
+    assert!((v.implied_carry_drain / 3e-20 - 1.).abs() < 1e-14);
+    let curve =
+        ql_curves::FlatForwardCurve::new(ql_time::Date::from_ymd(2026, 1, 1).unwrap(), 1e-20);
+    let b = bootstrap_equity_dividend_and_borrow_curve(
+        1e20,
+        0.,
+        &DividendSchedule::default(),
+        &curve,
+        &[EquityForwardParityQuote {
+            expiry: 1.,
+            strike: 1e20,
+            call_price: 1.,
+            put_price: 3.,
+        }],
+    )
+    .unwrap();
+    assert!((b.zero_borrow_rates[0] / 3e-20 - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn american_parity_bounds_allow_signed_carry_and_rates() {
+    use ql_instruments::check_american_put_call_bounds;
+    for (r, q) in [(-0.02_f64, 0.), (0., -0.02_f64), (-0.02, -0.01)] {
+        let terminal = 100. * ((-q).exp() - (-r).exp());
+        let v = check_american_put_call_bounds(
+            100.,
+            100.,
+            1.,
+            r,
+            q,
+            terminal.max(0.),
+            (-terminal).max(0.),
+            1e-12,
+        );
+        assert!(v.within_bounds && v.lower_bound <= v.upper_bound);
+    }
+}
+
+#[test]
+fn recall_surcharge_survives_rounding_of_the_total_borrow_rate() {
+    use ql_instruments::{StockBorrowRecallSpec, evaluate_stock_borrow_and_recall_risk};
+    let p = evaluate_stock_borrow_and_recall_risk(&StockBorrowRecallSpec {
+        spot: 1e20,
+        strike: 5e19,
+        volatility: 0.,
+        maturity_years: 1.,
+        risk_free_rate: 0.,
+        dividend_yield: 0.,
+        base_borrow_fee: 0.01,
+        recall_intensity: 1e-20,
+        recall_replacement_spread: 0.05,
+    })
+    .unwrap();
+    assert!((p.expected_recall_surcharge_pv - 0.025).abs() < 1e-15);
+    assert!((p.short_squeeze_call_drag - 0.025 * (-0.01_f64).exp()).abs() < 1e-15);
+}
+
+#[test]
+fn equity_cash_adjustments_preserve_large_share_units_and_voluntary_rights() {
+    use ql_instruments::{
+        DilutiveWarrantSpec, post_conversion_equity_spot, price_dilutive_warrant_and_rights_issue,
+        warrant_dilution_factor,
+    };
+    assert_eq!(warrant_dilution_factor(1e308, 1e308, 1.), 0.5);
+    assert_eq!(
+        post_conversion_equity_spot(100., 1e308, 1e308, 1., 20., 60.),
+        90.
+    );
+    let p = price_dilutive_warrant_and_rights_issue(&DilutiveWarrantSpec {
+        spot: 100.,
+        strike: 100.,
+        existing_shares: 1000.,
+        warrants_issued: 100.,
+        shares_per_warrant: 1.,
+        rights_subscription_price: 110.,
+        rights_ratio_per_share: 0.2,
+        risk_free_rate: 0.,
+        dividend_yield: 0.,
+        volatility: 0.2,
+        expiry: 1.,
+    })
+    .unwrap();
+    assert_eq!(p.intrinsic_right_value_per_share, 0.);
+}
+
+#[test]
+fn synthetic_forward_preserves_fee_adjusted_cash_and_large_average() {
+    use ql_instruments::{
+        PutCallParityBoxStrikeQuote as Quote, SyntheticForwardBoxArbitrageSpec as Spec,
+        evaluate_put_call_parity_box_and_implied_repo_arbitrage as evaluate,
+    };
+    let p = evaluate(&Spec {
+        spot_price: 1e20,
+        maturity_years: 1.,
+        risk_free_discount_factor: 1.,
+        dividend_present_value: 0.,
+        option_fee_per_leg: 0.25,
+        strikes: vec![
+            Quote {
+                strike: 1e20,
+                call_bid: 1.,
+                call_ask: 1.,
+                put_bid: 3.,
+                put_ask: 3.,
+            },
+            Quote {
+                strike: 2e20,
+                call_bid: 1.,
+                call_ask: 1.,
+                put_bid: 1e20,
+                put_ask: 1e20,
+            },
+        ],
+    })
+    .unwrap();
+    assert!((p.strike_diagnostics[0].implied_repo_rate_mid / 2e-20 - 1.).abs() < 1e-14);
+
+    assert_eq!(p.max_reversal_arbitrage_profit, 1.5);
+    assert_eq!(p.max_conversion_arbitrage_profit, 0.5);
+    assert_eq!(p.max_box_spread_arbitrage_profit, 2.);
+    assert!((p.best_box_implied_zero_rate / 3e-20 - 1.).abs() < 1e-14);
+    let p = evaluate(&Spec {
+        spot_price: 1.5e308,
+        maturity_years: 1.,
+        risk_free_discount_factor: 1.,
+        dividend_present_value: 0.,
+        option_fee_per_leg: 0.,
+        strikes: vec![
+            Quote {
+                strike: 0.5e308,
+                call_bid: 1e308,
+                call_ask: 1e308,
+                put_bid: 0.,
+                put_ask: 0.,
+            },
+            Quote {
+                strike: 1e308,
+                call_bid: 0.5e308,
+                call_ask: 0.5e308,
+                put_bid: 0.,
+                put_ask: 0.,
+            },
+        ],
+    })
+    .unwrap();
+    assert_eq!(p.consensus_synthetic_forward_mid, 1.5e308);
+}
+
+#[test]
 fn option_implied_forward_carry_ad_and_american_put_call_bounds() {
     use ql_ad::{Dual, Real};
     use ql_instruments::{
@@ -1854,6 +2401,86 @@ fn smile_arbitrage_audit_and_convex_butterfly_repair() {
             .iter()
             .all(|probability| *probability >= 0.0)
     );
+}
+
+#[test]
+fn smile_mass_is_the_change_in_undiscounted_slope_on_irregular_strikes() {
+    use ql_instruments::{SmileArbitrageSliceSpec, audit_and_repair_smile_arbitrage};
+    let mut previous: Option<Vec<f64>> = None;
+    for scale in [1., 1e-14, 1e14] {
+        let spec = SmileArbitrageSliceSpec {
+            spot: 100. * scale,
+            risk_free_rate: 0.03,
+            dividend_yield: 0.01,
+            expiry: 1.5,
+            strikes: [70., 82., 99., 100., 123.].map(|x| x * scale).to_vec(),
+            implied_vols: vec![0.2; 5],
+        };
+        let report = audit_and_repair_smile_arbitrage(&spec).unwrap();
+        assert!(report.is_input_arbitrage_free);
+        let masses = report.discrete_risk_neutral_probabilities;
+        assert_eq!(masses.len(), 3);
+        assert!(masses.iter().sum::<f64>() <= 1.);
+        for (i, &mass) in masses.iter().enumerate() {
+            let spread = |j: usize| {
+                (report.input_call_prices[j] - report.input_call_prices[j + 1])
+                    / (spec.strikes[j + 1] - spec.strikes[j])
+            };
+            assert_close_abs(
+                mass,
+                (0.03_f64 * 1.5).exp() * (spread(i) - spread(i + 1)),
+                1e-14,
+            );
+        }
+        if let Some(ref other) = previous {
+            assert_close_abs_slice(&masses, other, 1e-13);
+        }
+        previous = Some(masses);
+    }
+}
+
+#[test]
+fn smile_repair_enforces_the_zero_strike_anchor_and_reprices_every_quote() {
+    use ql_instruments::{SmileArbitrageSliceSpec, audit_and_repair_smile_arbitrage};
+    for scale in [1., 1e-14, 1e14] {
+        for (ks, vols) in [
+            (vec![80., 100., 130.], vec![1., 0.8, 0.8]),
+            (
+                (0..=100).map(|i| 50. + i as f64).collect(),
+                (0..=100)
+                    .map(|i| if (10..=90).contains(&i) { 2.3 } else { 0.03 })
+                    .collect(),
+            ),
+        ] {
+            let spec = SmileArbitrageSliceSpec {
+                spot: 100. * scale,
+                risk_free_rate: 0.,
+                dividend_yield: 0.,
+                expiry: 1.,
+                strikes: ks.into_iter().map(|k| k * scale).collect(),
+                implied_vols: vols,
+            };
+            let report = audit_and_repair_smile_arbitrage(&spec).unwrap();
+            assert!(!report.is_input_arbitrage_free);
+            assert!(report.butterfly_convexity_violations > 0);
+            let (mut prev_k, mut prev_p, mut prev_slope) = (0., spec.spot, -1.);
+            for ((&k, &p), &vol) in spec
+                .strikes
+                .iter()
+                .zip(&report.repaired_call_prices)
+                .zip(&report.repaired_implied_vols)
+            {
+                let slope = (p - prev_p) / (k - prev_k);
+                assert!(
+                    slope >= prev_slope - 1e-11 && slope <= 1e-11,
+                    "{slope} at {k}"
+                );
+                let value = ql_vol::black_scholes_price(spec.spot, k, vol, 1., 0., 0., true);
+                assert_close_abs(value, p, 1e-12 * scale);
+                (prev_k, prev_p, prev_slope) = (k, p, slope);
+            }
+        }
+    }
 }
 
 #[test]
@@ -2343,15 +2970,74 @@ fn cds_survival_bootstrap_and_bond_basis() {
     assert!(is_valuation(
         &ql_instruments::bootstrap_cds_survival_curve_and_evaluate_basis(&extreme_curve, &credit)
     ));
+    let price = |s: &ql_instruments::CdsBondBasisSpec| {
+        ql_instruments::bootstrap_cds_survival_curve_and_evaluate_basis(&zero_curve, s)
+    };
     credit.target_bond_maturity = 1e-18;
-    assert!(is_valuation(
-        &ql_instruments::bootstrap_cds_survival_curve_and_evaluate_basis(&zero_curve, &credit)
-    ));
-    credit.pillars[0].maturity_time = 143.0;
-    credit.target_bond_maturity = 143.0;
-    assert!(is_valuation(
-        &ql_instruments::bootstrap_cds_survival_curve_and_evaluate_basis(&zero_curve, &credit)
-    ));
+    let short = price(&credit).unwrap();
+    // In the small-tenor limit the par spread is LGD times the hazard.
+    assert_close_abs(
+        short.interpolated_cds_par_spread_bps,
+        6000. * c.pillars[0].piecewise_hazard_rate,
+        1e-11,
+    );
+    for (maturity, spread) in [(1e-14, 100.), (1., 1e-14), (143., 100.), (1e6, 1e-5)] {
+        credit.pillars[0].maturity_time = maturity;
+        credit.pillars[0].par_cds_spread_bps = spread;
+        credit.target_bond_maturity = maturity;
+        let result = price(&credit).unwrap();
+        assert!((result.interpolated_cds_par_spread_bps / spread - 1.).abs() < 5e-11);
+        assert_normal_positive(&[
+            result.bond_survival_probability,
+            result.pillars[0].risky_pv01,
+        ]);
+    }
+    for (t, spread) in [
+        (f64::MIN_POSITIVE / 2., 100.),
+        (1000., 5000.),
+        (1_000_001., 1e-5),
+        (f64::MAX, 1.),
+    ] {
+        credit.pillars[0].maturity_time = t;
+        credit.target_bond_maturity = t;
+        credit.pillars[0].par_cds_spread_bps = spread;
+        assert!(is_valuation(&price(&credit)));
+    }
+    // Quotes from 70-digit piecewise survival integrals with payment-date
+    // settlement and half-period accrual. Several coupons cross a hazard knot.
+    let irregular = ql_instruments::CdsBondBasisSpec {
+        coupon_frequency_per_year: 2,
+        pillars: [
+            (0.6, 71.99992224010077),
+            (1.1, 227.27907864075783),
+            (2.4, 110.84454237269132),
+        ]
+        .map(
+            |(maturity_time, par_cds_spread_bps)| ql_instruments::CdsPillarQuote {
+                maturity_time,
+                par_cds_spread_bps,
+                standard_running_coupon_bps: 100.,
+            },
+        )
+        .to_vec(),
+        target_bond_maturity: 1.7,
+        ..credit
+    };
+    let report =
+        ql_instruments::bootstrap_cds_survival_curve_and_evaluate_basis(&curve, &irregular)
+            .unwrap();
+    for (node, rate) in report.pillars.iter().zip([0.012, 0.07, 0.001]) {
+        assert_close_abs(node.piecewise_hazard_rate, rate, 1e-14);
+    }
+    assert_close_abs(report.bond_survival_probability, 0.9581029915045491, 1e-14);
+    assert_close_abs(
+        report.interpolated_cds_par_spread_bps,
+        151.68164660893476,
+        1e-11,
+    );
+    let mut invalid = irregular;
+    invalid.pillars[1].par_cds_spread_bps = 0.1;
+    assert!(is_valuation(&price(&invalid)));
 }
 
 #[test]
@@ -2493,6 +3179,49 @@ fn horizon_rolldown_and_duration_neutral_butterfly() {
     round_trip(&spec);
     round_trip(&report.short_wing_report);
     round_trip(&report);
+}
+
+#[test]
+fn horizon_butterfly_counts_positive_front_stubs_and_rejects_unpriceable_maturities() {
+    use ql_instruments::{
+        ButterflyBarbellerSpec, HorizonBondCarryRollSpec,
+        evaluate_bond_horizon_rolldown_and_butterfly,
+    };
+
+    let bond = |maturity_years| HorizonBondCarryRollSpec {
+        bond_id: "coupon".into(),
+        maturity_years,
+        coupon_rate: 0.06,
+        payment_frequency_per_year: 2,
+        expected_yield_change_bps: 0.0,
+    };
+    let curve = ql_curves::FlatForwardCurve::new(ql_time::Date(0), 0.0);
+    let report = |short, long| {
+        evaluate_bond_horizon_rolldown_and_butterfly(
+            &curve,
+            &ButterflyBarbellerSpec {
+                horizon_years: 0.15,
+                short_wing: bond(short),
+                belly_bullet: bond(3.0),
+                long_wing: bond(long),
+            },
+        )
+    };
+    for (maturity, coupons) in [
+        (1.0_f64.next_down(), 2),
+        (1.0, 2),
+        (1.0_f64.next_up(), 2),
+        (1.0 + 1e-8, 3),
+        (1.10, 3),
+        (1.25, 3),
+        (1.5, 3),
+        (1.51, 4),
+    ] {
+        let wing = report(maturity, 5.0).unwrap().short_wing_report;
+        assert_eq!(wing.initial_dirty_price, 100.0 + 3.0 * coupons as f64);
+        assert_close_abs(wing.total_expected_horizon_return, 0.0, 1e-14);
+    }
+    assert!(report(1.0, 1e18).is_err());
 }
 
 #[test]
@@ -2983,6 +3712,25 @@ fn bond_futures_conversion_factor_ctd_and_net_basis() {
     assert!(lower.conversion_factor < 1.0);
     assert!(higher.conversion_factor > 1.0);
     assert_eq!(report.ctd_bond_id, 3);
+    // The full-price BPV of a cash bond converts to futures points by dividing by CF.
+    let discounted = ql_instruments::BondFuturesCtdBasketSpec {
+        candidates: vec![ql_instruments::DeliverableBondBasketCandidateSpec {
+            clean_spot_price_100: 88.,
+            accrued_interest_spot_100: 1.,
+            ..candidate(4, 0.04)
+        }],
+        ..spec.clone()
+    };
+    let discounted_report =
+        ql_instruments::evaluate_bond_futures_ctd_and_basis(&discounted).unwrap();
+    let bpv = 89. * 4.5 * 1e-4 / discounted_report.ctd_conversion_factor;
+    assert!((discounted_report.futures_dv01_per_100 - bpv).abs() < 1e-14);
+    assert!(
+        (discounted_report.futures_ctd_implied_modified_duration
+            - bpv * 1e4 / discounted.futures_quoted_price_100)
+            .abs()
+            < 1e-13
+    );
     assert!(
         report
             .candidate_diagnostics
@@ -3012,6 +3760,66 @@ fn bond_futures_conversion_factor_ctd_and_net_basis() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn ctd_reinvests_the_interim_coupon_at_the_implied_rate() {
+    use ql_instruments::{
+        BondFuturesCtdBasketSpec, DeliverableBondBasketCandidateSpec,
+        evaluate_bond_futures_ctd_and_basis as evaluate,
+    };
+    let paying = DeliverableBondBasketCandidateSpec {
+        bond_id: 1,
+        clean_spot_price_100: 88.,
+        accrued_interest_spot_100: 1.,
+        accrued_interest_at_delivery_100: 0.,
+        interim_coupon_before_delivery_100: 2.,
+        interim_coupon_time_years: 0.1,
+        remaining_maturity_at_delivery_years: 5.,
+        annual_coupon_rate: 0.04,
+        coupon_frequency_per_year: 2,
+        spot_modified_duration: 4.5,
+    };
+    // At 3% market financing, an external coupon reinvestment rate would rank
+    // this no-interim-coupon bond ahead of the true 20.3635% implied repo.
+    let other = DeliverableBondBasketCandidateSpec {
+        bond_id: 2,
+        clean_spot_price_100: 100. / (1. + 0.202 * 0.25),
+        accrued_interest_spot_100: 0.,
+        annual_coupon_rate: 0.06,
+        interim_coupon_before_delivery_100: 0.,
+        ..paying
+    };
+    let mut spec = BondFuturesCtdBasketSpec {
+        futures_quoted_price_100: 100.,
+        futures_notional_coupon_rate: 0.06,
+        delivery_horizon_years: 0.25,
+        financing_repo_rate: 0.03,
+        candidates: vec![other, paying],
+    };
+    for financing in [-0.02, 0.03, 0.10] {
+        spec.financing_repo_rate = financing;
+        let report = evaluate(&spec).unwrap();
+        let [runner_up, ctd] = report.candidate_diagnostics.as_slice() else {
+            panic!("expected both candidates")
+        };
+        assert_eq!(report.ctd_bond_id, paying.bond_id);
+        assert_close_abs(runner_up.implied_repo_rate, 0.202, 3e-15);
+        let balance =
+            |r: f64| 89. * (1. + r * 0.25) - 2. * (1. + r * 0.15) - ctd.futures_invoice_price_100;
+        assert_close_abs(balance(report.ctd_implied_repo_rate), 0., 2e-14);
+        assert_close_abs(ctd.net_basis_100, balance(financing), 2e-14);
+        assert_close_abs(ctd.carry_100, 1. + financing * (0.3 - 22.25), 5e-16);
+    }
+
+    // With no positive net capital-time exposure there is no financing yield.
+    let last = &mut spec.candidates[1];
+    last.accrued_interest_spot_100 = 0.;
+    last.interim_coupon_time_years = 0.125;
+    for price in [1., 0.5] {
+        spec.candidates[1].clean_spot_price_100 = price;
+        assert!(is_invalid_request(&evaluate(&spec)));
+    }
 }
 
 #[test]
@@ -3237,6 +4045,31 @@ fn bond_make_whole_call_and_refinancing_breakeven_reconciles_treasury_plus_and_f
 }
 
 #[test]
+fn black_pseudo_american_exercise_flag_is_independent_of_cash_scale() {
+    use ql_instruments::{
+        DiscreteCashDividendEvent, DividendAdjustedOptionValuationSpec as Spec,
+        evaluate_discrete_dividend_escrowed_vs_bos_vandermark_and_early_call_boundary as value,
+    };
+    for unit in [1., 1e-100, 1e100] {
+        let p = value(&Spec {
+            spot_price: 100. * unit,
+            strike_price: 90. * unit,
+            expiry_time_years: 1.,
+            risk_free_rate: 0.03,
+            borrow_cost_rate: 0.01,
+            volatility: 0.25,
+            dividends: vec![DiscreteCashDividendEvent {
+                ex_dividend_time_years: 0.75,
+                cash_dividend_amount: 10. * unit,
+            }],
+        })
+        .unwrap();
+        assert!(p.last_ex_dividend_early_exercise_advantage > 0.);
+        assert!(p.is_early_call_exercise_optimal_before_last_dividend);
+    }
+}
+
+#[test]
 fn discrete_dividend_escrowed_vs_bos_vandermark_and_early_call_boundary_captures_dividend_exercise()
 {
     let spec = ql_instruments::DividendAdjustedOptionValuationSpec {
@@ -3378,6 +4211,48 @@ fn capital_structure_priority_recovery_waterfall_enforces_seniority_and_apr_carv
         )
         .is_err()
     );
+}
+
+#[test]
+fn greek_pnl_separates_large_hedges_and_small_terms() {
+    use ql_instruments::{
+        OptionGreekPnlAttributionSpec as Spec,
+        evaluate_option_greek_pnl_attribution_and_discrete_hedge_error as pnl,
+    };
+    let spec = Spec {
+        initial_spot_price: 1.,
+        terminal_spot_price: 2.,
+        initial_implied_volatility: 0.25,
+        terminal_implied_volatility: 0.25,
+        initial_short_rate: 0.,
+        terminal_short_rate: 0.,
+        elapsed_time_years: 1.,
+        actual_option_value_change: 1e20,
+        delta: 1e20,
+        gamma: 2.,
+        vega_per_unit_vol: 0.,
+        theta_per_year: 0.,
+        rho_per_unit_rate: 0.,
+        vanna_d_delta_d_vol: 0.,
+        volga_d_vega_d_vol: 0.,
+        rehedge_intervals_per_elapsed_period: 2,
+    };
+    let p = pnl(&spec).unwrap();
+    assert_eq!(p.unexplained_higher_order_residual_pnl, -1.);
+    let p = pnl(&Spec {
+        theta_per_year: -1e20,
+        ..spec
+    })
+    .unwrap();
+    assert_eq!(p.total_explained_taylor_pnl, 1.);
+    let p = pnl(&Spec {
+        initial_spot_price: 1e308,
+        terminal_spot_price: 1e308,
+        elapsed_time_years: 1e-310,
+        ..spec
+    })
+    .unwrap();
+    assert!((p.boyle_emanuel_discrete_hedge_tracking_error_std / 6.25e304 - 1.).abs() < 1e-13);
 }
 
 #[test]
@@ -3636,6 +4511,55 @@ fn rubinstein_reiner_barrier_option_and_hitting_probability_enforces_in_out_pari
 }
 
 #[test]
+fn exchange_minimum_and_deep_spread_cega_survive_large_price_differences() {
+    use ql_instruments::{
+        KirkTwoAssetSpreadOptionSpec as Kirk, TwoAssetExchangeRainbowOptionSpec as Exchange,
+        evaluate_kirk_two_asset_spread_option as kirk,
+        evaluate_margrabe_exchange_and_stulz_min_max_rainbow_option as exchange,
+    };
+    let spec = Exchange {
+        asset_1_spot: 1e20,
+        asset_2_spot: 1.,
+        exchange_quantity_1: 1.,
+        exchange_quantity_2: 1.,
+        asset_1_dividend_yield: 0.,
+        asset_2_dividend_yield: 0.,
+        asset_1_volatility: 0.2,
+        asset_2_volatility: 0.2,
+        correlation_rho: 0.5,
+        expiry_time_years: 1.,
+    };
+    let x = exchange(&spec).unwrap();
+    assert_eq!(x.stulz_min_of_two_assets_pv, 1.);
+    let x = exchange(&Exchange {
+        asset_1_spot: 1e308,
+        asset_2_spot: 1e308,
+        ..spec
+    })
+    .unwrap();
+    assert!((x.stulz_min_of_two_assets_pv / 1e308 - 0.920344325445942).abs() < 2e-15);
+    let spread = Kirk {
+        is_call: true,
+        spot_asset_1: 600.,
+        spot_asset_2: 100.,
+        strike_spread_k: 0.,
+        expiry_years: 1.,
+        risk_free_rate: 0.,
+        dividend_yield_1: 0.,
+        dividend_yield_2: 0.,
+        volatility_1: 0.2,
+        volatility_2: 0.2,
+        correlation_rho: 0.5,
+    };
+    // A zero spread strike recovers Margrabe. Both sides have the same vega.
+    let cega = -120. * ql_math::norm_pdf(6_f64.ln() / 0.2 + 0.1);
+    for is_call in [true, false] {
+        let v = kirk(&Kirk { is_call, ..spread }).unwrap();
+        assert!((v.correlation_sensitivity_cega / cega - 1.).abs() < 1e-12);
+    }
+}
+
+#[test]
 fn margrabe_exchange_and_stulz_min_max_rainbow_option_enforces_additivity_and_negative_cega() {
     let spec = ql_instruments::TwoAssetExchangeRainbowOptionSpec {
         asset_1_spot: 100.0,
@@ -3673,6 +4597,53 @@ fn margrabe_exchange_and_stulz_min_max_rainbow_option_enforces_additivity_and_ne
         )
         .is_err()
     );
+}
+
+#[test]
+fn geske_critical_spot_reprices_the_mother_strike_across_cash_scales_and_remote_tails() {
+    use ql_instruments::{
+        CompoundOptionValuationSpec as Spec,
+        evaluate_geske_compound_option_and_critical_underlying_boundary as value,
+    };
+    let spec = Spec {
+        spot: 105.,
+        underlying_call_strike_k2: 100.,
+        compound_strike_k1: 8.,
+        compound_expiry_t1_years: 1.,
+        underlying_expiry_t2_years: 2.5,
+        risk_free_rate: 0.03,
+        dividend_yield: 0.01,
+        volatility: 0.25,
+    };
+    let base = value(&spec).unwrap();
+    for unit in [1e30, 1e200, 1e306] {
+        let v = value(&Spec {
+            spot: 105. * unit,
+            underlying_call_strike_k2: 100. * unit,
+            compound_strike_k1: 8. * unit,
+            ..spec
+        })
+        .unwrap();
+        assert!(
+            (v.critical_underlying_spot_at_t1 / unit - base.critical_underlying_spot_at_t1).abs()
+                < 1e-12
+        );
+        assert!((v.call_on_call_price / unit - base.call_on_call_price).abs() < 1e-12);
+    }
+    let tiny = value(&Spec {
+        spot: 1.,
+        underlying_call_strike_k2: 1.,
+        compound_strike_k1: 1e-200,
+        underlying_expiry_t2_years: 30.,
+        risk_free_rate: 0.,
+        dividend_yield: 0.,
+        volatility: 3.,
+        ..spec
+    })
+    .unwrap();
+    let repriced =
+        ql_vol::black76_undiscounted(tiny.critical_underlying_spot_at_t1, 1., 3., 29., true);
+    assert!((repriced / 1e-200 - 1.).abs() < 1e-11);
 }
 
 #[test]
@@ -3832,7 +4803,7 @@ fn single_name_cds_upfront_rpv01_and_credit_triangle_matches_par_zero_upfront_an
     assert!(report.accrued_coupon_fraction > 0.0);
     assert!(report.dirty_upfront_cash_settlement < 0.0);
     assert!(report.cs01_per_1bp_par_spread_shift > 0.0);
-    for spread in [1e-14, 1e-10, 1e-6] {
+    for spread in [1e-25, 1e-14, 1e-10, 1e-6] {
         let tiny = ql_instruments::evaluate_single_name_cds_upfront_rpv01_and_credit_triangle(
             &ql_instruments::SingleNameCdsStandardValuationSpec {
                 par_cds_spread_bps: spread,
@@ -3946,6 +4917,80 @@ fn kemna_vorst_geometric_and_turnbull_wakeman_arithmetic_asian_option_satisfies_
         )
         .is_err()
     );
+}
+
+#[test]
+fn jamshidian_critical_rate_is_independent_of_cash_units() {
+    use ql_instruments::{
+        JamshidianCouponBondOptionSpec, evaluate_jamshidian_coupon_bond_option_decomposition,
+    };
+    for scale in [1e-20, 1., 1e120] {
+        let s = JamshidianCouponBondOptionSpec {
+            face_value: 100. * scale,
+            strike_clean_or_dirty_price: 100. * scale,
+            option_expiry: 2.,
+            cashflow_times: vec![3., 4., 5.],
+            cashflow_amounts: vec![5. * scale, 5. * scale, 105. * scale],
+            initial_short_rate: 0.03,
+            mean_reversion: 0.10,
+            long_run_mean: 0.04,
+            sigma: 0.01,
+        };
+        let report = evaluate_jamshidian_coupon_bond_option_decomposition(&s).unwrap();
+        let sum: f64 = report
+            .decomposed_zcb_strikes
+            .iter()
+            .zip(&s.cashflow_amounts)
+            .map(|(k, c)| k * c)
+            .sum();
+        // 75-digit independent Vasicek calculation.
+        assert!((sum / scale - 100.).abs() < 1e-12);
+        assert!((report.critical_short_rate_r_star - 0.050_276_317_475_269_87).abs() < 1e-14);
+        assert!((report.call_option_price / scale - 4.592_394_790_731_601).abs() < 1e-12);
+        assert!((report.put_option_price / scale - 0.096_721_483_190_610_47).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn vasicek_and_jamshidian_keep_short_expiry_to_maturity_option_value() {
+    use ql_instruments::{
+        JamshidianCouponBondOptionSpec, VasicekGaussianBondAndOptionSpec,
+        evaluate_jamshidian_one_factor_coupon_bond_option,
+        evaluate_vasicek_gaussian_affine_bond_and_option,
+    };
+    let t = 0.500_000_000_000_01;
+    let j = evaluate_jamshidian_one_factor_coupon_bond_option(&JamshidianCouponBondOptionSpec {
+        face_value: 1.,
+        strike_clean_or_dirty_price: 1.,
+        option_expiry: 0.5,
+        cashflow_times: vec![t],
+        cashflow_amounts: vec![1.],
+        initial_short_rate: 0.01,
+        mean_reversion: 0.1,
+        long_run_mean: 0.01,
+        sigma: 0.1,
+    })
+    .unwrap();
+    let v = evaluate_vasicek_gaussian_affine_bond_and_option(&VasicekGaussianBondAndOptionSpec {
+        initial_short_rate: 0.01,
+        mean_reversion_speed_kappa: 0.1,
+        long_run_mean_rate_theta: 0.01,
+        short_rate_volatility_sigma: 0.1,
+        option_expiry_years: 0.5,
+        bond_maturity_years: t,
+        strike_bond_price: 1.,
+    })
+    .unwrap();
+    for (call, put) in [
+        (j.call_option_price, j.put_option_price),
+        (
+            v.jamshidian_zcb_call_option_price,
+            v.jamshidian_zcb_put_option_price,
+        ),
+    ] {
+        assert!((call / 2.320_723_826_657_37e-16 - 1.).abs() < 1e-12);
+        assert!((put / 3.196_876_129_656_052_6e-16 - 1.).abs() < 1e-12);
+    }
 }
 
 #[test]
@@ -4084,6 +5129,21 @@ fn single_name_cds_payer_receiver_option_with_front_end_protection_satisfies_put
         report.knockout_cds_option_put_call_parity_rhs,
     );
 
+    // ATM forward Black price has slope F sqrt(T / (2π)) at zero vol.
+    let narrow = cds(&Cds {
+        notional: 1e20,
+        strike_cds_spread_bps: spec.forward_par_cds_spread_bps,
+        spread_volatility: 1e-18,
+        ..spec
+    })
+    .unwrap();
+    let atm = 1e20 * narrow.forward_risky_pv01_per_unit_notional * 0.015 * 1e-18
+        / std::f64::consts::PI.sqrt();
+    assert_close_abs(narrow.knockout_payer_cds_option_pv, atm, 1e-13);
+    assert_eq!(
+        narrow.knockout_payer_cds_option_pv,
+        narrow.knockout_receiver_cds_option_pv
+    );
     for hazard in [1e-20, 1e-10, 0.05] {
         let s = Cds {
             spot_hazard_rate_to_expiry: hazard,
@@ -4193,6 +5253,46 @@ fn single_name_cds_payer_receiver_option_with_front_end_protection_satisfies_put
 }
 
 #[test]
+fn corrado_su_honors_the_black_limit_and_volatility_units() {
+    use ql_instruments::{
+        CorradoSuGramCharlierOptionSpec as Spec,
+        evaluate_corrado_su_gram_charlier_skew_kurtosis_option as value,
+    };
+    let spec = Spec {
+        spot_price: 100.,
+        strike_price: 95.,
+        expiry_years: 1.,
+        risk_free_rate: 0.03,
+        dividend_yield: 0.01,
+        base_volatility: 0.25,
+        return_skewness_gamma1: 1.,
+        return_excess_kurtosis_gamma2: -0.5,
+    };
+    let base = value(&spec).unwrap();
+    for unit in [1e-200, 1e200] {
+        let p = value(&Spec {
+            spot_price: 100. * unit,
+            strike_price: 95. * unit,
+            ..spec
+        })
+        .unwrap();
+        assert!(
+            (p.approximate_implied_volatility - base.approximate_implied_volatility).abs() < 2e-14
+        );
+    }
+    let p = value(&Spec {
+        spot_price: 600.,
+        strike_price: 100.,
+        return_skewness_gamma1: 0.,
+        return_excess_kurtosis_gamma2: 0.,
+        ..spec
+    })
+    .unwrap();
+    let put = ql_vol::black_scholes_price(600., 100., 0.25, 1., 0.03, 0.01, false);
+    assert!((p.gram_charlier_put_price / put - 1.).abs() < 1e-12);
+}
+
+#[test]
 fn corrado_su_gram_charlier_skew_kurtosis_option_prices_higher_moments_and_preserves_parity() {
     let spec = ql_instruments::CorradoSuGramCharlierOptionSpec {
         spot_price: 100.0,
@@ -4257,6 +5357,34 @@ fn lmm_rebonato_swaption_volatility_and_pricing_satisfies_payer_receiver_parity(
         )
         .is_err()
     );
+}
+
+#[test]
+fn geske_johnson_short_expiry_boundary_and_large_unit_payoffs() {
+    use ql_instruments::{
+        GeskeJohnsonAmericanPutExtrapolationSpec as Spec,
+        evaluate_geske_johnson_richardson_extrapolated_american_put as value,
+    };
+    let spec = Spec {
+        spot_price: 100.,
+        strike_price: 100.,
+        expiry_years: 1e-20,
+        risk_free_rate: 0.05,
+        dividend_yield: 0.1,
+        volatility: 0.2,
+        quadrature_nodes: 51,
+    };
+    let short = value(&spec).unwrap();
+    assert!((short.half_life_critical_exercise_spot_s2 - 50.).abs() < 1e-10);
+    assert!((short.european_put_p1 / 7.978845608e-10 - 1.).abs() < 1e-9);
+    let large = value(&Spec {
+        spot_price: 1.,
+        strike_price: 1e308,
+        expiry_years: 1.,
+        ..spec
+    })
+    .unwrap();
+    assert!(large.richardson_extrapolated_american_put >= 1e308);
 }
 
 #[test]
@@ -4354,6 +5482,16 @@ fn broadie_glasserman_kou_discrete_barrier_continuity_correction_increases_knock
     assert!(report.discrete_bgk_knock_out_price > report.continuous_knock_out_price);
     assert!(report.discrete_monitoring_knock_out_uplift > 0.0);
     assert!(report.discrete_bgk_knock_in_price >= 0.0);
+    // BGK accepts rates through 30% even though the plain report stops at 25%.
+    let high =
+        ql_instruments::evaluate_broadie_glasserman_kou_discrete_barrier_continuity_correction(
+            &ql_instruments::BroadieGlassermanKouDiscreteBarrierSpec {
+                risk_free_rate: 0.3,
+                ..spec
+            },
+        )
+        .unwrap();
+    assert!(high.discrete_bgk_knock_out_price > high.continuous_knock_out_price);
     assert!(report.in_out_parity_residual < 1e-12);
     assert!(
         ql_instruments::evaluate_broadie_glasserman_kou_discrete_barrier_continuity_correction(
@@ -4436,6 +5574,41 @@ fn jarrow_lando_turnbull_markov_credit_spread_term_structure_propagates_transiti
     let mut certain = j;
     certain.horizon_years = 30;
     certain.one_year_empirical_transition_matrix[0] = [0.1, 0.0, 0.0, 0.9];
+    for recovery_rate in [0., 0.4] {
+        let v = jlt(&Jlt {
+            recovery_rate,
+            ..certain
+        })
+        .unwrap();
+        let survival = 0.1_f64.powi(30);
+        assert!((v.survival_probability_to_horizon / survival - 1.).abs() < 1e-13);
+        assert_eq!(
+            v.survival_probability_to_horizon,
+            v.horizon_state_distribution[0]
+        );
+        let payoff = survival + recovery_rate * (1. - survival);
+        assert!(
+            (v.risky_zero_coupon_bond_price_per_unit / ((-0.9_f64).exp() * payoff) - 1.).abs()
+                < 1e-13
+        );
+        assert_close_abs(
+            v.jlt_zero_coupon_credit_spread_bps,
+            -payoff.ln() / 30. * 1e4,
+            1e-9,
+        );
+    }
+    let mut invalid = j;
+    invalid.risk_neutral_hazard_multiplier = 2.;
+    // An approximately unit empirical row can still have a negative
+    // diagonal after rescaling its actual off-diagonal entries.
+    invalid.one_year_empirical_transition_matrix[0] = [0.5000001, 0.5000001, 0., 0.];
+    assert!(matches!(
+        jlt(&invalid),
+        Err(InstrumentError::InvalidRequest(_))
+    ));
+    // An actual nonrepresentable survivor remains a valuation error.
+    certain.one_year_empirical_transition_matrix[0] =
+        [1. - 1.0_f64.next_down(), 0., 0., 1.0_f64.next_down()];
     assert!(matches!(jlt(&certain), Err(InstrumentError::Valuation(_))));
 }
 
@@ -4922,6 +6095,78 @@ fn cox_ingersoll_ross_affine_bond_and_option_prices_zcb_curve_and_zcb_options() 
 }
 
 #[test]
+fn roll_geske_whaley_exercise_boundary_follows_dividend_without_an_artificial_price_band() {
+    use ql_instruments::{
+        RollGeskeWhaleyAmericanCallSpec as Spec,
+        evaluate_roll_geske_whaley_discrete_dividend_american_call as value,
+    };
+    let spec = Spec {
+        spot_price: 200.,
+        strike_price: 100.,
+        ex_dividend_time_years: 0.5,
+        expiry_years: 1.,
+        discrete_cash_dividend: 90.,
+        risk_free_rate: 0.05,
+        volatility: 0.25,
+    };
+    let v = value(&spec).unwrap();
+    assert!((v.critical_ex_dividend_stock_price_s_star - 10.).abs() < 1e-12);
+    for dividend in [100., 110.] {
+        let x = value(&Spec {
+            discrete_cash_dividend: dividend,
+            ..spec
+        })
+        .unwrap();
+        assert_eq!(x.critical_ex_dividend_stock_price_s_star, 0.);
+        assert!(
+            (x.roll_geske_whaley_american_call_price - (200. - 100. * (-0.025_f64).exp())).abs()
+                < 1e-12
+        );
+    }
+    let threshold = -100. * (-0.025_f64).exp_m1();
+    for dividend in [threshold, threshold.next_up()] {
+        let x = value(&Spec {
+            discrete_cash_dividend: dividend,
+            ..spec
+        })
+        .unwrap();
+        assert_eq!(x.is_early_exercise_ever_optimal, dividend > threshold);
+        if x.is_early_exercise_ever_optimal {
+            let put = ql_vol::black_scholes_price(
+                x.critical_ex_dividend_stock_price_s_star,
+                100.,
+                0.25,
+                0.5,
+                0.05,
+                0.,
+                false,
+            );
+            assert!((put / (dividend - threshold) - 1.).abs() < 1e-11);
+        }
+    }
+    let d0 = -100. * (-0.001_f64 * 9.98).exp_m1();
+    let x = value(&Spec {
+        ex_dividend_time_years: 0.02,
+        expiry_years: 10.,
+        risk_free_rate: 0.001,
+        volatility: 1.5,
+        discrete_cash_dividend: 0.5 * (100. + d0),
+        ..spec
+    })
+    .unwrap();
+    let put = ql_vol::black_scholes_price(
+        x.critical_ex_dividend_stock_price_s_star,
+        100.,
+        1.5,
+        9.98,
+        0.001,
+        0.,
+        false,
+    );
+    assert!((put - 0.5 * (100. - d0)).abs() < 1e-12);
+}
+
+#[test]
 fn roll_geske_whaley_discrete_dividend_american_call_captures_early_exercise_dividend_premium() {
     let spec = ql_instruments::RollGeskeWhaleyAmericanCallSpec {
         spot_price: 100.0,
@@ -5369,6 +6614,39 @@ fn vasicek_gaussian_affine_bond_and_option_prices_zcb_and_satisfies_jamshidian_p
 }
 
 #[test]
+fn ssvi_curvature_bound_accounts_for_the_interior_maximum() {
+    use ql_instruments::{
+        GatheralJacquierSsviSurfaceSpec as Spec,
+        evaluate_gatheral_jacquier_ssvi_surface_and_arbitrage_bounds as value,
+    };
+    let spec = Spec {
+        log_moneyness_k: 0.,
+        near_expiry_years: 0.5,
+        far_expiry_years: 10.,
+        near_atm_total_variance_theta: 0.04,
+        far_atm_total_variance_theta: 2.5,
+        correlation_rho: 0.,
+        curvature_eta: 3.5,
+        power_law_gamma: 0.25,
+    };
+    let bound = |t: f64| 3.5_f64.powi(2) * t.sqrt() / (1. + t).powf(1.5);
+    assert!(bound(0.04) < 4. && bound(2.5) < 4. && bound(0.5) > 4.);
+    assert!(
+        !value(&spec)
+            .unwrap()
+            .is_butterfly_and_calendar_arbitrage_free
+    );
+    assert!(
+        value(&Spec {
+            far_atm_total_variance_theta: 0.1,
+            ..spec
+        })
+        .unwrap()
+        .is_butterfly_and_calendar_arbitrage_free
+    );
+}
+
+#[test]
 fn gatheral_jacquier_ssvi_surface_and_arbitrage_bounds_verifies_slice_and_no_arbitrage_conditions()
 {
     let spec = ql_instruments::GatheralJacquierSsviSurfaceSpec {
@@ -5616,9 +6894,23 @@ fn black_cox_first_passage_structural_credit_prices_early_barrier_default_and_sp
             .abs()
             < 1e-12
     );
-    assert!(report.early_covenant_default_probability_increment >= 0.0);
-    assert!(report.risky_zero_coupon_debt_value > 0.0);
-    assert!(report.black_cox_credit_spread_bps >= 0.0);
+    // Terminal Gaussian integrated above face with bridge survival weight.
+    assert_close_abs(
+        report.first_passage_cumulative_default_probability,
+        0.30376411815342685,
+        2e-15,
+    );
+    assert_close_abs(
+        report.early_covenant_default_probability_increment,
+        0.09294444917580823,
+        2e-15,
+    );
+    assert_close_abs(
+        report.risky_zero_coupon_debt_value,
+        62.739487389579935,
+        1e-13,
+    );
+    assert_close_abs(report.black_cox_credit_spread_bps, 432.3583073027025, 1e-12);
     assert!(
         ql_instruments::evaluate_black_cox_first_passage_structural_credit(
             &ql_instruments::BlackCoxFirstPassageStructuralCreditSpec {
@@ -5628,6 +6920,111 @@ fn black_cox_first_passage_structural_credit_prices_early_barrier_default_and_sp
         )
         .is_err()
     );
+}
+
+#[test]
+fn black_cox_first_passage_retains_low_probability_payment_and_loss_tails() {
+    use ql_instruments::{
+        BlackCoxFirstPassageCreditSpec as Face,
+        BlackCoxFirstPassageStructuralCreditSpec as Barrier,
+        evaluate_black_cox_first_passage_structural_credit as evaluate,
+    };
+    let base = Barrier {
+        firm_asset_value: 100. * 0.6_f64.exp(),
+        debt_face_value_at_maturity: 100.,
+        terminal_covenant_barrier_at_maturity: 100.,
+        barrier_exponential_growth_rate_gamma: 0.10,
+        maturity_years: 4.,
+        risk_free_rate: 0.00125,
+        firm_payout_yield: 0.15,
+        asset_volatility: 0.05,
+        recovery_fraction_of_barrier: 0.4,
+    };
+    // Independent integration of the absorbing Gaussian density. Match
+    // recovery amounts when one quote is on face and one is on barrier.
+    for (s, probability) in [
+        (base, 0.519897615648327),
+        (
+            Barrier {
+                firm_asset_value: 400.,
+                maturity_years: 1.,
+                risk_free_rate: 0.02,
+                firm_payout_yield: 0.01,
+                asset_volatility: 0.1,
+                barrier_exponential_growth_rate_gamma: 0.,
+                ..base
+            },
+            5.304782091976706e-44,
+        ),
+        // A remote covenant cannot erase a likely maturity shortfall.
+        (
+            Barrier {
+                firm_asset_value: 90.,
+                terminal_covenant_barrier_at_maturity: 10.,
+                barrier_exponential_growth_rate_gamma: 0.,
+                maturity_years: 1.,
+                risk_free_rate: 0.01,
+                firm_payout_yield: 0.,
+                ..base
+            },
+            0.9733332236116858,
+        ),
+    ] {
+        let v = evaluate(&s).unwrap();
+        let recovery = s.recovery_fraction_of_barrier * s.terminal_covenant_barrier_at_maturity
+            / s.debt_face_value_at_maturity;
+        let other = evaluate(&Face {
+            firm_asset_value_v0: s.firm_asset_value,
+            debt_face_value_f: s.debt_face_value_at_maturity,
+            terminal_barrier_k: s.terminal_covenant_barrier_at_maturity,
+            barrier_growth_rate_gamma: s.barrier_exponential_growth_rate_gamma,
+            maturity_years_t: s.maturity_years,
+            risk_free_rate_r: s.risk_free_rate,
+            asset_payout_rate_q: s.firm_payout_yield,
+            asset_volatility_sigma: s.asset_volatility,
+            recovery_rate_on_face: recovery,
+        })
+        .unwrap();
+        assert!((v.first_passage_cumulative_default_probability / probability - 1.).abs() < 5e-14);
+        assert!(
+            (other.black_cox_first_passage_default_probability / probability - 1.).abs() < 5e-14
+        );
+        let spread = -((recovery - 1.) * probability).ln_1p() / s.maturity_years * 1e4;
+        assert!((v.black_cox_credit_spread_bps / spread - 1.).abs() < 5e-14);
+        assert!((other.black_cox_credit_spread_bps / spread - 1.).abs() < 5e-14);
+        assert_eq!(
+            v.risky_zero_coupon_debt_value,
+            other.risky_debt_present_value
+        );
+        assert_eq!(
+            v.early_covenant_default_probability_increment,
+            other.early_covenant_breach_probability_increment
+        );
+        let pv = (-s.risk_free_rate * s.maturity_years).exp()
+            * s.debt_face_value_at_maturity
+            * (1. - (1. - recovery) * probability);
+        assert_close_abs(v.risky_zero_coupon_debt_value, pv, 1e-13);
+    }
+    let deep = evaluate(&Face {
+        firm_asset_value_v0: 130.,
+        debt_face_value_f: 100.,
+        terminal_barrier_k: 95.,
+        barrier_growth_rate_gamma: 0.1,
+        maturity_years_t: 5.,
+        risk_free_rate_r: 0.,
+        asset_payout_rate_q: 0.25,
+        asset_volatility_sigma: 0.05,
+        recovery_rate_on_face: 0.,
+    })
+    .unwrap();
+    assert_eq!(deep.merton_terminal_default_probability, 1.);
+    assert!((deep.risky_debt_present_value / 3.0654194417904905e-17 - 1.).abs() < 1e-13);
+    assert!(
+        (deep.early_covenant_breach_probability_increment / 1.4791891092697724e-22 - 1.).abs()
+            < 1e-13
+    );
+    assert_close_abs(deep.black_cox_credit_spread_bps, 85257.86471598072, 1e-9);
+    assert!(deep.black_cox_credit_spread_bps > deep.merton_credit_spread_bps);
 }
 
 #[test]
@@ -6157,6 +7554,35 @@ fn black_bachelier_shifted_lognormal_caplet_equivalence_bridges_negative_rates_a
 }
 
 #[test]
+fn shifted_geometric_basket_handles_a_nonpositive_effective_strike() {
+    use ql_instruments::{
+        BasketOptionMomentMatchedValuationSpec as Spec,
+        evaluate_basket_option_levy_moment_matching_and_lower_bound as value,
+    };
+    let spec = Spec {
+        is_call: true,
+        weights: [0.5, 0.25, 0.25],
+        spot_prices: [100.; 3],
+        dividend_yields: [0.; 3],
+        volatilities: [1.; 3],
+        corr_12: 0.,
+        corr_13: 0.,
+        corr_23: 0.,
+        strike_price: 5.,
+        expiry_years: 2.,
+        risk_free_rate: 0.,
+    };
+    let call = value(&spec).unwrap();
+    let put = value(&Spec {
+        is_call: false,
+        ..spec
+    })
+    .unwrap();
+    assert_eq!(call.gentle_geometric_lower_bound_price, 95.);
+    assert_eq!(put.gentle_geometric_lower_bound_price, 0.);
+}
+
+#[test]
 fn basket_option_levy_moment_matching_and_lower_bound_prices_basket_and_satisfies_put_call_parity()
 {
     let call_spec = ql_instruments::BasketOptionMomentMatchedValuationSpec {
@@ -6200,6 +7626,74 @@ fn basket_option_levy_moment_matching_and_lower_bound_prices_basket_and_satisfie
     assert!(
         (call.basket_forward_second_moment_m2 - put.basket_forward_second_moment_m2).abs() < 1e-12
     );
+}
+
+#[test]
+fn cir_option_entries_agree_with_noncentral_chi_square_prices_at_large_noncentrality() {
+    use ql_instruments::{
+        CirSquareRootBondAndOptionSpec, CoxIngersollRossBondAndOptionSpec,
+        evaluate_cir_square_root_affine_bond_and_option as square_root,
+        evaluate_cox_ingersoll_ross_affine_bond_and_option as cir,
+    };
+    // Independent high-precision Riccati coefficients and SciPy ncx2 CDFs.
+    for (kappa, theta, sigma, r0, expiry, maturity, strike, expected) in [
+        (
+            0.02,
+            0.002,
+            0.04,
+            0.05,
+            0.1,
+            2.,
+            0.9157423695698269,
+            0.0004225743670700792,
+        ),
+        (
+            1.,
+            0.05,
+            0.01,
+            0.05,
+            1.,
+            2.,
+            0.9512308356490919,
+            0.00033545513696398493,
+        ),
+        (
+            5.,
+            0.2,
+            0.005,
+            0.25,
+            10.,
+            22.,
+            0.0907180621302667,
+            6.857838038780909e-7,
+        ),
+    ] {
+        let a = cir(&CoxIngersollRossBondAndOptionSpec {
+            initial_short_rate_r0: r0,
+            mean_reversion_speed_kappa: kappa,
+            long_run_mean_rate_theta: theta,
+            sqrt_volatility_sigma: sigma,
+            option_expiry_years_t0: expiry,
+            bond_maturity_years_t1: maturity,
+            strike_price_k: strike,
+        })
+        .unwrap();
+        let b = square_root(&CirSquareRootBondAndOptionSpec {
+            is_call: false,
+            initial_short_rate_r0: r0,
+            mean_reversion_speed_kappa: kappa,
+            long_run_mean_theta: theta,
+            short_rate_volatility_sigma: sigma,
+            option_expiry_t1: expiry,
+            bond_maturity_t2: maturity,
+            strike_price: strike,
+        })
+        .unwrap();
+        assert_close_abs(a.cir_zcb_call_price, expected, 4e-13);
+        assert_eq!(a.cir_zcb_call_price, b.opposite_parity_option_price);
+        assert_eq!(a.cir_zcb_put_price, b.bond_option_price);
+        assert_eq!(a.zcb_price_to_bond_maturity_p0_t1, b.zcb_price_t2);
+    }
 }
 
 #[test]
@@ -6926,6 +8420,28 @@ fn gatheral_jacquier_svi_slice_and_jw_evaluates_durrleman_density_and_jump_wings
 }
 
 #[test]
+fn variance_swap_preserves_zero_net_settlement_at_large_vega() {
+    use ql_instruments::{
+        DemeterfiDermanVarianceSwapSpec as Spec,
+        evaluate_demeterfi_derman_variance_swap_replication as value,
+    };
+    let spec = Spec {
+        forward_price_f0: 100.,
+        maturity_years_t: 1.,
+        risk_free_rate_r: 0.,
+        atm_implied_vol_sigma0: 0.25,
+        linear_skew_slope_per_moneyness: 0.,
+        smile_curvature_convexity: 0.,
+        realized_variance_to_date: 0.0625,
+        elapsed_time_fraction: 1.,
+        contract_strike_vol: 0.25,
+        vega_notional: 1e307,
+    };
+    let p = value(&spec).unwrap();
+    assert_eq!(p.variance_swap_mark_to_market_pv, 0.);
+}
+
+#[test]
 fn demeterfi_derman_variance_swap_replication_quantifies_skew_variance_uplift_and_mtm_pv() {
     let spec = ql_instruments::DemeterfiDermanVarianceSwapSpec {
         forward_price_f0: 102.0,
@@ -7189,6 +8705,60 @@ fn de_spiegeleer_schoutens_coco_decomposition_captures_barrier_proximity_and_neg
     };
     let base_report = ql_instruments::evaluate_de_spiegeleer_schoutens_coco_decomposition(&base)
         .expect("base CoCo decomposition");
+    for face_value in [1e-12, 100., 1e100] {
+        let s = ql_instruments::DeSpiegeleerSchoutensCocoSpec { face_value, ..base };
+        let report =
+            ql_instruments::evaluate_de_spiegeleer_schoutens_coco_decomposition(&s).unwrap();
+        let y = report.implied_coco_continuous_yield;
+        let price_at_yield = (-5. * y).exp()
+            + (1..=10)
+                .map(|i| 0.025 * (-0.5 * i as f64 * y).exp())
+                .sum::<f64>();
+        assert_close_abs(price_at_yield, report.coco_fair_value / face_value, 1e-13);
+        assert_close_abs(y, 0.1953926771980221, 1e-13);
+        assert_close_abs(
+            report.implied_coco_spread_over_straight_bps,
+            1e4 * (y - 0.05),
+            1e-9,
+        );
+    }
+    for scale in [1e-14, 1e-24] {
+        let quoted = ql_instruments::evaluate_de_spiegeleer_schoutens_coco_decomposition(
+            &ql_instruments::DeSpiegeleerSchoutensCocoSpec {
+                spot_price: scale * base.spot_price,
+                trigger_barrier_price: scale * base.trigger_barrier_price,
+                conversion_price: scale * base.conversion_price,
+                ..base
+            },
+        )
+        .unwrap();
+        assert_close_abs(quoted.coco_fair_value, base_report.coco_fair_value, 1e-12);
+        assert_close_abs(
+            quoted.finite_difference_equity_delta * scale,
+            base_report.finite_difference_equity_delta,
+            1e-12,
+        );
+    }
+    // Zero recovery, coupon and corporate rate leave only the surviving principal.
+    // 90-digit integral of the absorbing Gaussian density above zero.
+    let rare = ql_instruments::evaluate_de_spiegeleer_schoutens_coco_decomposition(
+        &ql_instruments::DeSpiegeleerSchoutensCocoSpec {
+            annual_coupon_rate: 0.,
+            writedown_or_conversion_recovery_fraction: 0.,
+            risk_free_rate: -0.02,
+            dividend_yield: 0.25,
+            equity_volatility: 0.05,
+            ..base
+        },
+    )
+    .unwrap();
+    assert_eq!(rare.risk_neutral_trigger_probability, 1.);
+    assert!((rare.coco_fair_value / 7.979082828749361e-18 - 1.).abs() < 5e-14);
+    assert_close_abs(
+        rare.implied_coco_continuous_yield,
+        -(rare.coco_fair_value / 100.).ln() / 5.,
+        1e-13,
+    );
     let near_barrier = ql_instruments::DeSpiegeleerSchoutensCocoSpec {
         spot_price: 75.0,
         ..base
@@ -7302,49 +8872,48 @@ fn duffie_lando_imperfect_information_credit_generates_positive_short_spread_and
     assert!(farther_report.duffie_lando_hazard_rate_bps < report.duffie_lando_hazard_rate_bps);
     assert!(report.risky_zero_coupon_bond_price > 0.0);
 
-    // Retain the original arithmetic for ordinary observations; the old
-    // reflection exponent is not the Gaussian density-ratio exponent.
-    for y in [-0.10, 0.0, 0.10, 0.50, 3.0] {
+    // Independent integration of the posterior density on x>0, formed by
+    // multiplying two Gaussians and Brownian-bridge survival (eqs. 15-19).
+    for (y, hazard_bps, distance) in [
+        (-0.10, 14005.269193883274, 0.1993891316115958),
+        (0.0, 8214.236271572836, 0.22810169453035128),
+        (0.10, 4462.8758187967, 0.2605625437536273),
+        (0.50, 154.29222657763964, 0.41796566445402933),
+        (3.0, 1.0070934256261028e-24, 1.5128701439656427),
+    ] {
         let spec = ql_instruments::DuffieLandoImperfectInformationCreditSpec {
             noisy_reported_log_distance_y: y,
             ..base
         };
         let actual = ql_instruments::evaluate_duffie_lando_imperfect_information_credit(&spec)
-            .expect("moderate observation compatibility");
-        let x0 = (spec.initial_asset_value / spec.default_barrier_value).ln();
-        let sigma_v = spec.asset_volatility;
-        let a = spec.accounting_noise_std_a;
-        let t0 = spec.observation_elapsed_years_t0;
-        let sigma_0 = sigma_v * t0.sqrt();
-        let s2 = sigma_0 * sigma_0;
-        let a2 = a * a;
-        let beta = a * sigma_0 / (a2 + s2).sqrt();
-        let mu = spec.risk_free_rate - spec.asset_payout_rate - 0.5 * sigma_v * sigma_v;
-        let plus = beta * beta * (y / a2 + (x0 + mu * t0) / s2);
-        let minus = beta * beta * (y / a2 + (-x0 + mu * t0) / s2);
-        let exponent = -2.0 * x0 * y / a2 - 2.0 * x0 * x0 / s2 * a2 / (a2 + s2);
-        let weight = exponent.exp();
-        let w_plus = ql_math::norm_cdf(plus / beta);
-        let w_minus = weight * ql_math::norm_cdf(minus / beta);
-        let denominator = (w_plus - w_minus).max(1e-300);
-        let z_plus = plus / beta;
-        let numerator = sigma_v * sigma_v * x0 / ((2.0 * std::f64::consts::PI).sqrt() * s2 * beta)
-            * (-0.5 * z_plus * z_plus).exp();
-        let hazard = (numerator / denominator).clamp(f64::MIN_POSITIVE, 1.0e300);
-        let m_plus = plus * w_plus + beta * ql_math::norm_pdf(z_plus);
-        let m_minus = weight
-            * (minus * ql_math::norm_cdf(minus / beta) + beta * ql_math::norm_pdf(minus / beta));
-        let distance = ((m_plus - m_minus).max(0.0) / denominator).min(1.0e300);
-        assert_eq!(actual.duffie_lando_hazard_rate_bps, 10_000.0 * hazard);
-        assert_eq!(actual.conditional_expected_distance_to_default, distance);
+            .expect("moderate observation");
+        assert!((actual.duffie_lando_hazard_rate_bps / hazard_bps - 1.).abs() < 2e-12);
+        assert_close_abs(
+            actual.conditional_expected_distance_to_default,
+            distance,
+            1e-13,
+        );
     }
-
-    // References use an 80-digit, 200-term continued fraction for the
-    // normalized Gaussian posterior, independent of the short tail expansion.
-    for (y, hazard_bps, distance) in [
-        (-1.50, 4_397_285_351.295_761, 0.000_533_024_980_609_152_7),
-        (-1.00, 1_955_737_448.762_332_7, 0.000_798_989_648_794_685),
-        (-0.50, 490_747_579.943_795_4, 0.001_592_211_872_400_477),
+    // Independent high-precision posterior and first-passage integrals.
+    for (y, hazard_bps, distance, survival) in [
+        (
+            -1.50,
+            4_397_285_351.295_761,
+            0.000_533_024_980_609_152_7,
+            0.0006687858020441654,
+        ),
+        (
+            -1.00,
+            1_955_737_448.762_332_7,
+            0.000_798_989_648_794_685,
+            0.0010025626507931726,
+        ),
+        (
+            -0.50,
+            490_747_579.943_795_4,
+            0.001_592_211_872_400_477,
+            0.001998308447169213,
+        ),
     ] {
         let spec = ql_instruments::DuffieLandoImperfectInformationCreditSpec {
             noisy_reported_log_distance_y: y,
@@ -7353,13 +8922,14 @@ fn duffie_lando_imperfect_information_credit_generates_positive_short_spread_and
         };
         let tail = ql_instruments::evaluate_duffie_lando_imperfect_information_credit(&spec)
             .expect("negative observation and small accounting noise");
-        assert!((tail.duffie_lando_hazard_rate_bps / hazard_bps - 1.0).abs() < 1e-9);
-        assert!((tail.conditional_expected_distance_to_default / distance - 1.0).abs() < 1e-7);
-        assert!(tail.conditional_expected_distance_to_default > 0.0);
-        assert_eq!(tail.survival_probability_to_maturity, 0.0);
-        assert_eq!(
+        assert!((tail.duffie_lando_hazard_rate_bps / hazard_bps - 1.0).abs() < 5e-14);
+        assert!((tail.conditional_expected_distance_to_default / distance - 1.0).abs() < 5e-14);
+        assert_close_abs(tail.survival_probability_to_maturity, survival, 2e-15);
+        assert_close_abs(
             tail.risky_zero_coupon_bond_price,
-            (-spec.risk_free_rate * spec.bond_maturity_years).exp() * spec.recovery_rate
+            (-spec.risk_free_rate * spec.bond_maturity_years).exp()
+                * (survival + (1. - survival) * spec.recovery_rate),
+            2e-15,
         );
         assert!(tail.implied_credit_spread_bps.is_finite());
         assert_eq!(
@@ -7379,6 +8949,50 @@ fn duffie_lando_imperfect_information_credit_generates_positive_short_spread_and
     assert!(remote.duffie_lando_hazard_rate_bps.is_finite());
     assert!(remote.conditional_expected_distance_to_default.is_finite());
     assert!(remote.conditional_expected_distance_to_default > 2.0);
+}
+
+#[test]
+fn duffie_lando_integrates_the_forward_hitting_law_in_both_tails() {
+    let report = ql_instruments::evaluate_duffie_lando_imperfect_information_credit(
+        &ql_instruments::DuffieLandoImperfectInformationCreditSpec {
+            initial_asset_value: 100. * 0.55_f64.exp(),
+            default_barrier_value: 100.,
+            noisy_reported_log_distance_y: 0.45,
+            asset_volatility: 0.25,
+            accounting_noise_std_a: 0.18,
+            risk_free_rate: 0.04,
+            asset_payout_rate: 0.015,
+            observation_elapsed_years_t0: 0.5,
+            bond_maturity_years: 2.,
+            recovery_rate: 0.4,
+        },
+    )
+    .unwrap();
+    // Independent prior × survival bridge × likelihood integral.
+    assert_close_abs(
+        report.duffie_lando_hazard_rate_bps,
+        13.748687109051724,
+        1e-12,
+    );
+    assert_close_abs(
+        report.survival_probability_to_maturity,
+        0.8087813806202122,
+        2e-14,
+    );
+    assert_close_abs(report.implied_credit_spread_bps, 609.3195961387023, 3e-11);
+    // As maturity shrinks the default probability divided by time
+    // approaches the instantaneous hazard even when survival rounds to one.
+    let t = 1e-16_f64;
+    let (_, _, s, p) = ql_instruments::duffie_lando_posterior(
+        report.posterior_mean_log_distance_plus,
+        report.posterior_precision_std_beta,
+        2. * report.prior_log_distance_to_default_x0 / (0.25 * 0.25 * 0.5),
+        -0.00625 * t,
+        0.25 * t.sqrt(),
+    );
+    assert_eq!(s, 1.);
+    assert!(p > 0.);
+    assert_close_abs(p / t * 1e4, report.duffie_lando_hazard_rate_bps, 1e-6);
 }
 
 #[test]
@@ -7970,6 +9584,32 @@ fn de_spiegeleer_soft_call_excursion_convertible_values_parisian_window_protecti
             .to_bits()
         );
     }
+    // A zero-coupon floor is just discounted principal, at any signed rate.
+    for rate in [-0.02, -0.0005, 0.] {
+        let floor = evaluate(&Spec {
+            coupon_rate: 0.,
+            risk_free_rate: rate,
+            credit_spread: 0.0005,
+            ..spec
+        })
+        .unwrap()
+        .straight_bond_floor;
+        assert_close_abs(floor, 100. * (-(rate + 0.0005) * 5.).exp(), 1e-13);
+    }
+    // The true image term is exp(796) times a CDF that rounds to zero.
+    let remote = evaluate(&Spec {
+        spot_price: 5.,
+        conversion_ratio: 130. / (5. * 4_f64.exp()),
+        risk_free_rate: 0.25,
+        dividend_yield: 0.,
+        equity_volatility: 0.05,
+        maturity_years: 10.,
+        hard_call_protection_years: 0.,
+        ..spec
+    })
+    .unwrap();
+    assert!((remote.instant_touch_call_probability / 6.871845389143709e-22 - 1.).abs() < 2e-13);
+    assert!((remote.parisian_excursion_call_probability / 3.78819976427051e-22 - 1.).abs() < 2e-13);
     for (spot, tenor) in [(20.0, 2.0), (5.0, 0.50), (5.0, 30.0)] {
         let scenario = Spec {
             spot_price: spot,
@@ -8002,9 +9642,13 @@ fn de_spiegeleer_soft_call_excursion_convertible_values_parisian_window_protecti
             assert!(exponent > 50.0);
             let first = ql_math::norm_cdf((-h + mu * tenor) / sigma_sqrt_active);
             let tail: f64 = ql_math::norm_cdf((-h - mu * tenor) / sigma_sqrt_active);
-            let expected =
-                (first + (exponent + tail.max(1e-300).ln()).exp()).clamp(0.0, 1.0) * decay;
-            assert_eq!(observed, expected);
+            // The shorter five-dollar case has a true probability below
+            // 5e-536. The other cases are regular direct products.
+            let expected = (first + exponent.exp() * tail).clamp(0.0, 1.0) * decay;
+            assert_close_abs(observed, expected, 2e-14);
+            if spot == 5. && tenor == 0.5 {
+                assert_eq!(observed, 0.);
+            }
             assert!((0.0..=1.0).contains(&observed));
             if spot == 20.0 {
                 let clipped = (first + 50.0_f64.exp() * tail).clamp(0.0, 1.0) * decay;
@@ -8359,6 +10003,23 @@ fn barrier_reverse_convertible_decomposition_verifies_in_out_put_parity_and_par_
         report.conversion_ratio * (-spec.risk_free_rate * spec.maturity_years).exp() * put_integral;
     assert!((independent - report.down_and_in_put_value).abs() < 2e-6);
     let mut previous_put = report.down_and_in_put_value;
+    // Positive protection survives between the wall and strike even when
+    // both puts round to the same amount. Integrate the surviving density.
+    for (barrier, protection) in [
+        (99.999, 1.5542979346582018e-14),
+        (99.999999, 1.5541216822416457e-23),
+    ] {
+        let value = evaluate(&Spec {
+            knock_in_barrier_h: barrier,
+            ..spec
+        })
+        .unwrap();
+        assert_close_abs(
+            value.down_and_out_put_protection_value,
+            protection,
+            2e-13 * protection,
+        );
+    }
     for barrier in [80.0, 90.0, 99.0, 99.999, 100.0] {
         let approaching = evaluate(&Spec {
             knock_in_barrier_h: barrier,
@@ -11133,15 +12794,8 @@ fn leland_endogenous_default_convertible_evaluates_barrier_tax_shield_and_two_bo
     assert!(z < -37.5);
     assert_eq!(ql_math::norm_cdf(z), 0.0);
     assert!(!ratio.powf(power).is_finite());
-    let mills_product = |scale: f64, power: f64, z: f64| {
-        let log_prob = -0.5 * z * z
-            - 0.5 * (2.0 * std::f64::consts::PI).ln()
-            - (-z).ln()
-            - (1.0 + 1.0 / (z * z)).ln();
-        (scale.ln() + power * ratio.ln() + log_prob).exp()
-    };
-    let reflected = mills_product(1.0, power, z);
-    assert!((reflected - 0.003303095356306713).abs() < 1e-13);
+    // High-precision Gaussian tails evaluated before rounding either factor.
+    let reflected = 0.003303095387342623;
     let first = ql_math::norm_cdf((ratio.ln() - mu * tail.maturity_years) / sigma_t);
     let tail_report = coco_value(&tail).expect("nonzero reflected underflow tail");
     assert!((tail_report.risk_neutral_trigger_probability - (first + reflected)).abs() < 1e-14);
@@ -11151,12 +12805,7 @@ fn leland_endogenous_default_convertible_evaluates_barrier_tax_shield_and_two_bo
     let x1 = (tail.spot_price / tail.trigger_barrier_price).ln() / sigma_t + lambda * sigma_t;
     let y1 = ratio.ln() / sigma_t + lambda * sigma_t;
     assert_eq!(ql_math::norm_cdf(y1), 0.0);
-    let stock_reflection = mills_product(
-        tail.trigger_barrier_price * (-tail.dividend_yield * tail.maturity_years).exp(),
-        2.0 * lambda - 1.0,
-        y1,
-    );
-    assert!(stock_reflection > 0.0);
+    let stock_reflection = 0.09462912970277125;
     let discounted_stock = tail_report.effective_conversion_ratio
         * (tail.spot_price
             * (-tail.dividend_yield * tail.maturity_years).exp()
@@ -11530,71 +13179,22 @@ fn stein_mayers_sequential_convertible_financing_verifies_backdoor_equity_and_se
         bond_maturity_years: 5.0,
         recovery_rate: 0.40,
     };
-    let x0 = (credit.initial_asset_value / credit.default_barrier_value).ln();
-    let sigma_0 = credit.asset_volatility * credit.observation_elapsed_years_t0.sqrt();
-    let s2 = sigma_0 * sigma_0;
-    let a2 = credit.accounting_noise_std_a * credit.accounting_noise_std_a;
-    let beta = credit.accounting_noise_std_a * sigma_0 / (a2 + s2).sqrt();
-    let mu = credit.risk_free_rate
-        - credit.asset_payout_rate
-        - 0.5 * credit.asset_volatility * credit.asset_volatility;
-    let plus = beta
-        * beta
-        * (credit.noisy_reported_log_distance_y / a2
-            + (x0 + mu * credit.observation_elapsed_years_t0) / s2);
-    let minus = beta
-        * beta
-        * (credit.noisy_reported_log_distance_y / a2
-            + (-x0 + mu * credit.observation_elapsed_years_t0) / s2);
-    let z_plus = plus / beta;
-    let z_minus = minus / beta;
-    let exponent =
-        -2.0 * x0 * credit.noisy_reported_log_distance_y / a2 - 2.0 * x0 * x0 / s2 * a2 / (a2 + s2);
-    let w_plus = ql_math::norm_cdf(z_plus);
-    let w_minus = exponent.exp() * ql_math::norm_cdf(z_minus);
-    let m_plus = plus * w_plus + beta * ql_math::norm_pdf(z_plus);
-    let m_minus =
-        exponent.exp() * (minus * ql_math::norm_cdf(z_minus) + beta * ql_math::norm_pdf(z_minus));
-    assert!(w_plus > 0.0 && w_minus >= w_plus && m_minus >= m_plus);
-    assert!(
-        (credit.asset_volatility * credit.asset_volatility * x0
-            / ((2.0 * std::f64::consts::PI).sqrt() * s2 * beta)
-            * (-0.5 * z_plus * z_plus).exp()
-            / 1e-300)
-            .is_finite()
-    );
-    let mills = |z: f64| {
-        if z >= -6.0 {
-            ql_math::norm_cdf(z) / ql_math::norm_pdf(z).max(f64::MIN_POSITIVE)
-        } else {
-            let t = -z;
-            1.0 / (t + 1.0 / (t + 2.0 / (t + 3.0 / (t + 4.0 / (t + 5.0 / t)))))
-        }
-    };
-    let rp = mills(z_plus);
-    let rm = mills(z_minus);
-    let expected_hazard =
-        credit.asset_volatility * credit.asset_volatility * x0 / (s2 * beta * (rp - rm));
-    let expected_distance = (plus * rp - minus * rm) / (rp - rm);
     let tail = credit_value(&credit).unwrap();
-    assert_eq!(
-        tail.duffie_lando_hazard_rate_bps.to_bits(),
-        (10_000.0 * expected_hazard).to_bits()
-    );
-    assert_eq!(
-        tail.conditional_expected_distance_to_default.to_bits(),
-        expected_distance.to_bits()
-    );
     // Independent 80-digit, 200-term continued-fraction posterior references.
-    assert!((tail.duffie_lando_hazard_rate_bps / 2_090_394.656_473_254 - 1.0).abs() < 1e-5);
+    assert!((tail.duffie_lando_hazard_rate_bps / 2_090_394.656_473_254 - 1.0).abs() < 1e-12);
     assert!(
         (tail.conditional_expected_distance_to_default / 0.023_991_504_955_888_43 - 1.0).abs()
-            < 1e-4
+            < 1e-12
     );
     assert!(tail.conditional_expected_distance_to_default > 0.0);
     assert!(tail.duffie_lando_hazard_rate_bps < 3_000_000.0);
-    assert_eq!(tail.survival_probability_to_maturity, 0.0);
-    assert_eq!(tail.risky_zero_coupon_bond_price, (-0.15_f64).exp() * 0.40);
+    let survival = 0.030_260_960_384_398_23;
+    assert_close_abs(tail.survival_probability_to_maturity, survival, 1e-14);
+    assert_close_abs(
+        tail.risky_zero_coupon_bond_price,
+        (-0.15_f64).exp() * (0.40 + 0.60 * survival),
+        1e-14,
+    );
     assert_eq!(tail, credit_value(&credit).unwrap());
 }
 
@@ -13434,7 +15034,7 @@ fn convertible_credit_equity_cross_gamma_and_shadow_delta_verifies_clairaut_hess
             s.conversion_ratio * s.spot_price * (-s.dividend_yield * s.maturity_years).exp();
         let d2 = ((forward / b).ln() - 0.5 * vol * vol) / vol;
         let convexity = bss * ql_math::norm_cdf(-d2) + bs * bs / b * ql_math::norm_pdf(d2) / vol;
-        assert_close_abs(r.pure_credit_spread_convexity, convexity, 2e-5);
+        assert_close_abs(r.pure_credit_spread_convexity, convexity, 5e-10);
         assert_close_abs(r.convertible_fair_value, independent_value(&s), 1e-10);
         if x == 0.0 {
             assert_close_abs(r.risky_straight_bond_floor, 120.0, 1e-12);
@@ -15425,6 +17025,23 @@ fn de_spiegeleer_net_share_settled_convertible_and_eps_dilution_and_hardening() 
         ..spec
     })
     .unwrap();
+    // At the money the narrow call is par * sigma * sqrt(T/(2 pi)).
+    let narrow = evaluate(&Spec {
+        spot_price: 50.,
+        maturity_years: 1.,
+        equity_volatility: 1e-16,
+        risk_free_rate: 0.,
+        dividend_yield: 0.,
+        credit_spread: 1e-18,
+        ..spec
+    })
+    .unwrap();
+    assert_close_abs(
+        narrow.physical_settlement_call_option_value,
+        1e-13 / std::f64::consts::TAU.sqrt(),
+        1e-28,
+    );
+    assert_close_abs(narrow.net_share_cash_par_credit_haircut, 5e-16, 1e-29);
     assert_eq!(riskless.net_share_cash_par_credit_haircut, 0.0);
     assert_eq!(
         riskless.net_share_settled_equity_delta,
@@ -15478,6 +17095,23 @@ fn de_spiegeleer_net_share_settled_convertible_and_eps_dilution_and_hardening() 
     );
     assert_eq!(capped.net_share_settled_equity_delta, 0.0);
 
+    // The haircut stays strictly above the entire call on this interval.
+    let capped_at = |spot_price| {
+        evaluate(&Spec {
+            spot_price,
+            equity_volatility: 0.01,
+            maturity_years: 1.,
+            credit_spread: 1.,
+            ..spec
+        })
+        .unwrap()
+    };
+    let delta = (capped_at(60.01).net_share_settled_convertible_value
+        - capped_at(59.99).net_share_settled_convertible_value)
+        / 0.02;
+    assert_eq!(delta, 0.);
+    assert_eq!(capped_at(60.).net_share_settled_equity_delta, delta);
+
     for frequency in [1, 2, 4, 12] {
         for maturity in [1e-13, 1e-12, 1e-12_f64.next_up(), 0.25, 0.70, 3.25] {
             let s = Spec {
@@ -15507,6 +17141,17 @@ fn de_spiegeleer_net_share_settled_convertible_and_eps_dilution_and_hardening() 
             assert_eq!(r.risky_straight_bond_floor.to_bits(), expected.to_bits());
         }
     }
+    let long = evaluate(&Spec {
+        maturity_years: 100_000_000.25,
+        dividend_yield: 0.,
+        risk_free_rate: 0.,
+        credit_spread: 0.,
+        equity_volatility: 1e-5,
+        ..spec
+    })
+    .unwrap();
+    // Includes a full coupon on the first quarter-year stub.
+    assert_eq!(long.risky_straight_bond_floor, 1000. + 200_000_001. * 15.);
     let zero_coupon = evaluate(&Spec {
         annual_coupon_rate: 0.0,
         ..spec
@@ -15519,7 +17164,7 @@ fn de_spiegeleer_net_share_settled_convertible_and_eps_dilution_and_hardening() 
     })
     .unwrap();
     assert!(negative_rate.risky_straight_bond_floor > 1000.0);
-    // Zero tail probability must be handled before multiplying an overflowing exponential.
+    // The inverse-spot integrand remains material after the CDF rounds to zero.
     let wide_vol = Spec {
         equity_volatility: 40.0,
         maturity_years: 1.0,
@@ -15529,9 +17174,10 @@ fn de_spiegeleer_net_share_settled_convertible_and_eps_dilution_and_hardening() 
     assert!((wide_vol.equity_volatility.powi(2)).exp().is_infinite());
     let wide_d1 = ((60.0_f64 / 50.0).ln() + 0.02 + 0.5 * 1600.0) / 40.0;
     assert_eq!(ql_math::norm_cdf(wide_d1 - 80.0), 0.0);
-    assert_eq!(
-        wide.expected_risk_neutral_net_shares_delivered,
-        20.0 * ql_math::norm_cdf(wide_d1 - 40.0)
+    // High-precision integration of 20 * (1 - 50 / S_T) above the strike.
+    assert!(
+        (wide.expected_risk_neutral_net_shares_delivered / 4.059169153590956e-88 - 1.).abs()
+            < 1e-12
     );
     let log_spec = Spec {
         par_principal: 1.0,
@@ -16688,6 +18334,17 @@ fn de_spiegeleer_warrant_bond_vs_convertible_decomposition_and_hardening() {
             reference.to_bits()
         );
     }
+    let long = evaluate(&Spec {
+        maturity_years_t: 100_000_000.25,
+        dividend_yield_q: 0.,
+        risk_free_rate_r: 0.,
+        credit_spread_s: 1e-8,
+        equity_volatility_sigma_s: 1e-5,
+        ..spec
+    })
+    .unwrap();
+    // 50-digit geometric sum of 200,000,001 coupons plus redemption.
+    assert_close_abs(long.risky_straight_bond_floor, 63_212_092.854_739_51, 3e-8);
     let huge_shares = evaluate(&Spec {
         conversion_ratio_shares: 1e308,
         existing_shares_per_bond_n0: 1e308,
@@ -17884,6 +19541,21 @@ fn myers_korkeamaki_convertible_overhang_and_cpdi_tax_shield_and_indenture_harde
         |v| evaluate(&from_fields(v)),
         &expect_err,
     );
+    for (asset, face) in [(1e20, 1.), (1e200, 1e-200)] {
+        let v = evaluate(&Spec {
+            firm_asset_value: asset,
+            debt_face_value: face,
+            growth_option_investment_cost: 0.25 * asset,
+            growth_option_asset_value_add: 0.4 * asset,
+            ..spec
+        })
+        .unwrap();
+        let discounted = (1. + spec.annual_coupon_rate * spec.maturity_years)
+            * (-spec.risk_free_rate * spec.maturity_years).exp();
+        tol.rel(v.baseline_straight_debt_value / face, discounted);
+        assert_eq!(v.straight_debt_overhang_wealth_transfer, 0.);
+        tol.rel(v.ifrs_bifurcated_tax_shield_pv / face, discounted * shield);
+    }
     assert_err_mutations!(evaluate, &expect_err, spec: Spec [
         { risk_free_rate: -0.05, comparable_credit_spread: 0.05 },
         { risk_free_rate: -0.05, comparable_credit_spread: 0.04 },
@@ -17897,10 +19569,6 @@ fn myers_korkeamaki_convertible_overhang_and_cpdi_tax_shield_and_indenture_harde
         {
             debt_face_value: f64::MIN_POSITIVE, annual_coupon_rate: 0.0, maturity_years: 0.25,
             risk_free_rate: 0.0; ..minimum_asset
-        },
-        {
-            firm_asset_value: 1e200, debt_face_value: 1e-200,
-            growth_option_investment_cost: 2.5e199, growth_option_asset_value_add: 4e199,
         },
     ]);
 
@@ -19653,6 +21321,43 @@ fn de_spiegeleer_callable_asset_swap_ascot_repo_carry_and_cpdi_tf_hardening() {
 }
 
 #[test]
+fn exchange_keeps_senior_and_junior_claims_at_distinct_cash_scales() {
+    use ql_instruments::{
+        GertnerScharfsteinDistressedConvertibleExchangeSpec as Spec,
+        evaluate_distressed_convertible_exchange_and_uptiering as evaluate,
+    };
+    let spec = Spec {
+        firm_asset_value: 1e20,
+        senior_secured_debt_face: 100.,
+        convertible_debt_face: 250.,
+        maturity_years: 1.,
+        risk_free_rate: 0.03,
+        asset_volatility: 0.1,
+        asset_payout_yield: 0.,
+        initial_conversion_ownership_share: 0.25,
+        exchange_principal_haircut_fraction: 0.5,
+        repriced_conversion_ownership_share: 0.4,
+        holdout_covenant_strip_recovery_penalty: 0.35,
+        bankruptcy_deadweight_cost_fraction: 0.2,
+    };
+    let p = evaluate(&spec).unwrap();
+    let df = (-0.03_f64).exp();
+    assert!((p.pre_exchange_senior_debt_value - 100. * df).abs() < 1e-12);
+    assert!((p.pre_exchange_convertible_straight_floor - 250. * df).abs() < 1e-12);
+    assert!((p.tendering_uptiered_debt_floor - 125. * df).abs() < 1e-12);
+    // A very thin junior slice tends to a discounted asset digital.
+    let p = evaluate(&Spec {
+        firm_asset_value: 110.,
+        convertible_debt_face: 1e-14,
+        ..spec
+    })
+    .unwrap();
+    assert!(
+        (p.pre_exchange_convertible_straight_floor / 1e-14 - 0.859_360_123_106_563_6).abs() < 1e-13
+    );
+}
+
+#[test]
 fn gertner_scharfstein_distressed_convertible_exchange_and_afv_bs_hardening() {
     use ql_instruments::{
         AfvEquityLinkedHazardConvertibleSpec as Afv,
@@ -20063,27 +21768,48 @@ fn de_spiegeleer_sustainability_kpi_step_up_convertible_and_cds_caplet_hardening
     assert_eq!(r, evaluate(&spec).unwrap());
     round_trip(&spec);
     round_trip(&r);
+    // Independent 75-digit derivatives of the full conditional proxy.
     for (rho, adjustment, fair_value, equity_delta, kpi_delta) in [
         (
             0.5,
             -0.7514456257116282,
             124.1626019623672,
-            3.060186382773449,
-            -0.07423886796001089,
+            3.05710661941004,
+            -0.09268588886511782,
         ),
         (
             -0.5,
             0.6423233608208583,
             125.5563709488997,
-            3.15121198527285,
-            -0.1036308560400181,
+            3.148162197868396,
+            -0.07567833393574583,
         ),
     ] {
-        let v = evaluate(&Spec {
+        let s = Spec {
             equity_kpi_correlation: rho,
             ..spec
-        })
-        .unwrap();
+        };
+        let v = evaluate(&s).unwrap();
+        let pv = |x: Spec| evaluate(&x).unwrap().slcb_theoretical_fair_value;
+        assert_central_fd_1d(
+            v.slcb_equity_delta,
+            s.spot_price,
+            1e-4,
+            1e-8,
+            |spot_price| pv(Spec { spot_price, ..s }),
+        );
+        assert_central_fd_1d(
+            v.slcb_kpi_sensitivity_delta,
+            s.current_kpi_index,
+            1e-4,
+            1e-8,
+            |current_kpi_index| {
+                pv(Spec {
+                    current_kpi_index,
+                    ..s
+                })
+            },
+        );
         tol.rel(v.correlation_valuation_adjustment, adjustment);
         tol.rel(v.slcb_theoretical_fair_value, fair_value);
         tol.rel(v.slcb_equity_delta, equity_delta);
@@ -20262,10 +21988,30 @@ fn de_spiegeleer_sustainability_kpi_step_up_convertible_and_cds_caplet_hardening
         { risk_free_rate: -0.05, credit_spread: 0.0 },
         { kpi_miss_step_up_coupon_rate: 0.0, kpi_miss_bonus_conversion_ratio: 0.0 },
     ]);
+    // At maximal face the option is worthless. The coupon leg and
+    // greenium remain representable even when face times annuity overflows.
+    let large = evaluate(&Spec {
+        face_value: f64::MAX,
+        ..spec
+    })
+    .unwrap();
+    let annuity = -(-0.25_f64).exp_m1() / 0.05;
+    let step = r.step_up_coupon_present_value / spec.face_value;
+    tol.rel(
+        large.slcb_theoretical_fair_value / f64::MAX,
+        r.base_risky_straight_bond_floor / spec.face_value + step,
+    );
+    tol.rel(
+        large.implied_issuer_greenium_spread_bps,
+        1e4 * step / annuity,
+    );
+    assert_err_mutations!(evaluate, &expect_err, spec: Spec [
+        {face_value:f64::MAX,base_coupon_rate:0.5},
+    ]);
     assert_invalid_field_cases_with(
         fields,
         &[
-            (0, &[f64::MIN_POSITIVE / 2.0, f64::MAX]),
+            (0, &[f64::MIN_POSITIVE / 2.0]),
             (5, &[f64::MAX]),
             (6, &[f64::MIN_POSITIVE]),
         ],
@@ -27049,14 +28795,19 @@ fn net_share_instrument_x_values_eps_shield_and_credit_numerical_contracts() {
         bond_maturity_years: 5.0,
         recovery_rate: 0.40,
     };
-    for y in [0.0, 0.5, 3.0] {
+    // Independent 60-digit quadrature over the surviving log-distance density.
+    for (y, survival) in [
+        (0.0, 0.285_475_682_811_632_9),
+        (0.5, 0.501298935812916),
+        (3.0, 0.9891203340200911),
+    ] {
         let s = Credit {
             noisy_reported_log_distance_y: y,
             ..credit
         };
         let result = credit_value(&s).unwrap();
-        let hazard = result.duffie_lando_hazard_rate_bps / 10_000.0;
-        let lgd_probability = (1.0 - s.recovery_rate) * -(-hazard * s.bond_maturity_years).exp_m1();
+        assert_close_abs(result.survival_probability_to_maturity, survival, 5e-14);
+        let lgd_probability = (1.0 - s.recovery_rate) * (1. - survival);
         let spread = -(-lgd_probability).ln_1p() * 10_000.0 / s.bond_maturity_years;
         assert!((result.implied_credit_spread_bps / spread - 1.0).abs() < 1e-12);
         assert_normal_positive(&[
@@ -27067,18 +28818,25 @@ fn net_share_instrument_x_values_eps_shield_and_credit_numerical_contracts() {
             result.risky_zero_coupon_bond_price,
         ]);
     }
-    let tiny = credit_value(&Credit {
-        noisy_reported_log_distance_y: 3.0,
+    let remote = Credit {
+        noisy_reported_log_distance_y: 3.,
         accounting_noise_std_a: 0.02,
         ..credit
+    };
+    let long = credit_value(&remote).unwrap();
+    assert_close_abs(
+        long.survival_probability_to_maturity,
+        0.9999998070950012,
+        1e-14,
+    );
+    assert_close_abs(long.implied_credit_spread_bps, 0.0002314860119930683, 1e-14);
+    let tiny = credit_value(&Credit {
+        bond_maturity_years: 0.1,
+        ..remote
     })
     .unwrap();
-    assert_eq!(tiny.survival_probability_to_maturity, 1.0);
-    assert!(tiny.implied_credit_spread_bps > 0.0);
-    assert!(
-        (tiny.implied_credit_spread_bps / (tiny.duffie_lando_hazard_rate_bps * 0.6) - 1.0).abs()
-            < 1e-12
-    );
+    assert_eq!(tiny.survival_probability_to_maturity, 1.);
+    assert!((tiny.implied_credit_spread_bps / 5.717773095742246e-285 - 1.).abs() < 3e-12);
 }
 
 #[test]
@@ -27857,6 +29615,52 @@ fn step_up_dividend_pass_through_coupon_protection_and_strict_output_guards() {
         extreme_net.if_converted_incremental_diluted_shares,
         extreme_net.treasury_stock_method_incremental_diluted_shares
     );
+}
+
+#[test]
+fn conversion_gates_retain_reflected_probability_at_large_drift() {
+    use ql_instruments::{
+        KorkeamakiContingentConversionGateConvertibleSpec as Gate,
+        NelkenContingentConversionThresholdSpec as Trigger,
+        evaluate_contingent_conversion_upside_threshold_convertible as trigger,
+        evaluate_korkeamaki_contingent_conversion_gate_convertible as gate,
+    };
+    // Place the log barrier at the terminal mean. The direct terminal
+    // probability is 1/2. Evaluate both image terms independently at 75 digits.
+    let p = gate(&Gate {
+        par_value: 100.,
+        conversion_ratio: 1.,
+        spot_price: 150. * (-0.2498_f64).exp(),
+        contingent_conversion_trigger_multiplier: 1.5,
+        coupon_rate: 0.,
+        maturity_years: 1.,
+        risk_free_rate: 0.25,
+        credit_spread: 0.01,
+        dividend_yield: 0.,
+        equity_volatility: 0.02,
+        base_shares_outstanding: 10.,
+        annual_net_income: 10.,
+        corporate_tax_rate: 0.2,
+    })
+    .unwrap();
+    assert!((p.risk_neutral_gate_activation_probability - 0.515_944_995_979_897_7).abs() < 2e-14);
+    assert!((p.contingent_up_and_in_conversion_option_value - 20.169_607_154_584_2).abs() < 2e-12);
+    let p = trigger(&Trigger {
+        par_principal: 100.,
+        annual_coupon_rate: 0.,
+        maturity_years: 4.,
+        conversion_ratio: 1.,
+        spot_price: 150. * (-0.9992_f64).exp(),
+        contingent_conversion_trigger_ratio: 1.5,
+        path_knock_in_retention_weight: 0.4,
+        risk_free_rate: 0.25,
+        dividend_yield: 0.,
+        credit_spread: 0.01,
+        equity_volatility: 0.02,
+    })
+    .unwrap();
+    assert!((p.first_passage_trigger_probability - 0.507_982_038_422_378_1).abs() < 2e-14);
+    assert!((p.pre_trigger_eps_exclusion_probability - 0.492_017_961_577_621_9).abs() < 2e-14);
 }
 
 #[test]
@@ -30630,10 +32434,14 @@ fn mayers_real_option_financing_serializable_legs_and_stable_convertible_numeric
     };
     let check_soft = |s: &Soft| {
         let r = soft(s).unwrap();
-        let y = (s.risk_free_rate + s.credit_spread).max(1e-6);
+        let y = s.risk_free_rate + s.credit_spread;
         let t = s.maturity_years;
         // Hyperbolic annuity avoids subtraction of nearly equal discounts.
-        let annuity = 2.0 * (-0.5 * y * t).exp() * (0.5 * y * t).sinh() / y;
+        let annuity = if y == 0. {
+            t
+        } else {
+            2.0 * (-0.5 * y * t).exp() * (0.5 * y * t).sinh() / y
+        };
         let floor = s.par_value * (s.coupon_rate * annuity + (-y * t).exp());
         tol.rel(r.straight_bond_floor, floor);
         tol.rel(r.conversion_price, s.par_value / s.conversion_ratio);
@@ -33642,4 +35450,793 @@ fn resolved_coupon_leg_excludes_settled_coupons_and_simd_matches_scalar() {
     assert_eq!(matured.fixed_leg.npv_fixed_leg_simd(&d_end), 0.0);
     assert_eq!(matured.floating_leg.npv_floating_leg(&d_end, &f_end), 0.0);
     assert_eq!(matured.npv(&d_end, &f_end), 0.0);
+}
+
+#[test]
+fn asian_moment_matching_has_no_variance_floor_or_false_atm_time_value() {
+    use ql_instruments::{
+        AsianOptionValuationSpec as Spec,
+        evaluate_kemna_vorst_geometric_and_turnbull_wakeman_arithmetic_asian_option as evaluate,
+    };
+    let spec = Spec {
+        spot: 100.,
+        strike: 100.,
+        expiry_time_years: 1.,
+        averaging_observations_count: 2,
+        risk_free_rate: 0.,
+        dividend_yield: 0.,
+        volatility: 0.25,
+    };
+    for (volatility, expiry_time_years) in [(1e-12, 1.), (1e-200, 1.), (0.25, 1e-36)] {
+        let r = evaluate(&Spec {
+            volatility,
+            expiry_time_years,
+            ..spec
+        })
+        .unwrap();
+        // Var((W_{T/2}+W_T)/2)=5T/8. All prices are first-order here.
+        let sd = volatility * (5_f64 / 8.).sqrt();
+        let vanilla = 100. * volatility * (expiry_time_years / std::f64::consts::TAU).sqrt();
+        let asian = vanilla * (5_f64 / 8.).sqrt();
+        for (price, expected) in [
+            (r.turnbull_wakeman_effective_volatility, sd),
+            (r.turnbull_wakeman_arithmetic_call_price, asian),
+            (r.turnbull_wakeman_arithmetic_put_price, asian),
+            (r.kemna_vorst_geometric_call_price, asian),
+            (r.kemna_vorst_geometric_put_price, asian),
+            (r.vanilla_european_call_price, vanilla),
+        ] {
+            assert!(
+                (price / expected - 1.).abs() < 1e-11,
+                "{price:e} vs {expected:e}"
+            );
+        }
+    }
+    for (n, carry) in [(2, -0.05), (11, 0.18), (55, 0.04)] {
+        let r = evaluate(&Spec {
+            averaging_observations_count: n,
+            risk_free_rate: carry,
+            ..spec
+        })
+        .unwrap();
+        let mut first = 0.;
+        let mut second = 0.;
+        for i in 1..=n {
+            first += (carry * (i as f64 / n as f64)).exp();
+            for j in 1..=n {
+                second += ((carry * (i + j) as f64 + spec.volatility.powi(2) * i.min(j) as f64)
+                    / n as f64)
+                    .exp();
+            }
+        }
+        let m1 = first / n as f64;
+        let m2 = second / (n * n) as f64;
+        assert!((r.arithmetic_average_first_moment_ratio - m1).abs() < 2e-14);
+        assert!((r.arithmetic_average_second_moment_ratio - m2).abs() < 2e-14);
+        assert!(
+            (r.turnbull_wakeman_effective_volatility - (m2 / m1.powi(2)).ln().sqrt()).abs() < 2e-13
+        );
+    }
+}
+
+#[test]
+fn barrier_low_volatility_reflection_and_expiry_rebate_are_finite() {
+    use ql_instruments::{
+        SingleBarrierOptionSpec as Spec,
+        evaluate_rubinstein_reiner_barrier_option_and_hitting_probability as evaluate,
+    };
+    // QuantLib testLowVolatilityLargeCarry (#2969), independently checked
+    // by integrating a continuous Brownian bridge against the terminal law.
+    let spec = Spec {
+        spot_price: 40.809474692328266,
+        strike_price: 100.,
+        barrier_level: 26.788905850262115,
+        expiry_time_years: 747. / 365.,
+        risk_free_rate: 0.04943364523655579,
+        dividend_or_borrow_yield: 0.27314598534530515,
+        volatility: 0.01,
+        cash_rebate_at_expiry: 2.,
+        is_call: false,
+    };
+    let quiet = evaluate(&Spec {
+        volatility: 1e-310,
+        strike_price: spec.spot_price,
+        dividend_or_borrow_yield: spec.risk_free_rate,
+        ..spec
+    })
+    .unwrap();
+    assert_eq!(quiet.risk_neutral_barrier_touch_probability, 0.);
+    assert_eq!(quiet.no_touch_survival_probability, 1.);
+    assert_eq!(
+        quiet.knock_out_option_price,
+        quiet.vanilla_european_option_price
+    );
+    for (volatility, expected) in [
+        (0.005, 7.613_571_950_450_322e-6),
+        (0.010, 0.303_971_851_875_681_1),
+        (0.016, 3.254_974_006_272_787),
+    ] {
+        let r = evaluate(&Spec { volatility, ..spec }).unwrap();
+        assert!((r.knock_out_option_price - expected).abs() < 1e-11, "{r:?}");
+        let cash = 2. * (-spec.risk_free_rate * spec.expiry_time_years).exp();
+        assert!(
+            (r.knock_out_with_rebate_price
+                - expected
+                - cash * r.risk_neutral_barrier_touch_probability)
+                .abs()
+                < 1e-11
+        );
+    }
+}
+
+#[test]
+fn barrier_report_is_homogeneous_and_respects_the_terminal_payoff_support() {
+    use ql_instruments::{
+        SingleBarrierOptionSpec as Spec,
+        evaluate_rubinstein_reiner_barrier_option_and_hitting_probability as evaluate,
+    };
+    let spec = Spec {
+        spot_price: 100.,
+        strike_price: 100.,
+        barrier_level: 110.,
+        expiry_time_years: 1.,
+        risk_free_rate: 0.03,
+        dividend_or_borrow_yield: 0.02,
+        volatility: 0.18,
+        cash_rebate_at_expiry: 0.,
+        is_call: true,
+    };
+    // Independent integration of the conditional no-hit probability.
+    for (is_call, h, expected) in [
+        (true, 110., 0.155_064_635_903_746_28),
+        (true, 85., 7.236_807_440_036_768),
+        (false, 110., 5.279_402_614_871_153),
+        (false, 85., 0.917_128_028_009_531_5),
+    ] {
+        let mark = |scale| {
+            evaluate(&Spec {
+                spot_price: 100. * scale,
+                strike_price: 100. * scale,
+                barrier_level: h * scale,
+                is_call,
+                ..spec
+            })
+            .unwrap()
+        };
+        let base = mark(1.);
+        assert!((base.knock_out_option_price - expected).abs() < 2e-13);
+        for scale in [1e-200, 1e200] {
+            let r = mark(scale);
+            assert!((r.knock_out_option_price / scale - base.knock_out_option_price).abs() < 1e-11);
+            assert!((r.knock_in_option_price / scale - base.knock_in_option_price).abs() < 1e-11);
+        }
+        if is_call == (h > 100.) {
+            let at = evaluate(&Spec {
+                strike_price: h,
+                barrier_level: h,
+                is_call,
+                ..spec
+            })
+            .unwrap();
+            assert_eq!(at.knock_out_option_price, 0.);
+            assert_eq!(at.knock_in_option_price, at.vanilla_european_option_price);
+        }
+    }
+}
+
+#[test]
+fn fd_barrier_and_european_prices_scale_together_and_hit_only_at_the_level() {
+    use ql_instruments::{BarrierType::*, Fd1dBlackScholesEngine as Engine, OptionType};
+    let engine = Engine::new(140, 90);
+    let run = |x: f64| {
+        let (s, k, h) = (100. * x, 90. * x, 120. * x);
+        let c = engine.price(s, k, 1., 0.2, 0.02, 0., OptionType::Call);
+        let ko = engine.price_barrier(s, k, h, 1., 0.2, 0.02, OptionType::Call, UpAndOut);
+        [c / x, ko / x]
+    };
+    let base = run(1.);
+    for scale in [1e-200, 1e-15, 1e-10, 1e200] {
+        let value = run(scale);
+        for i in 0..2 {
+            assert!(
+                (base[i] - value[i]).abs() < 1e-9,
+                "{value:?} vs {base:?} at {scale:e}"
+            );
+        }
+    }
+    let expire = |s| engine.price_barrier(s, 90., 100., 0., 0.2, 0.02, OptionType::Call, UpAndOut);
+    assert_eq!(expire(100.), 0.);
+    assert_eq!(expire(100_f64.next_down()), 100_f64.next_down() - 90.);
+}
+
+#[test]
+fn shifted_caplet_tails_keep_cash_after_the_unit_density_disappears() {
+    use ql_instruments::{
+        BlackBachelierShiftedLognormalCapletSpec as Spec,
+        evaluate_black_bachelier_shifted_lognormal_caplet_equivalence as evaluate,
+    };
+    let spec = Spec {
+        is_caplet: true,
+        forward_rate: 0.025 * (-0.38_f64).exp(),
+        strike_rate: 0.025,
+        displacement_shift: 0.,
+        shifted_lognormal_volatility: 0.01,
+        option_expiry_years: 1.,
+        accrual_year_fraction: 2.,
+        payment_discount_factor: 1.,
+        notional: 1e9,
+    };
+    // Direct formulas evaluated at 100 decimal digits.
+    let r = evaluate(&spec).unwrap();
+    for (x, y) in [
+        (r.shifted_black_caplet_price, 3.135_273_799_59e-312),
+        (r.bachelier_normal_caplet_price, 4.796_020_87e-316),
+        (r.bachelier_normal_vega_per_bp, 3.397_596_266_46e-313),
+    ] {
+        assert!((x / y - 1.).abs() < 2e-8, "{x:e} vs {y:e}");
+    }
+    let floor = evaluate(&Spec {
+        is_caplet: false,
+        forward_rate: spec.strike_rate,
+        strike_rate: spec.forward_rate,
+        ..spec
+    })
+    .unwrap();
+    assert_eq!(
+        floor.shifted_black_caplet_price,
+        r.shifted_black_caplet_price
+    );
+    assert!(
+        (floor.bachelier_normal_caplet_price / r.bachelier_normal_caplet_price - 1.).abs() < 2e-8
+    );
+}
+
+#[test]
+fn time_based_frn_cap_floor_and_projected_stub_use_exact_limits() {
+    use ql_curves::FlatForwardCurve;
+    use ql_instruments::{
+        FloatingRateBondSpec, FloatingRateNotePeriodSpec as Period,
+        FloatingRateNoteValuationSpec as Note,
+        evaluate_floating_rate_note_discount_margin_and_cap_floor_risk as evaluate,
+    };
+    use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Frequency};
+    use std::sync::Arc;
+    let d = |m, k| Date::from_ymd(2024, m, k).unwrap();
+    let period = Period {
+        start_time: 0.,
+        end_time: 1.,
+        quoted_margin_bps: 0.,
+        reference_rate_leverage: 1.,
+        fixed_offset_rate: 0.,
+        cap_rate: Some(0.),
+        floor_rate: Some(0.),
+    };
+    let spec = Note {
+        face_value: 1e8,
+        market_dirty_price: 1e8,
+        forward_rate_normal_volatility: 1e-14,
+        rate_bump_bps: 1.,
+        periods: vec![
+            period,
+            Period {
+                start_time: 1.,
+                end_time: 2.,
+                ..period
+            },
+        ],
+    };
+    let r = evaluate(&FlatForwardCurve::new(d(1, 2), 0.), &spec).unwrap();
+    let expected = 1e-6 / std::f64::consts::TAU.sqrt();
+    assert!((r.embedded_cap_value / expected - 1.).abs() < 1e-14);
+    assert_eq!(r.embedded_floor_value, r.embedded_cap_value);
+    assert_eq!(r.capped_floored_frn_dirty_price, spec.face_value);
+    let bond = FloatingRateBondSpec {
+        effective_date: d(1, 2),
+        maturity_date: d(9, 2),
+        notional: 100.,
+        gearing: 1.,
+        spread: 1.,
+        cap: None,
+        floor: None,
+        frequency: Frequency::Semiannual,
+        calendar: Arc::new(BitsetCalendar::weekend_only()),
+        bdc: BusinessDayConvention::Unadjusted,
+        day_counter: DayCounter::ActActIcma {
+            frequency: Frequency::Semiannual,
+        },
+    };
+    let frn = bond.clone().resolve(d(8, 2));
+    let zero = FlatForwardCurve::new(d(8, 2), 0.);
+    assert_eq!(frn.year_fractions, [0.5, 62. / 368.]);
+    assert!((frn.accrued_interest(d(8, 2), &zero) - 100. * 31. / 368.).abs() < 1e-13);
+    let flat = FlatForwardCurve::new(d(1, 30), 1e-20);
+    let collapsed = FloatingRateBondSpec {
+        effective_date: d(1, 30),
+        maturity_date: d(1, 31),
+        day_counter: DayCounter::Thirty360Euro,
+        spread: 0.,
+        ..bond.clone()
+    }
+    .resolve(d(1, 30));
+    assert_eq!(collapsed.dirty_price_from_curves(&flat, &flat, 0.), 100.);
+    let ordinary = FloatingRateBondSpec {
+        effective_date: d(1, 30),
+        maturity_date: d(7, 30),
+        day_counter: DayCounter::Act360,
+        spread: 0.,
+        ..bond
+    }
+    .resolve(d(1, 30));
+    assert!((ordinary.coupon_rate(&flat, 0) / 1e-20 - 1.).abs() < 1e-14);
+}
+
+mod equity_replication_controls {
+    use ql_instruments::*;
+
+    #[test]
+    fn bates_matches_half_moment_inversion_and_preserves_log_spot_phase() {
+        let spec = BatesStochasticVolJumpOptionSpec {
+            is_call: true,
+            spot_price: 103.,
+            strike_price: 110.,
+            expiry_years: 1.5,
+            risk_free_rate: 0.04,
+            dividend_yield: 0.01,
+            initial_variance_v0: 0.04,
+            long_run_variance_theta: 0.04,
+            mean_reversion_kappa: 1.5,
+            vol_of_vol_xi: 0.3,
+            correlation_rho: -0.6,
+            jump_intensity_lambda: 0.25,
+            log_jump_mean_mu_j: -0.1,
+            log_jump_volatility_delta_j: 0.3,
+            quadrature_steps: 256,
+            integration_upper_bound: 200.,
+        };
+        let eval = evaluate_bates_stochastic_vol_jump_diffusion_option;
+        let bates = eval(&spec).unwrap();
+        assert!((bates.pure_heston_option_price - 8.310409444854884).abs() < 1e-10);
+        assert!((bates.bates_svj_option_price - 10.531197004322252).abs() < 1e-10);
+        assert!((bates.bates_char_fn_real_at_unit_freq + 0.0720523904443053).abs() < 1e-13);
+        assert!((bates.bates_char_fn_imag_at_unit_freq + 0.9482382541141776).abs() < 1e-13);
+        let large_jump = BatesStochasticVolJumpOptionSpec {
+            spot_price: 100.,
+            strike_price: 100.,
+            expiry_years: 1.,
+            risk_free_rate: 0.,
+            dividend_yield: 0.,
+            jump_intensity_lambda: 5.,
+            log_jump_mean_mu_j: 0.4,
+            log_jump_volatility_delta_j: 0.6,
+            quadrature_steps: 512,
+            ..spec
+        };
+        let strong = eval(&large_jump).unwrap();
+        assert!((strong.bates_svj_option_price - 72.00276772829078).abs() < 1e-9);
+        let exploded = eval(&BatesStochasticVolJumpOptionSpec {
+            expiry_years: 2.,
+            vol_of_vol_xi: 1.8,
+            correlation_rho: 0.9,
+            jump_intensity_lambda: 0.25,
+            log_jump_mean_mu_j: -0.1,
+            log_jump_volatility_delta_j: 0.3,
+            ..large_jump
+        })
+        .unwrap();
+        assert!((exploded.pure_heston_option_price - 7.100862576601841).abs() < 5e-5);
+        assert!((exploded.bates_svj_option_price - 10.18898429805978).abs() < 5e-5);
+    }
+
+    #[test]
+    fn local_dupire_and_wing_checks_are_independent_of_cash_scale() {
+        let spec = GatheralJacquierSviSliceSpec {
+            raw_a: 0.04,
+            raw_b: 0.2,
+            raw_rho: 0.,
+            raw_m: 0.,
+            raw_sigma: 1e-150,
+            maturity_years_t: 1.,
+            evaluation_log_moneyness_k: 0.,
+        };
+        let tiny = evaluate_gatheral_jacquier_svi_slice_and_jw(&spec).unwrap();
+        assert!(
+            (tiny.second_derivative_w_double_prime_k * spec.raw_sigma - spec.raw_b).abs() < 1e-15
+        );
+        for (b, rho, valid) in [
+            (0.2, 0.1, true),
+            (1.5, 0.6, false),
+            (4. / 3., 0.5, false),
+            (4. / 3., -0.5, true),
+        ] {
+            let raw = evaluate_gatheral_jacquier_svi_slice_and_jw(&GatheralJacquierSviSliceSpec {
+                raw_b: b,
+                raw_rho: rho,
+                raw_sigma: 0.2,
+                ..spec
+            })
+            .unwrap();
+            assert!(raw.durrleman_butterfly_function_g_k > 0.);
+            assert_eq!(raw.is_slice_butterfly_and_lee_valid_at_k, valid);
+            for unit in [1., 1e200, 1e-200] {
+                let dupire = evaluate_dupire_local_volatility_from_svi_and_no_arbitrage(
+                    &DupireLocalVolatilityPointSpec {
+                        spot: unit,
+                        strike: unit,
+                        expiry_time_years: 1.,
+                        risk_free_rate: 0.,
+                        dividend_yield: 0.,
+                        svi_a: spec.raw_a,
+                        svi_b: b,
+                        svi_rho: rho,
+                        svi_m: 0.,
+                        svi_sigma: 0.2,
+                        total_variance_time_derivative_dw_dt: 0.08,
+                    },
+                )
+                .unwrap();
+                assert_eq!(dupire.is_butterfly_and_calendar_arbitrage_free, valid);
+                assert!(
+                    (dupire.dupire_local_variance * raw.durrleman_butterfly_function_g_k - 0.08)
+                        .abs()
+                        < 1e-15
+                );
+                assert!(dupire.log_moneyness_vs_strike_dupire_residual < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn strip_adjustment_retains_the_atm_quadratic_limit() {
+        use ql_ad::{Dual2, Real};
+        type D = Dual2<1>;
+        let strip = [90., 100., 110.].map(|k| VarianceSwapStrikeQuote {
+            strike: D::from_f64(k),
+            put_price: D::from_f64(5.),
+            call_price: D::from_f64(5.),
+        });
+        for f in [100., 100_f64.next_up()] {
+            let x = replicate_variance_and_volatility_swap_strikes(
+                D::variable(f, 0),
+                D::zero(),
+                1.,
+                D::zero(),
+                &strip,
+            )
+            .unwrap()
+            .forward_boundary_adjustment;
+            let r = (f - 100.) / 100.;
+            assert!((x.val() + r * r).abs() < 1e-45);
+            assert!((x.d1[0] + 2. * r / f).abs() < 1e-30);
+            assert!((x.d2[0][0] + 2. / (f * f)).abs() < 1e-18);
+        }
+    }
+
+    #[test]
+    fn power_claim_strip_covers_the_tilted_right_tail() {
+        let power = evaluate_carr_madan_static_option_replication_and_power_option(
+            &StaticPayoffReplicationSpec {
+                spot: 100.,
+                expiry_time_years: 10.,
+                risk_free_rate: 0.,
+                dividend_yield: 0.,
+                volatility: 1.5,
+                power_exponent_p: 4.,
+                strike_grid_points_count: 1024,
+            },
+        )
+        .unwrap();
+        assert!(power.replication_relative_error < 1e-7, "{power:?}");
+        assert!((power.breeden_litzenberger_integrated_density_mass - 1.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn qe_martingale_drift_vanishes_at_zero_correlation_in_both_branches() {
+        for xi in [0.3, 2.] {
+            let spec = AndersenQuadraticExponentialStepSpec {
+                current_variance_v: 0.04,
+                mean_reversion_kappa: 1.,
+                long_run_variance_theta: 0.12,
+                vol_of_vol_xi: xi,
+                step_years_dt: 1.,
+                critical_psi_threshold: 1.5,
+                standard_normal_draw_z_v: 0.,
+                spot_variance_correlation_rho: 0.,
+            };
+            let report = evaluate_andersen_qe_stochastic_variance_step(&spec).unwrap();
+            assert_eq!(report.uses_quadratic_gaussian_branch, xi < 1.);
+            assert_eq!(report.martingale_corrected_drift_k0_star, 0.);
+            // With a nonzero correlation, the moment generating function of
+            // the actual transition must cancel the complete log-stock drift.
+            for rho in [-0.75, 0.6] {
+                let report = evaluate_andersen_qe_stochastic_variance_step(
+                    &AndersenQuadraticExponentialStepSpec {
+                        spot_variance_correlation_rho: rho,
+                        ..spec
+                    },
+                )
+                .unwrap();
+                let a = rho * (1.5 / xi - 0.25 * rho);
+                let b = rho * (-0.5 / xi - 0.25 * rho);
+                let m = report.conditional_mean_m;
+                let psi = report.relative_dispersion_psi;
+                let mgf = if report.uses_quadratic_gaussian_branch {
+                    let variance = m * (1. - (1. - psi * 0.5).sqrt());
+                    let d = 1. - 2. * a * variance;
+                    (a * (m - variance) / d).exp() / d.sqrt()
+                } else {
+                    let mass = 2. / (1. + psi);
+                    1. - mass + mass / (1. - a * m / mass)
+                };
+                assert!(
+                    ((report.martingale_corrected_drift_k0_star + b * spec.current_variance_v)
+                        .exp()
+                        * mgf
+                        - 1.)
+                        .abs()
+                        < 1e-14
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cosine_options_preserve_bounds_on_wide_and_narrow_domains() {
+        for (t, sigma) in [(10., 1.2), (0.02, 0.02)] {
+            let report = evaluate_fang_oosterlee_cos_fourier_cosine_option(
+                &FangOosterleeCosOptionPricingSpec {
+                    is_call: true,
+                    spot_price: 100.,
+                    strike_price: 100.,
+                    expiry_years: t,
+                    risk_free_rate: 0.,
+                    dividend_yield: 0.,
+                    volatility: sigma,
+                    truncation_cumulant_multiple_l: 16.,
+                    cosine_series_terms_n: 512,
+                },
+            )
+            .unwrap();
+            assert!(report.absolute_pricing_error < 1e-10, "{report:?}");
+            assert!(report.put_call_parity_residual < 1e-12);
+        }
+        // Fang and Oosterlee (2008), table 7.
+        let vg = evaluate_variance_gamma_levy_cos_option(&VarianceGammaLevyOptionSpec {
+            is_call: true,
+            spot_price: 100.,
+            strike_price: 90.,
+            expiry_years: 1.,
+            risk_free_rate: 0.1,
+            dividend_yield: 0.,
+            vg_volatility_sigma: 0.12,
+            vg_skew_drift_theta: -0.14,
+            vg_kurtosis_rate_nu: 0.2,
+            cosine_series_terms_n: 256,
+        })
+        .unwrap();
+        assert!(
+            (vg.vg_cos_option_price - 19.099354724).abs() < 2e-8,
+            "{vg:?}"
+        );
+        // Independent conditional Black integration over Gamma(5, 0.01).
+        let narrow = evaluate_variance_gamma_levy_cos_option(&VarianceGammaLevyOptionSpec {
+            is_call: true,
+            spot_price: 100.,
+            strike_price: 100.,
+            expiry_years: 0.05,
+            risk_free_rate: 0.,
+            dividend_yield: 0.,
+            vg_volatility_sigma: 0.05,
+            vg_skew_drift_theta: 0.,
+            vg_kurtosis_rate_nu: 0.01,
+            cosine_series_terms_n: 128,
+        })
+        .unwrap();
+        assert!((narrow.vg_cos_option_price - 0.4350367007).abs() < 3e-9);
+    }
+
+    #[test]
+    fn kou_resolves_many_jumps_and_merton_honors_the_term_budget() {
+        let v = evaluate_kou_double_exponential_jump_diffusion_option(
+            &KouDoubleExponentialJumpOptionSpec {
+                is_call: true,
+                spot_price: 100.,
+                strike_price: 100.,
+                expiry_years: 10.,
+                risk_free_rate: 0.,
+                dividend_yield: 0.,
+                diffusion_volatility: 0.2,
+                jump_intensity_lambda: 10.,
+                upward_jump_probability_p: 0.5,
+                upward_jump_rate_eta1: 2.,
+                downward_jump_rate_eta2: 1.,
+            },
+        )
+        .unwrap();
+        // min(S_T,K) <= sqrt(K S_T), with exact half-moment exp(-12.55).
+        assert!(
+            v.kou_option_price >= 100. * (1. - (-12.55_f64).exp()) && v.kou_option_price <= 100.
+        );
+        assert!((v.kou_option_price - 99.999945007788).abs() < 1e-8);
+        // Initial slope from the conditional one-jump Black value, net
+        // of the no-jump premium and the compensator times spot delta.
+        let tiny = evaluate_kou_double_exponential_jump_diffusion_option(
+            &KouDoubleExponentialJumpOptionSpec {
+                is_call: true,
+                spot_price: 100.,
+                strike_price: 110.,
+                expiry_years: 1.,
+                risk_free_rate: 0.,
+                dividend_yield: 0.,
+                diffusion_volatility: 0.02,
+                jump_intensity_lambda: 1e-16,
+                upward_jump_probability_p: 0.5,
+                upward_jump_rate_eta1: 2.,
+                downward_jump_rate_eta2: 1.,
+            },
+        )
+        .unwrap();
+        assert!((tiny.jump_tail_value_adjustment * 1e16 - 45.47270578123945).abs() < 1e-5);
+        let budget =
+            evaluate_merton_poisson_jump_diffusion_option(&MertonPoissonJumpDiffusionOptionSpec {
+                is_call: true,
+                spot_price: 100.,
+                strike_price: 1.,
+                expiry_years: 10.,
+                risk_free_rate: 0.,
+                dividend_yield: 0.,
+                diffusion_volatility: 0.2,
+                jump_intensity_lambda: 10.,
+                log_jump_mean_mu_j: 0.8,
+                log_jump_volatility_delta_j: 0.8,
+                max_poisson_terms: 80,
+            });
+        assert!(matches!(budget, Err(InstrumentError::Valuation(_))));
+    }
+
+    #[test]
+    fn heston_resolves_origin_and_rejects_an_exploded_damping_moment() {
+        let spec = CarrMadanHestonFourierOptionSpec {
+            spot_price: 100.,
+            strike_price: 100.,
+            expiry_years: 1.,
+            risk_free_rate: 0.,
+            dividend_yield: 0.,
+            initial_variance_v0: 0.04,
+            mean_reversion_kappa: 1.5,
+            long_run_variance_theta: 0.04,
+            vol_of_vol_sigma: 0.3,
+            spot_vol_correlation_rho: -0.6,
+            damping_alpha: 0.5,
+            integration_upper_bound_u: 300.,
+            quadrature_steps: 128,
+        };
+        let report = evaluate_carr_madan_heston_stochastic_vol_fourier_option(&spec).unwrap();
+        // Independent half-moment Fourier integral.
+        assert!(
+            (report.carr_madan_heston_call_price - 7.568790930992748).abs() < 1e-8,
+            "{report:?}"
+        );
+        let repriced = ql_vol::black76_undiscounted(
+            100.,
+            100.,
+            report.heston_equivalent_bsm_implied_vol,
+            1.,
+            true,
+        );
+        assert!((repriced - report.carr_madan_heston_call_price).abs() < 1e-12);
+        let eval = evaluate_carr_madan_heston_stochastic_vol_fourier_option;
+        let high_variance = eval(&CarrMadanHestonFourierOptionSpec {
+            strike_price: 200.,
+            expiry_years: 10.,
+            initial_variance_v0: 0.95,
+            long_run_variance_theta: 0.95,
+            vol_of_vol_sigma: 0.01,
+            spot_vol_correlation_rho: -0.2,
+            damping_alpha: 1.5,
+            ..spec
+        })
+        .unwrap();
+        assert!((high_variance.carr_madan_heston_call_price - 82.836662490547).abs() < 1e-8);
+        // Direct positive-contour integration to the requested cutoff
+        // gives distinct prices. The connector must preserve that dependence.
+        for (alpha, expected) in [(0.5, 50.363204796995326), (1.5, 50.26522852541906)] {
+            let finite = eval(&CarrMadanHestonFourierOptionSpec {
+                strike_price: 50.,
+                mean_reversion_kappa: 0.7,
+                vol_of_vol_sigma: 1.4,
+                spot_vol_correlation_rho: -0.94,
+                damping_alpha: alpha,
+                integration_upper_bound_u: 20.,
+                quadrature_steps: 256,
+                ..spec
+            })
+            .unwrap();
+            assert!((finite.carr_madan_heston_call_price - expected).abs() < 1e-10);
+        }
+        let exploded = evaluate_carr_madan_heston_stochastic_vol_fourier_option(
+            &CarrMadanHestonFourierOptionSpec {
+                expiry_years: 2.,
+                vol_of_vol_sigma: 1.8,
+                spot_vol_correlation_rho: 0.9,
+                damping_alpha: 1.5,
+                ..spec
+            },
+        );
+        assert!(matches!(exploded, Err(InstrumentError::Valuation(_))));
+    }
+
+    #[test]
+    fn sabr_skew_and_bartlett_projection_match_the_actual_smile() {
+        let eval = evaluate_hagan_sabr_implied_volatility_and_bartlett_minimum_variance_delta;
+        for (f, k, beta, alpha) in [
+            (100., 95., 0.5, 0.25),
+            (100., 100., 1., 0.2),
+            (1., 1., 1., 0.2),
+        ] {
+            let spec = SabrSmileAndBartlettDeltaSpec {
+                forward_price: f,
+                strike_price: k,
+                expiry_years: 1.,
+                risk_free_rate: 0.03,
+                alpha,
+                beta,
+                rho: -0.65,
+                nu: 0.8,
+                is_call: true,
+            };
+            let v = eval(&spec).unwrap();
+            let bump = |w: f64| {
+                eval(&SabrSmileAndBartlettDeltaSpec {
+                    forward_price: f + w,
+                    alpha: alpha + w * spec.rho * spec.nu / f.powf(beta),
+                    ..spec
+                })
+                .unwrap()
+                .black_option_price
+            };
+            let smile = |x: f64| {
+                eval(&SabrSmileAndBartlettDeltaSpec {
+                    strike_price: f * x.exp(),
+                    ..spec
+                })
+                .unwrap()
+                .sabr_implied_volatility
+            };
+            let h = f * 1e-5;
+            let delta = (bump(h) - bump(-h)) / (2. * h);
+            let skew = (smile(1e-5) - smile(-1e-5)) / 2e-5;
+            assert!((v.bartlett_minimum_variance_forward_delta - delta).abs() < 5e-8);
+            assert!((v.analytical_atm_log_moneyness_skew - skew).abs() < 5e-8);
+        }
+    }
+
+    #[test]
+    fn model_free_strips_and_power_claims_ignore_the_cash_unit() {
+        for unit in [1., 1e200, 1e-200] {
+            let strip = [(90., 2., 12.), (100., 5., 5.), (110., 11., 1.)].map(|(k, p, c)| {
+                VarianceSwapStrikeQuote {
+                    strike: k * unit,
+                    put_price: p * unit,
+                    call_price: c * unit,
+                }
+            });
+            let value =
+                replicate_variance_and_volatility_swap_strikes(100. * unit, 0., 1., 0., &strip)
+                    .unwrap();
+            assert!((value.fair_variance_strike - 0.016591164166921742).abs() < 1e-16);
+            let power = evaluate_carr_madan_static_option_replication_and_power_option(
+                &StaticPayoffReplicationSpec {
+                    spot: unit,
+                    expiry_time_years: 1.,
+                    risk_free_rate: 0.03,
+                    dividend_yield: 0.01,
+                    volatility: 0.2,
+                    power_exponent_p: 2.,
+                    strike_grid_points_count: 256,
+                },
+            )
+            .unwrap();
+            assert!(power.replication_relative_error < 1e-5);
+        }
+    }
 }

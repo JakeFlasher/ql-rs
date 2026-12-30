@@ -68,6 +68,7 @@ pub fn try_fit_pca(mat: &[Vec<f64>], center: bool) -> Result<PcaDecomposition, D
         }
     }
     let inv_m = 1.0 / m as f64;
+    let mut diagonal = true;
     for i in 0..d {
         mean[i] += origin[i];
         if !mean[i].is_finite() {
@@ -86,11 +87,21 @@ pub fn try_fit_pca(mat: &[Vec<f64>], center: bool) -> Result<PcaDecomposition, D
                     "unrepresentable PCA covariance".into(),
                 ));
             }
+            diagonal &= i == j || cov == 0.0;
             c[(i, j)] = cov;
             c[(j, i)] = cov;
         }
     }
-    let e = SymmetricEigen::new(c);
+    // A diagonal covariance is already decomposed. Rescaling it by the largest
+    // entry inside the eigensolver can erase small independent variances.
+    let e = if diagonal {
+        SymmetricEigen {
+            eigenvalues: c.diagonal(),
+            eigenvectors: DMatrix::identity(d, d),
+        }
+    } else {
+        SymmetricEigen::new(c)
+    };
     if e.eigenvalues
         .iter()
         .chain(e.eigenvectors.iter())
@@ -201,7 +212,7 @@ fn sym_eigen_jacobi<T: ql_ad::Real>(mat: &[Vec<T>], sweeps: usize) -> (Vec<T>, V
         v[i * n + i] = T::one();
     }
     // Jacobi converges quadratically; cap sweeps and stop once the off-diagonal
-    // Frobenius norm reaches machine precision relative to the diagonal.
+    // entries reach roundoff relative to the largest diagonal entry.
     let max_sweeps = sweeps.clamp(2, 64);
     for _ in 0..max_sweeps {
         for p in 0..n {
@@ -237,20 +248,20 @@ fn sym_eigen_jacobi<T: ql_ad::Real>(mat: &[Vec<T>], sweeps: usize) -> (Vec<T>, V
                 }
             }
         }
-        let mut off_norm = 0.0;
-        let mut diag_norm = 0.0;
+        let mut off_norm = 0.0_f64;
+        let mut diag_norm = 0.0_f64;
         let mut active_offdiag_lanes = false;
         for i in 0..n {
-            diag_norm += a[i * n + i].val().abs();
+            diag_norm = diag_norm.max(a[i * n + i].val().abs());
             for j in (i + 1)..n {
-                off_norm += a[i * n + j].val() * a[i * n + j].val();
+                off_norm = off_norm.max(a[i * n + j].val().abs());
                 active_offdiag_lanes |= a[i * n + j].has_nonzero_derivative_lanes();
             }
         }
         // A diagonal matrix needs no rotations even when diagonal derivative
         // lanes are active.  If an off-diagonal jet lane is active, however,
         // keep the deterministic rotations until the sweep cap.
-        if !active_offdiag_lanes && off_norm.sqrt() <= 1e-11 * diag_norm.max(1.0) {
+        if !active_offdiag_lanes && off_norm <= 1e-14 * diag_norm {
             break;
         }
     }
@@ -264,6 +275,94 @@ fn sym_eigen_jacobi<T: ql_ad::Real>(mat: &[Vec<T>], sweeps: usize) -> (Vec<T>, V
         .map(|r| ix.iter().map(|&i| v[r * n + i]).collect())
         .collect();
     (vals, vecs)
+}
+
+// Differential PCA diagonalizes the gradient moment. State projections can remain correlated.
+// Fit all retained coordinates jointly, including their cross-products.
+fn projected_ridge<T: ql_ad::Real>(z: &[T], y: &[T], rank: usize, ridge: T) -> Vec<T> {
+    if rank == 0 {
+        return Vec::new();
+    }
+    let mut gram = vec![vec![T::zero(); rank + 1]; rank];
+    for (row, &target) in z.chunks_exact(rank).zip(y) {
+        for i in 0..rank {
+            gram[i][i] += row[i] * row[i] + ridge;
+            for j in i + 1..rank {
+                gram[i][j] += row[i] * row[j];
+            }
+            gram[i][rank] += row[i] * target;
+        }
+    }
+
+    // Eliminate in the upper triangle. Drop a redundant unregularized column
+    // relative to its own scale, so changing units does not change the rank.
+    let tol = f64::EPSILON * rank as f64;
+    let diagonal: Vec<_> = (0..rank).map(|i| gram[i][i].val()).collect();
+    for i in 0..rank {
+        let (head, tail) = gram.split_at_mut(i + 1);
+        let pivot = &mut head[i];
+        let denom = pivot[i];
+        if denom.val() <= tol * diagonal[i] {
+            pivot[i..].fill(T::zero());
+            continue;
+        }
+        for (j, row) in (i + 1..rank).zip(tail) {
+            let factor = pivot[j] / denom;
+            for k in j..=rank {
+                row[k] -= factor * pivot[k];
+            }
+        }
+        for value in &mut pivot[i + 1..] {
+            *value /= denom;
+        }
+    }
+    let mut beta = vec![T::zero(); rank];
+    for i in (0..rank).rev() {
+        let mut b = gram[i][rank];
+        for j in i + 1..rank {
+            b -= gram[i][j] * beta[j];
+        }
+        beta[i] = b;
+    }
+    beta
+}
+
+fn pricing_rmse<T: ql_ad::Real>(errors: impl ExactSizeIterator<Item = T> + Clone) -> T {
+    let n = errors.len() as f64;
+    let mut peak = 0_f64;
+    let mut sum = T::zero();
+    for r in errors.clone() {
+        peak = peak.max(r.val().abs());
+        sum += r * r;
+    }
+    let mse = sum / T::from_f64(n);
+    if peak == 0. || mse.val().is_normal() || !mse.val().is_finite() {
+        return mse.sqrt();
+    }
+
+    // For subnormal squared errors lift the norm directly. Its curvature
+    // comes only from perturbations perpendicular to the residual vector.
+    let ssq = errors
+        .clone()
+        .map(|r| (r.val() / peak).powi(2))
+        .sum::<f64>();
+    let rms = peak * (ssq / n).sqrt();
+    if rms == 0. {
+        return T::zero();
+    }
+    let linear = errors
+        .clone()
+        .fold(T::zero(), |a, r| a + (r - r.val()) * (r.val() / rms))
+        / n;
+    let mut result = linear + rms;
+    if T::needs_second_order() {
+        let curvature = errors.fold(T::zero(), |a, r| {
+            let transverse = (r - r.val()) - linear * (r.val() / rms);
+            a + transverse * transverse
+        });
+        result += (curvature / (2. * n)) / rms;
+    }
+    result
 }
 
 fn zero_huge_report<T: ql_ad::Real>() -> HugeSavineDifferentialPcaReport<T> {
@@ -334,7 +433,7 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
     let (eval_s, vec_s) = sym_eigen_jacobi(&sx, 8 * d * d);
     let rank = s.retained_rank.min(d);
     let tr = eval_d.iter().copied().fold(T::zero(), |a, x| a + x);
-    let total_d = tr.max_val(T::from_f64(1e-12));
+    let total_d = if tr.val() == 0.0 { T::one() } else { tr };
     let mut diff_sum = T::zero();
     for x in eval_d.iter().take(rank) {
         diff_sum += *x;
@@ -353,9 +452,6 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
     for x in eval_d.iter().skip(rank) {
         diff_mse += *x;
     }
-    let mut standard_mse = T::zero();
-    let mut twin_mse = T::zero();
-    let mut proj_diff_mse = T::zero();
     let mut zd_all = vec![T::zero(); n * rank];
     let mut zs_all = vec![T::zero(); n * rank];
     for i in 0..n {
@@ -370,47 +466,23 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
             zs_all[i * rank + j] = zs;
         }
     }
-    let mut beta_d = vec![T::zero(); rank];
-    let mut beta_s = vec![T::zero(); rank];
-    for j in 0..rank {
-        let mut numd = T::zero();
-        let mut nums = T::zero();
-        let mut den_d = T::zero();
-        let mut den_s = T::zero();
-        for k in 0..n {
-            let zdk = zd_all[k * rank + j];
-            let zsk = zs_all[k * rank + j];
-            numd += zdk * s.payoff_samples[k];
-            nums += zsk * s.payoff_samples[k];
-            den_d += zdk * zdk + s.ridge_regularization;
-            den_s += zsk * zsk + s.ridge_regularization;
-        }
-        beta_d[j] = numd / den_d.max_val(T::from_f64(1e-12));
-        beta_s[j] = nums / den_s.max_val(T::from_f64(1e-12));
-    }
-    for i in 0..n {
-        let mut pd = T::zero();
-        let mut ps = T::zero();
-        for j in 0..rank {
-            pd += zd_all[i * rank + j] * beta_d[j];
-            ps += zs_all[i * rank + j] * beta_s[j];
-        }
+    let projected_rmse = |z: &[T]| {
+        let beta = projected_ridge(z, &s.payoff_samples, rank, s.ridge_regularization);
+        pricing_rmse((0..n).map(|i| {
+            (0..rank).fold(T::zero(), |v, j| v + z[i * rank + j] * beta[j]) - s.payoff_samples[i]
+        }))
+    };
+    let diff_rmse = projected_rmse(&zd_all);
+    let std_rmse = projected_rmse(&zs_all);
+    let twin_rmse = pricing_rmse((0..n).map(|i| {
         let mut twin = T::zero();
         for p in 0..d {
             twin += s.state_samples[i][p]
                 * (s.aad_gradient_samples[i][p] + s.twin_fd_gradient_samples[i][p])
                 * T::from_f64(0.5);
         }
-        let epd = pd - s.payoff_samples[i];
-        let eps = ps - s.payoff_samples[i];
-        let et = twin - s.payoff_samples[i];
-        proj_diff_mse += epd * epd;
-        standard_mse += eps * eps;
-        twin_mse += et * et;
-    }
-    let rmse = |sum: T| (sum / T::from_f64(n as f64)).sqrt();
-    let diff_rmse = rmse(proj_diff_mse);
-    let std_rmse = rmse(standard_mse);
+        twin - s.payoff_samples[i]
+    }));
     HugeSavineDifferentialPcaReport {
         diff_pca_eigenvalues: eval_d,
         standard_pca_eigenvalues: eval_s,
@@ -419,8 +491,13 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
         truncation_gradient_mse_bound: diff_mse,
         diff_pca_projected_pricing_rmse: diff_rmse,
         standard_pca_projected_pricing_rmse: std_rmse,
-        twin_difference_dml_pricing_rmse: rmse(twin_mse),
-        relevance_compression_gain_ratio: std_rmse / diff_rmse.max_val(T::from_f64(1e-12)),
+        twin_difference_dml_pricing_rmse: twin_rmse,
+        // Keep the compatibility denominator only for a perfect fit.
+        relevance_compression_gain_ratio: if diff_rmse.val() == 0. {
+            std_rmse / 1e-12
+        } else {
+            std_rmse / diff_rmse
+        },
     }
 }
 

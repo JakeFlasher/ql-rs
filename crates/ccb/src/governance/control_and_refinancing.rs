@@ -300,18 +300,18 @@ impl ExactValueV11 {
     pub fn new(numerator: i128, denominator: u128) -> Result<Self, CbPricingError> {
         Self::magnitude(numerator < 0, numerator.unsigned_abs(), denominator)
     }
-    pub(super) fn magnitude(negative: bool, n: u128, d: u128) -> Result<Self, CbPricingError> {
+    pub(crate) fn magnitude(negative: bool, n: u128, d: u128) -> Result<Self, CbPricingError> {
         if d == 0 {
             return Err(invalid("zero exact denominator"));
         }
         let g = inst_gcd(n, d);
         let n = n / g;
-        let numerator = if negative && n == (1u128 << 127) {
-            i128::MIN
+        let numerator = if negative {
+            0i128.checked_sub_unsigned(n)
         } else {
-            let n = i128::try_from(n).map_err(|_| v11_numeric())?;
-            if negative { -n } else { n }
-        };
+            i128::try_from(n).ok()
+        }
+        .ok_or_else(v11_numeric)?;
         Ok(Self {
             numerator,
             denominator: d / g,
@@ -341,28 +341,22 @@ impl ExactValueV11 {
         )?;
         Ok(if a_negative { order.reverse() } else { order })
     }
-    fn add_signed(&self, other: &Self, subtract: bool) -> Result<Self, CbPricingError> {
-        let a = Self::new(self.numerator, self.denominator)?;
-        let b = Self::new(other.numerator, other.denominator)?;
-        let g = inst_gcd(a.denominator, b.denominator);
-        let x = v11_mul(a.numerator.unsigned_abs(), b.denominator / g)?;
-        let y = v11_mul(b.numerator.unsigned_abs(), a.denominator / g)?;
-        let sa = a.numerator < 0;
-        let sb = (b.numerator < 0) ^ subtract;
-        let (negative, n) = if sa == sb {
-            (sa, v11_add(x, y)?)
-        } else if x >= y {
-            (sa, x - y)
-        } else {
-            (sb, y - x)
-        };
-        Self::magnitude(negative, n, v11_mul(a.denominator, b.denominator / g)?)
+    fn combine(&self, other: &Self, subtract: bool) -> Result<(bool, ExactRatio), CbPricingError> {
+        let a = ExactRatio::new(self.numerator.unsigned_abs(), self.denominator)?;
+        let b = ExactRatio::new(other.numerator.unsigned_abs(), other.denominator)?;
+        let negative = self.numerator < 0;
+        let (flip, value) = a
+            .net(&b, negative ^ (other.numerator < 0) ^ subtract)
+            .ok_or_else(v11_numeric)?;
+        Ok((negative ^ flip, value))
     }
     pub fn checked_add(&self, other: &Self) -> Result<Self, CbPricingError> {
-        self.add_signed(other, false)
+        let (negative, value) = self.combine(other, false)?;
+        Self::magnitude(negative, value.numerator, value.denominator)
     }
     pub fn checked_sub(&self, other: &Self) -> Result<Self, CbPricingError> {
-        self.add_signed(other, true)
+        let (negative, value) = self.combine(other, true)?;
+        Self::magnitude(negative, value.numerator, value.denominator)
     }
     pub fn checked_mul(&self, other: &Self) -> Result<Self, CbPricingError> {
         let a = ExactRatio::new(self.numerator.unsigned_abs(), self.denominator)?;
@@ -405,17 +399,7 @@ pub(crate) fn v11_gain(b: &ExactValueV11, v: &ExactValueV11) -> Result<ExactRati
     if b.checked_cmp(v)? != std::cmp::Ordering::Greater {
         return Ok(ExactRatio::integer(0));
     }
-    let g = inst_gcd(b.denominator, v.denominator);
-    let x = v11_mul(b.numerator.unsigned_abs(), v.denominator / g)?;
-    let y = v11_mul(v.numerator.unsigned_abs(), b.denominator / g)?;
-    let n = if b.numerator >= 0 && v.numerator < 0 {
-        v11_add(x, y)?
-    } else if b.numerator < 0 {
-        y - x
-    } else {
-        x - y
-    };
-    ExactRatio::new(n, v11_mul(b.denominator, v.denominator / g)?)
+    Ok(b.combine(v, true)?.1)
 }
 
 pub(crate) use crate::__internal_test_hooks::{V11Game, V11Values};
@@ -1034,10 +1018,8 @@ fn joint_validate(cfg: &DualCbEbConfigV11, s: &DualCbEbStateV11) -> Result<(), C
             )?
             || d.remainder_fen > d.principal_fen
             || (!cb
-                && v11_add(
-                    v11_mul(u128::from(d.shares), cfg.eb_exchange_price_fen)?,
-                    d.remainder_fen,
-                )? != d.principal_fen)
+                && (d.principal_fen / cfg.eb_exchange_price_fen != u128::from(d.shares)
+                    || d.principal_fen % cfg.eb_exchange_price_fen != d.remainder_fen))
         {
             return Err(invalid("delivery frozen principal basis mismatch"));
         }
@@ -1106,6 +1088,27 @@ fn joint_validate(cfg: &DualCbEbConfigV11, s: &DualCbEbStateV11) -> Result<(), C
         }
     }
     for d in &s.facilities {
+        let f = &d.offer;
+        let original = cfg
+            .initial
+            .facilities
+            .iter()
+            .map(|d| &d.offer)
+            .chain(&cfg.facilities)
+            .find(|offer| offer.facility_id == f.facility_id)
+            .ok_or_else(|| invalid("unknown joint facility debt"))?;
+        if f.lender != original.lender
+            || f.borrower != original.borrower
+            || f.advance_fen != original.advance_fen
+            || f.repayment_fen != original.repayment_fen
+            || f.funding_at != original.funding_at
+            || f.repayment_at != original.repayment_at
+            || f.collateral_lots != original.collateral_lots
+            || f.max_ltv.checked()? != original.max_ltv.checked()?
+            || s.requested_facilities.contains(&f.facility_id)
+        {
+            return Err(invalid("joint debt differs from its funded facility"));
+        }
         if d.outstanding_fen > 0 {
             if d.outstanding_fen != d.offer.repayment_fen {
                 return Err(invalid("unsupported partial facility liability"));
@@ -1142,7 +1145,13 @@ fn joint_validate(cfg: &DualCbEbConfigV11, s: &DualCbEbStateV11) -> Result<(), C
         }
         inst_unique(f.collateral_lots.iter().map(String::as_str))?;
     }
-    joint_cash(s)?;
+    if s.actor_cash_fen
+        .keys()
+        .ne(cfg.initial.actor_cash_fen.keys())
+        || joint_cash(s)? != joint_cash(&cfg.initial)?
+    {
+        return Err(invalid("joint cash register differs from opening ledger"));
+    }
     Ok(())
 }
 fn joint_contracts(
@@ -1455,7 +1464,7 @@ fn joint_enter(
             .vote_snapshot
             .as_ref()
             .is_some_and(|v| v.record_at == cfg.record_at && v.recusal_at == cfg.recusal_at)
-            && (t == &cfg.record_at || t == &cfg.recusal_at);
+            && t == &cfg.record_at;
         if !recorded && input.last_processed.as_ref().is_none_or(|last| last < t) && t < &node.at {
             return Err(v11_tail("missing vote record/recusal/meeting instant"));
         }
@@ -1467,6 +1476,21 @@ fn joint_enter(
     }
     if input.share_lots.iter().any(|l| l.registered_at > node.at) {
         return Err(invalid("unregistered title must remain a pending delivery"));
+    }
+    for d in &input.pending_deliveries {
+        let contract = match d.kind {
+            JointDeliveryKindV11::CbNewIssue => cb,
+            JointDeliveryKindV11::EbExistingTrust => eb,
+        };
+        let earliest = contract.calendar.advance_business_days(
+            d.elected_at.date,
+            contract.effective_conversion_settlement_lag()?,
+        )?;
+        if d.elected_at > node.at || d.register_at.date < earliest {
+            return Err(invalid(
+                "joint delivery predates election or contractual registration",
+            ));
+        }
     }
     if input.pending_deliveries.iter().any(|d| {
         input
@@ -1981,6 +2005,7 @@ impl V11Game for JointGame<'_> {
             self.nodes[n]
                 .successors
                 .iter()
+                .filter(|e| e.probability.numerator > 0)
                 .all(|e| self.nodes[e.child].at.date > date)
         });
         joint_mandatory(self.cb, self.eb, self.cfg, &mut s, &self.nodes[n], cutoff)?;
@@ -2033,9 +2058,10 @@ pub fn advance_dual_cb_eb_control_state_v11(
     for (actor, action) in choices {
         joint_action(cb, eb, cfg, &mut s, node, actor, action)?;
     }
-    // A standalone node cannot resolve successor dates; a nonempty successor
-    // list conservatively leaves the final-day election window open.
-    joint_mandatory(cb, eb, cfg, &mut s, node, [node.successors.is_empty(); 2])?;
+    // A standalone node cannot resolve successor dates. Any reachable
+    // successor conservatively leaves the final-day election window open.
+    let cutoff = !node.successors.iter().any(|e| e.probability.numerator > 0);
+    joint_mandatory(cb, eb, cfg, &mut s, node, [cutoff; 2])?;
     let state = joint_finish(cfg, &s, node, &cb.calendar)?;
     if before != joint_cash(&state)? {
         return Err(invalid("joint cash conservation failure"));

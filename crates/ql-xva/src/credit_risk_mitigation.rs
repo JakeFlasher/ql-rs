@@ -6,7 +6,7 @@
 //! eligibility and documentation requirements remain caller responsibilities;
 //! the numerical treatment is intentionally explicit in the input.
 
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +83,9 @@ pub enum CreditRiskMitigationError {
     InvalidInput(&'static str),
     #[error("CRM haircut must lie in [0, 1]: {0}")]
     InvalidHaircut(&'static str),
-    #[error("exposure and protection maturities must be positive")]
+    #[error(
+        "maturities must be finite and positive, and residual protection cannot exceed its original term"
+    )]
     InvalidMaturity,
     #[error("financial collateral maturity mismatch is not allowed under the simple approach")]
     SimpleMaturityMismatch,
@@ -117,12 +119,6 @@ fn haircut<T: Real>(value: T, name: &'static str) -> Result<(), CreditRiskMitiga
 fn maturity_adjustment<T: Real>(
     s: &CreditRiskMitigationSpec<T>,
 ) -> Result<T, CreditRiskMitigationError> {
-    if s.exposure_maturity_years.val() <= 0.0
-        || s.protection_maturity_years.val() < 0.0
-        || s.original_protection_maturity_years.val() < 0.0
-    {
-        return Err(CreditRiskMitigationError::InvalidMaturity);
-    }
     if s.protection_maturity_years.val() >= s.exposure_maturity_years.val() {
         return Ok(T::one());
     }
@@ -130,18 +126,56 @@ fn maturity_adjustment<T: Real>(
     {
         return Err(CreditRiskMitigationError::MaturityMismatchNotEligible);
     }
-    let t = s
-        .exposure_maturity_years
-        .min_val(s.protection_maturity_years);
-    let t = t.min_val(T::from_f64(5.0));
+    let t = s.protection_maturity_years.min_val(T::from_f64(5.0));
     let denominator = s.exposure_maturity_years.min_val(T::from_f64(5.0)) - 0.25;
-    if denominator.val() <= 0.0 {
-        return Err(CreditRiskMitigationError::InvalidMaturity);
+    Ok((t - 0.25) / denominator)
+}
+
+// CRE22.46 and .82. Compute both balances from the monetary legs. For
+// matched notionals a small haircut may be the entire unsecured exposure.
+fn haircut_balances<T: Real>(
+    s: &CreditRiskMitigationSpec<T>,
+    protection: T,
+    adjustment: T,
+) -> (T, T) {
+    let exposure = s.exposure_amount;
+    if 1. - s.protection_haircut.val() < s.currency_mismatch_haircut.val() {
+        return (T::zero(), exposure);
     }
-    Ok((t - 0.25).max_val(T::zero()) / denominator)
+    let amount = protection * adjustment;
+    let haircut = amount * s.protection_haircut;
+    let currency = amount * s.currency_mismatch_haircut;
+    let add_on = if s.method == CrmMethod::ComprehensiveCollateral {
+        exposure * s.exposure_haircut
+    } else {
+        T::zero()
+    };
+    let one = ScaledJetCoeff::from_f64(1.);
+    let residual = |base: T| {
+        T::sum_products(&[
+            (one, [base]),
+            (-one, [amount]),
+            (one, [haircut]),
+            (one, [currency]),
+            (one, [add_on]),
+        ])
+    };
+    let covered = -residual(T::zero());
+    if covered.val() < 0. {
+        return (T::zero(), exposure);
+    }
+    let uncovered = residual(exposure);
+    // Guarantee substitution keeps the exposure at an exact full-cover tie.
+    if uncovered.val() < 0. || (uncovered.val() == 0. && s.method == CrmMethod::Guarantee) {
+        (exposure, T::zero())
+    } else {
+        (covered, uncovered)
+    }
 }
 
 /// Evaluate CRE22 simple/comprehensive collateral or guarantee substitution.
+/// CRE22.3 limits the charge to the unmitigated transaction. An adverse
+/// substitution reports zero recognised protection. Ties keep the CRM branch.
 pub fn try_evaluate_credit_risk_mitigation<T: Real>(
     s: &CreditRiskMitigationSpec<T>,
 ) -> Result<CreditRiskMitigationReport<T>, CreditRiskMitigationError> {
@@ -163,9 +197,14 @@ pub fn try_evaluate_credit_risk_mitigation<T: Real>(
         }
         // Validate maturity domains before applying method-specific mismatch rules
         // so malformed inputs produce the same typed error for every method.
-        if s.exposure_maturity_years.val() <= 0.0
-            || s.protection_maturity_years.val() < 0.0
-            || s.original_protection_maturity_years.val() < 0.0
+        if [
+            s.exposure_maturity_years,
+            s.protection_maturity_years,
+            s.original_protection_maturity_years,
+        ]
+        .iter()
+        .any(|m| !m.all_lanes_finite() || m.val() <= 0.)
+            || s.protection_maturity_years.val() > s.original_protection_maturity_years.val()
         {
             return Err(CreditRiskMitigationError::InvalidMaturity);
         }
@@ -182,55 +221,34 @@ pub fn try_evaluate_credit_risk_mitigation<T: Real>(
             return Err(CreditRiskMitigationError::MissingProtection);
         }
         let adjustment = maturity_adjustment(s)?;
-        let (post_crm, protected, unsecured, protected_rw) = match s.method {
+        let exposure = s.exposure_amount;
+        let weight = match s.method {
             CrmMethod::SimpleCollateral => {
-                let collateralised = s.exposure_amount.min_val(s.collateral_amount);
                 let floor = if s.allow_zero_simple_floor {
                     T::zero()
                 } else {
                     s.simple_risk_weight_floor
                 };
-                (
-                    s.exposure_amount,
-                    collateralised,
-                    s.exposure_amount - collateralised,
-                    s.collateral_risk_weight.max_val(floor),
-                )
+                s.collateral_risk_weight.max_val(floor)
             }
-            CrmMethod::ComprehensiveCollateral => {
-                let adjusted_exposure = s.exposure_amount * (T::one() + s.exposure_haircut);
-                let adjusted_collateral = s.collateral_amount
-                    * adjustment
-                    * (T::one() - s.protection_haircut - s.currency_mismatch_haircut)
-                        .max_val(T::zero());
-                let post = (adjusted_exposure - adjusted_collateral).max_val(T::zero());
-                (
-                    post,
-                    (s.exposure_amount - post).max_val(T::zero()),
-                    post,
-                    s.exposure_risk_weight,
-                )
-            }
-            CrmMethod::Guarantee => {
-                let adjusted = s.guarantee_amount
-                    * adjustment
-                    * (T::one() - s.protection_haircut - s.currency_mismatch_haircut)
-                        .max_val(T::zero());
-                let covered = s.exposure_amount.min_val(adjusted);
-                (
-                    s.exposure_amount,
-                    covered,
-                    s.exposure_amount - covered,
-                    s.guarantor_risk_weight,
-                )
-            }
+            CrmMethod::ComprehensiveCollateral => s.exposure_risk_weight,
+            CrmMethod::Guarantee => s.guarantor_risk_weight,
         };
-        let rwa = match s.method {
-            CrmMethod::SimpleCollateral => {
-                protected * protected_rw + unsecured * s.exposure_risk_weight
+        let (protected, unsecured, protected_rw) = if weight.val() > s.exposure_risk_weight.val() {
+            (T::zero(), exposure, s.exposure_risk_weight)
+        } else if s.method == CrmMethod::SimpleCollateral {
+            let covered = exposure.min_val(protection);
+            (covered, exposure - covered, weight)
+        } else {
+            let (covered, uncovered) = haircut_balances(s, protection, adjustment);
+            (covered, uncovered, weight)
+        };
+        let unsecured_rwa = unsecured * s.exposure_risk_weight;
+        let (post_crm, rwa) = match s.method {
+            CrmMethod::SimpleCollateral | CrmMethod::Guarantee => {
+                (exposure, protected * protected_rw + unsecured_rwa)
             }
-            CrmMethod::ComprehensiveCollateral => post_crm * s.exposure_risk_weight,
-            CrmMethod::Guarantee => protected * protected_rw + unsecured * s.exposure_risk_weight,
+            CrmMethod::ComprehensiveCollateral => (unsecured, unsecured_rwa),
         };
         let report = CreditRiskMitigationReport {
             unadjusted_exposure: s.exposure_amount,

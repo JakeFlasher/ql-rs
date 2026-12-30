@@ -33,6 +33,352 @@ fn base_parisian_spec<T: Real>(
     }
 }
 
+fn double_spec<T: Real>(d_lo: T, d_hi: T, mode: CtmcSolverMode) -> CtmcDoubleParisianSpec<T> {
+    CtmcDoubleParisianSpec {
+        option_type: OptionType::Call,
+        side: CtmcDoubleParisianSide::KnockOut,
+        spot: T::from_f64(100.0),
+        strike: T::from_f64(100.0),
+        lower_barrier: T::from_f64(85.0),
+        upper_barrier: T::from_f64(120.0),
+        lower_window: d_lo,
+        upper_window: d_hi,
+        rebate: T::zero(),
+        rate: T::from_f64(0.05),
+        div_yield: T::from_f64(0.01),
+        expiry: T::one(),
+        dynamics: CtmcMarkovDynamics::BlackScholes {
+            vol: T::from_f64(0.22),
+        },
+        grid_states: 80,
+        solver_mode: mode,
+        euler: CtmcEulerConfig::default(),
+    }
+}
+
+#[test]
+fn equal_double_windows_preserve_independent_clock_sensitivities() {
+    fn price<T: Real>(lower: T, upper: T) -> T {
+        price_ctmc_double_parisian(&CtmcDoubleParisianSpec {
+            rebate: T::from_f64(0.5),
+            grid_states: 32,
+            ..double_spec(lower, upper, CtmcSolverMode::Auto)
+        })
+        .unwrap()
+        .price
+    }
+    let d = 0.12;
+    let h = 1e-5;
+    let jet = price(Dual::<2>::variable(d, 0), Dual::variable(d, 1));
+    assert!((jet.val - price(d, d)).abs() < 1e-9);
+    for (risk, bumped) in [
+        (jet.d[0], price(d + h, d) - price(d - h, d)),
+        (jet.d[1], price(d, d + h) - price(d, d - h)),
+    ] {
+        let fd = bumped / (2. * h);
+        assert!((risk - fd).abs() < 1e-5, "risk {risk}, fd {fd}");
+    }
+}
+
+#[test]
+fn double_grid_preserves_node_count_on_both_sides_of_the_corridor_midpoint() {
+    for strike in [95., 105., 110.] {
+        let s = CtmcDoubleParisianSpec {
+            strike,
+            ..double_spec(0.04, 0.07, CtmcSolverMode::Auto)
+        };
+        let quick = price_ctmc_double_parisian(&s).unwrap();
+        let dense = price_ctmc_double_parisian(&CtmcDoubleParisianSpec {
+            solver_mode: CtmcSolverMode::DenseJumpDiffusion,
+            ..s
+        })
+        .unwrap();
+        assert_eq!(quick.grid_states, s.grid_states);
+        assert_eq!(dense.grid_states, s.grid_states);
+        assert!((quick.price - dense.price).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn excursion_window_beyond_expiry_cannot_trigger_or_pay_a_rebate() {
+    let dynamics = CtmcMarkovDynamics::BlackScholes { vol: 0.25 };
+    for mode in [CtmcSolverMode::Auto, CtmcSolverMode::DenseJumpDiffusion] {
+        let s = CtmcParisianSpec {
+            rebate: 1.5,
+            window_duration: 1.01,
+            solver_mode: mode,
+            ..base_parisian_spec(dynamics, CtmcParisianSide::UpAndIn, 32)
+        };
+        let single = price_ctmc_parisian(&s).unwrap();
+        assert_eq!(single.knock_in_price, 0.);
+        assert_eq!(single.knock_out_price, single.ctmc_european_price);
+        let d = CtmcDoubleParisianSpec {
+            option_type: s.option_type,
+            side: CtmcDoubleParisianSide::KnockOut,
+            spot: s.spot,
+            strike: s.strike,
+            lower_barrier: 80.,
+            upper_barrier: s.barrier,
+            lower_window: 2.,
+            upper_window: s.window_duration,
+            rebate: s.rebate,
+            rate: s.rate,
+            div_yield: s.div_yield,
+            expiry: s.expiry,
+            dynamics,
+            grid_states: s.grid_states,
+            solver_mode: mode,
+            euler: s.euler,
+        };
+        let double = price_ctmc_double_parisian(&d).unwrap();
+        assert_eq!(double.knock_in_price, 0.);
+        assert_eq!(double.price, double.ctmc_european_price);
+        let live_upper = price_ctmc_double_parisian(&CtmcDoubleParisianSpec {
+            upper_window: 0.1,
+            ..d
+        })
+        .unwrap();
+        let live_single = price_ctmc_parisian(&CtmcParisianSpec {
+            window_duration: 0.1,
+            ..s
+        })
+        .unwrap();
+        assert_eq!(live_upper.price, live_single.knock_out_price);
+        let american = price_ctmc_american_parisian(&CtmcAmericanParisianSpec {
+            option_type: OptionType::Put,
+            side: s.side,
+            spot: s.spot,
+            strike: s.strike,
+            barrier: s.barrier,
+            window_duration: s.window_duration,
+            rate: s.rate,
+            div_yield: s.div_yield,
+            expiry: s.expiry,
+            dynamics,
+            grid_states: s.grid_states,
+            solver_mode: mode,
+            euler: s.euler,
+            exercise_steps: 8,
+        })
+        .unwrap();
+        assert_eq!(american.european_parisian_price, 0.);
+        assert_eq!(american.price, 0.);
+        assert!(american.vanilla_american_price > 0.);
+    }
+}
+
+#[test]
+fn terminal_excursion_requires_starting_strictly_on_the_trigger_side() {
+    let dynamics = CtmcMarkovDynamics::BlackScholes { vol: 0.2 };
+    for mode in [CtmcSolverMode::Auto, CtmcSolverMode::DenseJumpDiffusion] {
+        for (side, barrier) in [
+            (CtmcParisianSide::DownAndIn, 99.9),
+            (CtmcParisianSide::DownAndIn, 100.),
+            (CtmcParisianSide::UpAndIn, 100.),
+            (CtmcParisianSide::UpAndIn, 100.1),
+        ] {
+            let s = CtmcParisianSpec {
+                spot: 100.,
+                barrier,
+                strike: 105.,
+                rebate: 3.,
+                option_type: OptionType::Put,
+                window_duration: 1.,
+                solver_mode: mode,
+                ..base_parisian_spec(dynamics, side, 40)
+            };
+            let single = price_ctmc_parisian(&s).unwrap();
+            assert_eq!(single.knock_in_price, 0.);
+            assert_eq!(single.knock_out_price, single.ctmc_european_price);
+            let am = price_ctmc_american_parisian(&CtmcAmericanParisianSpec {
+                option_type: s.option_type,
+                side,
+                spot: s.spot,
+                strike: s.strike,
+                barrier,
+                window_duration: s.window_duration,
+                rate: s.rate,
+                div_yield: s.div_yield,
+                expiry: s.expiry,
+                dynamics,
+                grid_states: s.grid_states,
+                solver_mode: mode,
+                euler: s.euler,
+                exercise_steps: 8,
+            })
+            .unwrap();
+            assert_eq!(am.price, 0.);
+            assert_eq!(am.early_exercise_premium, 0.);
+            assert!(am.vanilla_american_price > 0.);
+        }
+        let both = price_ctmc_double_parisian(&CtmcDoubleParisianSpec {
+            lower_barrier: 99.9,
+            upper_barrier: 115.,
+            strike: 105.,
+            rebate: 3.,
+            grid_states: 40,
+            option_type: OptionType::Put,
+            ..double_spec(1., 1., mode)
+        })
+        .unwrap();
+        assert_eq!(both.knock_in_price, 0.);
+        assert_eq!(both.knock_out_price, both.ctmc_european_price);
+    }
+}
+
+#[test]
+fn long_parisian_excursions_converge_to_killed_payoff_and_survival() {
+    // At D = T, staying below 200 for the full horizon is up-and-out survival.
+    // Reflection for log(S/100) with drift -0.02 gives the rebate probability.
+    let (b, drift, sigma) = (2_f64.ln(), -0.02, 0.2);
+    let survival = ql_math::norm_cdf((b - drift) / sigma)
+        - (2. * drift * b / (sigma * sigma)).exp() * ql_math::norm_cdf((-b - drift) / sigma);
+    let killed = price_barrier_option(&BarrierOptionSpec {
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::UpAndOut,
+        spot: 100.,
+        strike: 105.,
+        barrier: 200.,
+        rebate: 0.,
+        rate: 0.,
+        div_yield: 0.,
+        vol: sigma,
+        expiry: 1.,
+        monitoring: MonitoringFrequency::Continuous,
+    });
+    for (mode, states, tol) in [
+        (CtmcSolverMode::Auto, 128, 0.015),
+        (CtmcSolverMode::DenseJumpDiffusion, 48, 0.12),
+    ] {
+        let mut s = CtmcParisianSpec {
+            spot: 100.,
+            strike: 105.,
+            barrier: 200.,
+            rebate: 3.,
+            rate: 0.,
+            div_yield: 0.,
+            window_duration: 1.,
+            solver_mode: mode,
+            ..base_parisian_spec(
+                CtmcMarkovDynamics::BlackScholes { vol: sigma },
+                CtmcParisianSide::DownAndIn,
+                states,
+            )
+        };
+        let terminal = price_ctmc_parisian(&s).unwrap();
+        let rebate =
+            terminal.knock_in_price + terminal.knock_out_price - terminal.ctmc_european_price;
+        assert!(
+            (terminal.price - killed).abs() < tol,
+            "{terminal:?}, killed {killed}"
+        );
+        assert!((rebate - 3. * survival).abs() < 0.002);
+        for duration in [0.9, 0.999999] {
+            s.window_duration = duration;
+            let x = price_ctmc_parisian(&s).unwrap();
+            let rebate = x.knock_in_price + x.knock_out_price - x.ctmc_european_price;
+            assert!((terminal.price - 1e-5..=x.ctmc_european_price).contains(&x.price));
+            assert!(rebate <= 3.);
+            if duration > 0.99 {
+                assert!((x.price - terminal.price).abs() < 1e-5);
+            }
+        }
+        // The upper clock starts outside its excursion set and requires the
+        // entire horizon. Only the lower side can complete.
+        let two = CtmcDoubleParisianSpec {
+            side: CtmcDoubleParisianSide::KnockIn,
+            option_type: s.option_type,
+            lower_barrier: s.barrier,
+            upper_barrier: 225.,
+            strike: s.strike,
+            spot: s.spot,
+            rate: s.rate,
+            div_yield: s.div_yield,
+            dynamics: s.dynamics,
+            rebate: s.rebate,
+            grid_states: states,
+            ..double_spec(1., 1., mode)
+        };
+        let both = price_ctmc_double_parisian(&two).unwrap();
+        assert!((both.price - killed).abs() < 2. * tol);
+        // Both clocks can complete before expiry. The long lower clock
+        // must still converge from above to its full-horizon payoff.
+        let overlap = price_ctmc_double_parisian(&CtmcDoubleParisianSpec {
+            lower_window: 0.9,
+            upper_window: 0.05,
+            ..two
+        })
+        .unwrap();
+        let rebate = overlap.knock_in_price + overlap.knock_out_price - overlap.ctmc_european_price;
+        assert!(
+            (both.price - 1e-5..=overlap.ctmc_european_price).contains(&overlap.price),
+            "{overlap:?}"
+        );
+        assert!(rebate <= 3.);
+        s.option_type = OptionType::Put;
+        s.barrier = 99.9;
+        let x = price_ctmc_parisian(&s).unwrap();
+        assert!(x.price >= 0. && x.price < 0.005);
+    }
+}
+
+#[test]
+fn unrepresentable_parisian_work_sizes_are_typed_errors() {
+    let s = base_parisian_spec(
+        CtmcMarkovDynamics::BlackScholes { vol: 0.25 },
+        CtmcParisianSide::DownAndIn,
+        24,
+    );
+    for bad in [
+        CtmcParisianSpec {
+            grid_states: usize::MAX,
+            ..s
+        },
+        CtmcParisianSpec {
+            euler: CtmcEulerConfig {
+                euler_k1: 1075,
+                ..s.euler
+            },
+            ..s
+        },
+        CtmcParisianSpec {
+            euler: CtmcEulerConfig {
+                euler_k2: usize::MAX,
+                ..s.euler
+            },
+            ..s
+        },
+        CtmcParisianSpec {
+            solver_mode: CtmcSolverMode::TridiagonalSchur {
+                resolvent_steps: usize::MAX,
+            },
+            ..s
+        },
+    ] {
+        assert!(matches!(
+            price_ctmc_parisian(&bad),
+            Err(CtmcParisianError::InvalidParameter { .. })
+        ));
+    }
+}
+
+#[test]
+fn regime_label_permutation_preserves_the_initial_state() {
+    let price = |vols, initial_regime| {
+        let dynamics = CtmcMarkovDynamics::RegimeSwitchingBs {
+            vols,
+            initial_regime,
+            q01: 0.,
+            q10: 0.,
+        };
+        let spec = base_parisian_spec(dynamics, CtmcParisianSide::DownAndIn, 24);
+        let out = price_ctmc_parisian(&spec).unwrap();
+        assert_eq!(out.grid_states, spec.grid_states);
+        out.price
+    };
+    assert!((price([0.3, 0.5], 0) - price([0.5, 0.3], 1)).abs() < 1e-10);
+}
+
 #[test]
 fn in_out_parity_holds_to_machine_precision_across_all_dynamics() {
     let models = [
@@ -214,6 +560,23 @@ fn tridiagonal_schur_matches_dense_pade_lu_on_bs_cev_and_cir() {
     };
     let r_cir_s = price_ctmc_parisian(&cir_schur).unwrap();
     let r_cir_d = price_ctmc_parisian(&cir_dense).unwrap();
+    // Both the barrier and the strike cell can approach the rate floor.
+    for (strike, barrier) in [(0.045, 1e-5), (1e-5, 0.055)] {
+        let low = price_ctmc_parisian(&CtmcParisianSpec {
+            strike,
+            barrier,
+            ..cir_schur
+        })
+        .unwrap();
+        let dense = price_ctmc_parisian(&CtmcParisianSpec {
+            strike,
+            barrier,
+            ..cir_dense
+        })
+        .unwrap();
+        assert!(low.knock_in_price > 0.);
+        assert!((low.knock_in_price - dense.knock_in_price).abs() < 5e-7);
+    }
     assert!(r_cir_s.used_schur_reduction && !r_cir_d.used_schur_reduction);
     assert!(
         (r_cir_s.knock_in_price - r_cir_d.knock_in_price).abs() < 5e-7,
@@ -372,29 +735,12 @@ fn vanishing_window_limit_double_parisian_monotonicity_and_american_parisian() {
     );
 
     // 2. Two-Sided Double Parisian monotonicity & Schur-vs-Dense agreement
-    let mk_double = |d_lo: f64, d_hi: f64, mode: CtmcSolverMode| CtmcDoubleParisianSpec {
-        option_type: OptionType::Call,
-        side: CtmcDoubleParisianSide::KnockOut,
-        spot: 100.0,
-        strike: 100.0,
-        lower_barrier: 85.0,
-        upper_barrier: 120.0,
-        lower_window: d_lo,
-        upper_window: d_hi,
-        rebate: 0.0,
-        rate: 0.05,
-        div_yield: 0.01,
-        expiry: 1.0,
-        dynamics: CtmcMarkovDynamics::BlackScholes { vol: 0.22 },
-        grid_states: 80,
-        solver_mode: mode,
-        euler: CtmcEulerConfig::default(),
-    };
-
-    let d_short = price_ctmc_double_parisian(&mk_double(0.04, 0.04, CtmcSolverMode::Auto)).unwrap();
-    let d_long = price_ctmc_double_parisian(&mk_double(0.12, 0.12, CtmcSolverMode::Auto)).unwrap();
+    let d_short =
+        price_ctmc_double_parisian(&double_spec(0.04, 0.04, CtmcSolverMode::Auto)).unwrap();
+    let d_long =
+        price_ctmc_double_parisian(&double_spec(0.12, 0.12, CtmcSolverMode::Auto)).unwrap();
     let d_dense =
-        price_ctmc_double_parisian(&mk_double(0.04, 0.04, CtmcSolverMode::DenseJumpDiffusion))
+        price_ctmc_double_parisian(&double_spec(0.04, 0.04, CtmcSolverMode::DenseJumpDiffusion))
             .unwrap();
 
     assert!(d_short.used_schur_reduction && !d_dense.used_schur_reduction);

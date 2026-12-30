@@ -826,3 +826,670 @@ fn simm_mva_rejects_non_psd_corr_overflow_and_unconverged_bootstrap() {
         ZeroToParJacobian::bootstrap_zero_rates_from_par_swaps(&[1.0, 2.0], &[0.05, 50.0], 2);
     assert!(bad_boot.is_err());
 }
+
+#[test]
+fn absde_zero_loss_and_unconditional_tail_are_independent_of_huber_width() {
+    let mut spec = AnticipatedBsdeXvaSpec {
+        times: vec![0., 0.5, 1.],
+        n_paths: 2,
+        state_dim: 1,
+        states: vec![0.; 6],
+        clean_mtm: vec![0.; 6],
+        collateral: vec![0.; 6],
+        initial_margin: vec![0.; 6],
+        short_rates: vec![0.; 6],
+        bank_hazard_rates: vec![0.; 6],
+        cpty_hazard_rates: vec![0.; 6],
+        bank_lgd: 0.6,
+        cpty_lgd: 0.6,
+        bilateral_default: false,
+        borrowing_spread: 0.,
+        lending_spread: 0.,
+        im_funding_spread: 0.,
+        hurdle_rate: 0.1,
+        kva_confidence_alpha: 0.99,
+        lookahead_steps_1y: 2,
+        fungible_capital_offset: false,
+        unhedged_clean_fraction: 1.,
+        polynomial_degree: 1,
+        ridge_lambda: 1e-8,
+        huber_epsilon: 0.1,
+        default_jump_seed: 0,
+    };
+    for epsilon in [1e-8, 0.1] {
+        spec.huber_epsilon = epsilon;
+        let rep = solve_anticipated_bsde_xva(&spec).unwrap();
+        assert_eq!(rep.mean_ec_profile, [0.; 3]);
+        assert_eq!(rep.total_xva_t0, 0.);
+    }
+    spec.lookahead_steps_1y = usize::MAX;
+    let rep = solve_picard_reference_bsde_xva(&spec, usize::MAX, 1e-8).unwrap();
+    assert_eq!(rep.backward_sweeps, 1);
+    // Conditional on a constant regressor the 1% tail consists entirely of
+    // the worst terminal loss, even with multiple observations at the atom.
+    spec.clean_mtm[4..].copy_from_slice(&[-1., 1.]);
+    let rep = solve_anticipated_bsde_xva(&spec).unwrap();
+    assert_eq!(rep.mean_ec_profile, [1., 1., 0.]);
+    assert_eq!(rep.kva_t0, 0.1);
+    spec.clean_mtm.fill(f64::MAX);
+    spec.borrowing_spread = 4.;
+    assert!(matches!(
+        solve_anticipated_bsde_xva(&spec),
+        Err(AbsdeSimmXvaError::NonFiniteExposure(_))
+    ));
+}
+
+#[test]
+fn hermite_regression_checks_shapes_and_is_invariant_to_state_scale() {
+    let fit = fit_hermite_ridge_regression;
+    assert!(matches!(
+        fit(&[], &[1., 2.], &[1.], usize::MAX, 1, 0.),
+        Err(AbsdeSimmXvaError::DimensionMismatch(_))
+    ));
+    let mut states = [0.; 256];
+    states[128..].fill(1.);
+    assert!(matches!(
+        fit(&states, &[1., 2.], &[1.; 128], 128, 8, 1e-6),
+        Err(AbsdeSimmXvaError::DimensionMismatch(_))
+    ));
+    for scale in [1., 1e200] {
+        let x = [-scale, scale];
+        assert_eq!(fit(&x, &[-1., 1.], &x, 1, 1, 0.).unwrap(), [-1., 1.]);
+    }
+    assert_eq!(
+        fit(&[0., 0.], &[f64::MAX; 2], &[0.], 1, 1, 0.).unwrap(),
+        [f64::MAX]
+    );
+    assert!(matches!(
+        fit(&[-1., 0., 1.], &[1., 0., 1.], &[1e200], 1, 2, 0.),
+        Err(AbsdeSimmXvaError::NonFiniteExposure(_))
+    ));
+}
+
+#[test]
+fn checked_swap_rates_and_pullbacks_respect_finite_limits_and_rollback() {
+    use ql_ad::TapeScope;
+    let par = par_swap_rates_from_zero_pillars;
+    assert_eq!(par(&[1.], &[1e-20], 1).unwrap(), [1e-20]);
+    assert!(matches!(
+        par(&[1.], &[1000.], 1),
+        Err(AbsdeSimmXvaError::NonFiniteExposure(_))
+    ));
+    let j = ZeroToParJacobian::from_jacobian_matrix(vec![1.], vec![vec![0.5]]).unwrap();
+    for result in [
+        j.solve_direct(&[f64::MAX]),
+        j.pullback_zero_to_par(&[f64::MAX]),
+    ] {
+        assert!(matches!(
+            result,
+            Err(AbsdeSimmXvaError::NonFiniteExposure(_))
+        ));
+    }
+    let _guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(f64::MAX));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        j.pullback_zero_to_par_generic(&[x]),
+        Err(AbsdeSimmXvaError::NonFiniteExposure(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn credit_jacobian_integrates_linear_instantaneous_hazards_across_coupon_stubs() {
+    let build = ZeroToParJacobian::from_par_cds_hazard_pillars;
+    let jac = build(&[1., 2.], &[0.; 2], &[0.; 2], 0.6, 1).unwrap();
+    assert_eq!(jac.jacobian_matrix()[0], [0.6, 0.]);
+    // The total hazard through year 2 is 1.5 h1 + 0.5 h2.
+    let row = &jac.jacobian_matrix()[1];
+    assert!(
+        (row[0] - 0.45).abs() < 1e-14 && (row[1] - 0.15).abs() < 1e-14,
+        "{row:?}"
+    );
+    let h = [0.2, 0.01];
+    let jac = build(&[0.75, 1.25], &[0.02; 2], &h, 0.6, 2).unwrap();
+    // Independent coupon-date survival from integrated endpoint weights.
+    let par = |[a, b]: [f64; 2]| {
+        let mut premium = 0.;
+        let mut protection = 0.;
+        let mut prev = 1.;
+        for (t, accrual, integral) in [
+            (0.5, 0.5, a * 0.5),
+            (1., 0.5, a * 0.9375 + b * 0.0625),
+            (1.25, 0.25, a + b * 0.25),
+        ] {
+            let df = (-0.02_f64 * t).exp();
+            let survival = (-integral).exp();
+            protection += 0.6 * df * (prev - survival);
+            premium += accrual * df * survival;
+            prev = survival;
+        }
+        protection / premium
+    };
+    for j in 0..2 {
+        let mut up = h;
+        let mut down = h;
+        up[j] += 1e-5;
+        down[j] -= 1e-5;
+        let fd = (par(up) - par(down)) / 2e-5;
+        assert!((fd - jac.jacobian_matrix()[1][j]).abs() < 1e-9);
+    }
+}
+
+fn collateral_case() -> PathwiseDynamicSimmMvaSpec {
+    PathwiseDynamicSimmMvaSpec {
+        times: vec![1., 2., 3., 4.],
+        n_paths: 1,
+        mpor_years: 0.,
+        csa_regime: CsaMarginCallRegime::BothPay,
+        mpor_cashflow_mode: MporCashflowMode::StickyDate,
+        threshold_cpty: 0.,
+        threshold_bank: 0.,
+        mta: 10.,
+        initial_mtm_t0: 0.,
+        clean_mtm: vec![100., 105., 110., 109.],
+        scheduled_cashflows: vec![0.; 4],
+        risk_classes: Default::default(),
+        class_sensitivities: Default::default(),
+        ir_zero_to_par_jacobians: None,
+        credit_q_zero_to_par_jacobians: None,
+        risk_free_rate: 0.,
+        cpty_hazard_rate: 0.1,
+        bank_hazard_rate: 0.,
+        cpty_lgd: 0.6,
+        im_funding_spread: 0.,
+    }
+}
+
+#[test]
+fn mta_applies_to_signed_transfers_and_mpor_freezes_each_path_at_last_call() {
+    let mut s = collateral_case();
+    let price = compute_pathwise_dynamic_simm_mva;
+    let r = price(&s).unwrap();
+    assert_eq!(r.epe_profile, [0., 5., 0., 0.]);
+    assert_eq!(r.ene_profile, [0., 0., 0., 1.]);
+    s.scheduled_cashflows[3] = 4.;
+    s.mpor_years = 1.;
+    let r = price(&s).unwrap();
+    assert_eq!(r.epe_profile, [100., 5., 10., 3.]);
+    s.mpor_cashflow_mode = MporCashflowMode::ActualDate;
+    assert_eq!(price(&s).unwrap().ene_profile, [0., 0., 0., 1.]);
+    // t=2 and a one-year MPoR include the t=1 event precisely at the cutoff.
+    for (mpor, epe) in [(1_f64.next_down(), 5.), (1., 5.), (1_f64.next_up(), 105.)] {
+        s.mpor_years = mpor;
+        assert_eq!(price(&s).unwrap().epe_profile[1], epe);
+    }
+    s.mpor_years = 1e-13;
+    assert_eq!(price(&s).unwrap().epe_profile[0], 100.);
+}
+
+#[test]
+fn exposure_means_and_diversified_ava_keep_representable_values_finite() {
+    let mut s = collateral_case();
+    s.n_paths = 2;
+    s.clean_mtm = vec![f64::MAX; 8];
+    s.scheduled_cashflows = vec![0.; 8];
+    s.csa_regime = CsaMarginCallRegime::NonePay;
+    let r = compute_pathwise_dynamic_simm_mva(&s).unwrap();
+    assert_eq!(r.epe_profile, [f64::MAX; 4]);
+    assert!(r.cva.is_finite());
+    s.risk_free_rate = -1000.;
+    assert!(matches!(
+        compute_pathwise_dynamic_simm_mva(&s),
+        Err(AbsdeSimmXvaError::NonFiniteExposure(_))
+    ));
+
+    let mut a = PrudentValuationAvaSpec {
+        fair_value: 0.,
+        candidate_model_valuations: vec![0.],
+        parameter_calibration_ci_spread: 0.,
+        ava_mpu: 1e308,
+        ava_coc: 1e308,
+        ava_ucs: 0.,
+        ava_ifc: 0.,
+        ava_conc: 0.,
+        ava_fac: 0.,
+        ava_et: 0.,
+        ava_op_risk: 0.,
+    };
+    assert_eq!(
+        compute_crr_art105_ava_mori(&a)
+            .unwrap()
+            .total_cet1_ava_deduction,
+        1e308
+    );
+    a.ava_ucs = 1e308;
+    assert!(matches!(
+        compute_crr_art105_ava_mori(&a),
+        Err(AbsdeSimmXvaError::NonFiniteExposure(_))
+    ));
+}
+
+fn bucketed_model(n: usize, buckets: usize) -> ql_xva::CheckedBucketedVegaCurvatureImModel {
+    use ql_xva::{
+        BucketedCurvatureConvention, BucketedVegaCurvatureImSpec, BucketedVegaFactor,
+        BucketedVolQuoteUnit, CheckedBucketedVegaCurvatureImModel, SimmRiskClass,
+    };
+    let k = n / buckets;
+    let between = vec![vec![1.; buckets]; buckets];
+    let within = vec![vec![vec![1.; k]; k]; buckets];
+    CheckedBucketedVegaCurvatureImModel::new(BucketedVegaCurvatureImSpec {
+        parameter_version: "v14".into(),
+        factors: (0..n)
+            .map(|i| BucketedVegaFactor {
+                id: i.to_string(),
+                risk_class: SimmRiskClass::Equity,
+                bucket_id: (i / k).to_string(),
+                underlying_id: "eq".into(),
+                expiry_days: 14.,
+                underlying_tenor_years: 1.,
+                unit: BucketedVolQuoteUnit::DecimalLognormal,
+                risk_weight: 1.,
+                concentration_group: 0,
+            })
+            .collect(),
+        concentration_thresholds: vec![f64::MAX],
+        within_bucket_correlations: within.clone(),
+        between_bucket_correlations: between.clone(),
+        curvature_within_bucket_correlations: within,
+        curvature_between_bucket_correlations: between,
+        curvature_convention: BucketedCurvatureConvention::SymmetricRepricingProxy,
+    })
+    .unwrap()
+}
+
+#[test]
+fn bucketed_vega_keeps_full_correlation_hedges_and_identity_jets() {
+    use ql_xva::{BucketedCurvatureRepricing, BucketedVegaInput, MarginDerivativeScope};
+    let price = |v: &[f64], b, base| {
+        let c = Dual2::<1>::from_value;
+        let vegas = v
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| BucketedVegaInput {
+                factor_id: i.to_string(),
+                volatility: c(1.),
+                cash_vega_per_unit_vol: if i == 0 { Dual2::variable(s, 0) } else { c(s) },
+            })
+            .collect::<Vec<_>>();
+        let marks = (0..v.len())
+            .map(|i| BucketedCurvatureRepricing {
+                factor_id: i.to_string(),
+                base_value: c(base),
+                up_value: c(base),
+                down_value: c(base),
+            })
+            .collect::<Vec<_>>();
+        bucketed_model(v.len(), b)
+            .evaluate(
+                c(0.),
+                &vegas,
+                Some(&marks),
+                MarginDerivativeScope::FixedPrimitiveInputs,
+            )
+            .unwrap()
+    };
+    for b in [1, 2] {
+        let residual = price(&[1e8, -99_999_999.], b, 0.);
+        assert_eq!(residual.total.val, 1.);
+        assert_eq!(residual.total.d1, [1.]);
+        assert!(!residual.non_differentiable);
+        let kink = price(&[1., -1.], b, 0.);
+        assert!(kink.non_differentiable);
+        assert_eq!(kink.total.d1, [0.]);
+    }
+    for x in [0.3, 1e-200, 1e200] {
+        let r = price(&[x], 1, f64::MAX);
+        assert_eq!(r.total.val, x);
+        assert_eq!(r.total.d1, [1.]);
+        assert_eq!(r.total.d2, [[0.]]);
+        assert!(!r.non_differentiable);
+    }
+}
+
+fn one_interval_spec(n: usize) -> AnticipatedBsdeXvaSpec {
+    let zero = || vec![0.; 2 * n];
+    AnticipatedBsdeXvaSpec {
+        times: vec![0., 1.],
+        n_paths: n,
+        state_dim: 1,
+        states: zero(),
+        clean_mtm: zero(),
+        collateral: zero(),
+        initial_margin: zero(),
+        short_rates: zero(),
+        bank_hazard_rates: zero(),
+        cpty_hazard_rates: zero(),
+        bank_lgd: 0.6,
+        cpty_lgd: 0.6,
+        bilateral_default: false,
+        borrowing_spread: 0.,
+        lending_spread: 0.,
+        im_funding_spread: 0.,
+        hurdle_rate: 0.1,
+        kva_confidence_alpha: 0.90,
+        lookahead_steps_1y: 1,
+        fungible_capital_offset: false,
+        unhedged_clean_fraction: 1.,
+        polynomial_degree: 1,
+        ridge_lambda: 0.,
+        huber_epsilon: 0.1,
+        default_jump_seed: 0,
+    }
+}
+
+#[test]
+fn absde_empirical_tail_includes_the_fractional_boundary_atom() {
+    let mut s = one_interval_spec(12);
+    s.clean_mtm[12..15].copy_from_slice(&[-10., -3., 13.]);
+    // At 90% confidence the tail includes 1.2 observations.
+    let r = solve_anticipated_bsde_xva(&s).unwrap();
+    assert!((r.ec_t0 - (10. + 0.2 * 3.) / 1.2).abs() < 1e-13);
+    assert!((r.kva_t0 - 0.1 * r.ec_t0).abs() < 1e-15);
+}
+
+#[test]
+fn absde_averages_large_finite_flows_and_rejects_an_unrepresentable_total() {
+    let mut s = one_interval_spec(2);
+    s.clean_mtm.fill(f64::MAX);
+    s.borrowing_spread = 1.;
+    let r = solve_anticipated_bsde_xva(&s).unwrap();
+    assert_eq!(r.ca_t0, f64::MAX);
+    assert_eq!(r.fca_t0, f64::MAX);
+    assert_eq!(r.total_xva_t0, f64::MAX);
+    s.clean_mtm[2..].copy_from_slice(&[0., f64::MAX]);
+    assert!(matches!(
+        solve_anticipated_bsde_xva(&s),
+        Err(AbsdeSimmXvaError::NonFiniteExposure(_))
+    ));
+}
+
+#[test]
+fn mpor_replays_intermediate_calls_separately_for_each_path() {
+    let mut s = collateral_case();
+    s.n_paths = 2;
+    s.times = vec![1., 1.1, 1.2, 3.];
+    s.mpor_years = 0.5;
+    s.clean_mtm = vec![100., -100., 105., -105., 109., -110., 108., -109.];
+    s.scheduled_cashflows = vec![0.; 8];
+    let r = compute_pathwise_dynamic_simm_mva(&s).unwrap();
+    // By the final date, the first account is still 100, the second is −110.
+    assert_eq!(r.epe_profile, [50., 52.5, 54.5, 4.5]);
+    assert_eq!(r.ene_profile, [50., 52.5, 55., 0.]);
+}
+
+#[test]
+fn mva_single_factor_is_linear_even_when_the_ordinary_square_cannot_fit() {
+    let c = Dual2::<1>::from_value;
+    for (x, t, spread) in [(1e-200, 1., 0.5), (1e200, 1., 0.5), (1e200, 1e-100, 1e150)] {
+        let mut classes: [SimmRiskClassConfig; 6] = Default::default();
+        classes[0] = SimmRiskClassConfig {
+            buckets: vec![SimmRiskClassBucketSpec {
+                risk_weights: vec![1.],
+                concentration_threshold: f64::MAX,
+                intra_corr: vec![vec![1.]],
+            }],
+            inter_bucket_corr: vec![vec![1.]],
+        };
+        let spec = SimmMvaSensitivitySpec {
+            times: vec![t],
+            risk_classes: classes.clone(),
+            slice_sensitivities: vec![[
+                vec![Dual2::variable(x, 0)],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            ]],
+            ir_zero_to_par_jacobians: None,
+            risk_free_rate: c(0.),
+            bank_hazard_rate: c(0.),
+            cpty_hazard_rate: c(0.),
+            im_funding_spread: c(spread),
+        };
+        let jet = compute_simm_mva_from_sensitivities(&spec).unwrap().mva;
+        assert!((jet.val / (spread * t * x) - 1.).abs() < 1e-14);
+        assert!((jet.d1[0] / (spread * t) - 1.).abs() < 1e-14);
+        assert_eq!(jet.d2, [[0.]]);
+
+        let mut path = collateral_case();
+        path.times = vec![t];
+        path.clean_mtm = vec![0.];
+        path.scheduled_cashflows = vec![0.];
+        path.cpty_hazard_rate = 0.;
+        path.im_funding_spread = spread;
+        path.class_sensitivities[0] = vec![x];
+        path.risk_classes = classes;
+        assert_eq!(
+            compute_pathwise_dynamic_simm_mva(&path).unwrap().mva,
+            jet.val
+        );
+    }
+}
+
+#[test]
+fn par_jacobian_condition_is_independent_of_quote_scale() {
+    for s in [1., 1e-200, 1e300] {
+        let j =
+            ZeroToParJacobian::from_jacobian_matrix(vec![1., 2.], vec![vec![s, s], vec![s, -s]])
+                .unwrap();
+        assert_eq!(j.solve_direct(&[s, s]).unwrap(), [1., 0.]);
+        assert_eq!(j.pullback_zero_to_par(&[s, -s]).unwrap(), [0., 1.]);
+    }
+    let par = par_swap_rates_from_zero_pillars;
+    assert_eq!(par(&[1e-310], &[1e-20], 1).unwrap(), [1e-20]);
+    assert!(par(&[1.], &[0.01], usize::MAX).is_err());
+}
+
+#[test]
+fn sticky_cash_survives_a_large_offsetting_variation_margin_balance() {
+    let mut s = collateral_case();
+    s.mpor_years = 0.5;
+    s.initial_mtm_t0 = 1e16;
+    s.clean_mtm.fill(1e16);
+    s.scheduled_cashflows.fill(1.);
+    let r = compute_pathwise_dynamic_simm_mva(&s).unwrap();
+    assert_eq!(r.epe_profile, [1.; 4]);
+    assert_eq!(r.ene_profile, [0.; 4]);
+}
+
+#[test]
+fn an_identical_model_ensemble_has_no_dispersion_charge_at_any_scale() {
+    let s = PrudentValuationAvaSpec {
+        fair_value: f64::MAX,
+        candidate_model_valuations: vec![f64::MAX; 4],
+        parameter_calibration_ci_spread: 0.,
+        ava_mpu: 0.,
+        ava_coc: 0.,
+        ava_ucs: 0.,
+        ava_ifc: 0.,
+        ava_conc: 0.,
+        ava_fac: 0.,
+        ava_et: 0.,
+        ava_op_risk: 0.,
+    };
+    let r = compute_crr_art105_ava_mori(&s).unwrap();
+    assert_eq!(r.ava_mori, 0.);
+    assert_eq!(r.prudent_value, f64::MAX);
+}
+
+#[test]
+fn bucketed_volatility_units_and_weighted_cash_limits() {
+    use ql_xva::{
+        BucketedCurvatureConvention, BucketedVegaCurvatureImError, BucketedVegaInput,
+        CheckedBucketedVegaCurvatureImModel, MarginDerivativeScope,
+    };
+    let c = Dual2::<1>::from_value;
+    let x = Dual2::<1>::variable(1., 0);
+    let price = |p: &[Dual2<1>], vol: f64, w: f64, th: f64| {
+        let mut spec = bucketed_model(p.len(), 1).spec().clone();
+        spec.curvature_convention = BucketedCurvatureConvention::VegaMappedProxy;
+        spec.concentration_thresholds[0] = th;
+        for f in &mut spec.factors {
+            f.risk_weight = w;
+        }
+        let v = p
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| BucketedVegaInput {
+                factor_id: i.to_string(),
+                volatility: c(vol),
+                cash_vega_per_unit_vol: s,
+            })
+            .collect::<Vec<_>>();
+        CheckedBucketedVegaCurvatureImModel::new(spec)
+            .unwrap()
+            .evaluate(
+                c(-1.),
+                &v,
+                None,
+                MarginDerivativeScope::FixedPrimitiveInputs,
+            )
+    };
+    assert_eq!(
+        price(&[x], -0.01, 1., 2.),
+        Err(BucketedVegaCurvatureImError::InvalidUnits)
+    );
+    assert_eq!(price(&[x], 0., 1., 2.).unwrap().total.val, -1.);
+    assert_eq!(price(&[-x], 1., 1., 2.).unwrap().total.val, 0.5);
+    let b = (x * x - 1.) * 1e17;
+    let r = price(&[b, x * x, -b], 1., 1., 0.25).unwrap();
+    // With unit correlations one net x² receives concentration 2x.
+    assert_eq!(
+        (r.vega_margin.val, r.vega_margin.d1, r.vega_margin.d2),
+        (2., [6.], [[12.]])
+    );
+    assert!(!r.non_differentiable);
+    let tiny = price(&[x * 1e-200], 1e-150, 1e150, 1.).unwrap();
+    assert!((tiny.vega_margin.val / 1e-200 - 1.).abs() < 1e-13);
+    assert!((tiny.curvature_margin.d1[0] / 5e-201 - 1.).abs() < 1e-13);
+    let concentrated = price(&[Dual2::<1>::variable(1e-200, 0)], 1., 1e-150, 1e-300)
+        .unwrap()
+        .vega_margin;
+    for (a, b) in [
+        (concentrated.val, 1e-300),
+        (concentrated.d1[0], 1.5e-100),
+        (concentrated.d2[0][0], 7.5e99),
+    ] {
+        assert!((a / b - 1.).abs() < 1e-13, "{a} {b}");
+    }
+}
+
+#[test]
+fn absde_signed_projection_and_cash_steps_recover_small_balances() {
+    for h in [1e17, 1e200, f64::MAX] {
+        let y = [h, 1., -h];
+        for states in [[0., 0., 0.], [-1., 0., 1.]] {
+            let at_center = fit_hermite_ridge_regression(&states, &y, &[0.], 1, 1, 0.).unwrap()[0];
+            assert!((at_center - 1. / 3.).abs() < 1e-14, "{h:e} {at_center}");
+        }
+        let mut s = one_interval_spec(3);
+        s.clean_mtm[..3].copy_from_slice(&y);
+        s.clean_mtm[3..].copy_from_slice(&y);
+        s.borrowing_spread = 1.;
+        s.lending_spread = 1.;
+        let r = solve_anticipated_bsde_xva(&s).unwrap();
+        assert_eq!(r.ca_t0, 1. / 3.);
+        assert_eq!(r.fva_t0, r.ca_t0);
+    }
+    for (cash, spread, time, expected) in
+        [(1e-250, 1e-130, 1e300, 1e-80), (1e250, 1e130, 1e-300, 1e80)]
+    {
+        let mut s = one_interval_spec(3);
+        s.times[1] = time;
+        s.im_funding_spread = spread;
+        s.initial_margin.fill(cash);
+        for r in [
+            solve_anticipated_bsde_xva(&s).unwrap(),
+            solve_picard_reference_bsde_xva(&s, 2, 0.).unwrap(),
+        ] {
+            assert!((r.mva_t0 / expected - 1.).abs() < 1e-14);
+            assert_eq!(r.ca_t0, r.mva_t0);
+        }
+    }
+}
+
+#[test]
+fn absde_centers_tiny_hazards_and_retains_the_sampled_jump_tail() {
+    let mut s = one_interval_spec(2);
+    s.clean_mtm.fill(1e17);
+    s.clean_mtm[2] = 1e17 - 64.;
+    s.clean_mtm[3] = 1e17 + 64.;
+    s.cpty_lgd = 0.1;
+    for h in [0., 1e-16, 1e-15, 1e-14, 1.1e-14] {
+        s.cpty_hazard_rates.fill(h);
+        // Neither path defaults, so the centered jump is minus its expectation.
+        let expected = (64. + 1e16 * (-h).exp_m1()).max(0.);
+        let r = solve_anticipated_bsde_xva(&s).unwrap();
+        assert!((r.ec_t0 - expected).abs() < 2e-13, "{h} {}", r.ec_t0);
+    }
+    let n = 123;
+    let mut s = one_interval_spec(n);
+    s.clean_mtm.fill(125.);
+    s.initial_margin.fill(25.);
+    s.cpty_hazard_rates.fill(0.04);
+    let p = -(-0.04_f64).exp_m1();
+    let rng = PhiloxRng::new(s.default_jump_seed);
+    let jumps = (0..n)
+        .filter(|&i| ql_math::norm_cdf(rng.normal4(i as u64, 0)[0]) < p)
+        .count();
+    let tail = n as f64 * (1. - s.kva_confidence_alpha);
+    assert!(jumps > 0 && (jumps as f64) < tail);
+    let expected = 60. * (jumps as f64 / tail - p);
+    for r in [
+        solve_anticipated_bsde_xva(&s).unwrap(),
+        solve_picard_reference_bsde_xva(&s, 2, 0.).unwrap(),
+    ] {
+        assert!((r.ec_t0 - expected).abs() < 2e-12);
+        assert!((r.kva_t0 - 0.1 * expected).abs() < 2e-13);
+    }
+}
+
+#[test]
+fn discounted_simm_charges_and_rate_greeks_survive_large_joint_rates() {
+    let c = Dual2::<1>::from_value;
+    for (r, bank, margin, joint) in [
+        (799., 0., 1e200, 800.),
+        (735., 0., 1e200, 736.),
+        (-1e17, 1e17, 1., 1.),
+    ] {
+        let mut path = collateral_case();
+        path.risk_classes[0] = SimmRiskClassConfig {
+            buckets: vec![SimmRiskClassBucketSpec {
+                risk_weights: vec![1.],
+                concentration_threshold: f64::MAX,
+                intra_corr: vec![vec![1.]],
+            }],
+            inter_bucket_corr: vec![vec![1.]],
+        };
+        path.class_sensitivities[0] = vec![margin];
+        path.times = vec![1.];
+        path.clean_mtm = vec![margin];
+        path.scheduled_cashflows = vec![0.];
+        path.csa_regime = CsaMarginCallRegime::NonePay;
+        path.risk_free_rate = r;
+        path.cpty_hazard_rate = 1.;
+        path.bank_hazard_rate = bank;
+        path.im_funding_spread = 0.3;
+        let s = SimmMvaSensitivitySpec {
+            times: vec![1.],
+            risk_classes: path.risk_classes.clone(),
+            slice_sensitivities: vec![[vec![c(margin)], vec![], vec![], vec![], vec![], vec![]]],
+            ir_zero_to_par_jacobians: None,
+            risk_free_rate: Dual2::<1>::variable(r, 0),
+            cpty_hazard_rate: c(1.),
+            bank_hazard_rate: c(bank),
+            im_funding_spread: c(0.3),
+        };
+        let y = compute_simm_mva_from_sensitivities(&s).unwrap().mva;
+        let p = compute_pathwise_dynamic_simm_mva(&path).unwrap();
+        // Two half-interval discounts each fit in ordinary binary64.
+        let half = (-0.5_f64 * joint).exp();
+        let expected = 0.3 * margin * half * half;
+        for value in [p.mva, p.cva / 2., y.val, -y.d1[0], y.d2[0][0]] {
+            assert!((value / expected - 1.).abs() < 1e-13, "{value} {expected}");
+        }
+        assert_eq!(p.im_mitigated_cva, 0.);
+    }
+}

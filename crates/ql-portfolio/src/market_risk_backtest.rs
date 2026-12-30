@@ -11,7 +11,7 @@
 //!   test $LR_{\text{uc}}$ with exact boundary limits at $x = 0$ and $x = N$ and exact $\chi^2_1$
 //!   $p$-value $\operatorname{erfc}(\sqrt{LR_{\text{uc}} / 2})$.
 //! - **Christoffersen (1998) Markov Independence & Conditional Coverage** tests ($LR_{\text{ind}}$,
-//!   $LR_{\text{cc}} = LR_{\text{uc}} + LR_{\text{ind}}$) with transition counts
+//!   $LR_{\text{cc}} = LR_{\text{uc, transitions}} + LR_{\text{ind}}$) with transition counts
 //!   $(n_{00}, n_{01}, n_{10}, n_{11})$, exact $\chi^2_1$ and $\chi^2_2$ ($\exp(-LR_{\text{cc}}/2)$)
 //!   $p$-values.
 //! - **Acerbi–Szekely (2014) Expected Shortfall (`ES`) Backtests** $Z_1$ and $Z_2$:
@@ -23,13 +23,15 @@
 //!   \quad (N_{\text{exc}} > 0),$$
 //!   $$Z_2 = \frac{1}{N(1 - c)} \sum_{t=1}^{N} \frac{X_t I_t}{\mathrm{ES}_t} + 1
 //!   = 1 - \frac{1}{N(1 - c)} \sum_{t=1}^{N} \frac{L_t I_t}{\mathrm{ES}_t}.$$
-//!   Under the true data-generating law ($\mathbb{P}(L_t > \mathrm{VaR}_t) = 1 - c$ and
+//!   At zero buffer under the true data-generating law ($\mathbb{P}(L_t > \mathrm{VaR}_t) = 1 - c$ and
 //!   $\mathbb{E}[L_t \mid L_t > \mathrm{VaR}_t] = \mathrm{ES}_t$), both statistics satisfy
 //!   $\mathbb{E}[Z_1 \mid N_{\text{exc}} > 0] = 0$ and $\mathbb{E}(Z_2) = 0$; negative values
 //!   indicate Expected Shortfall underestimation.
 
-use ql_ad::{Real, TapeScope};
-use ql_math::{erfc, try_incomplete_beta_f64};
+use ql_ad::{Jet2Term, Real, ScaledJetCoeff as Wide, TapeScope};
+use ql_math::sample_moments::{AntitheticMean, MonteCarloMoments, OrderedRiskSum};
+use ql_math::scaled_math::{frexp, scalbn};
+use ql_math::{binomial_cdf, erfc, try_incomplete_beta_f64};
 use thiserror::Error;
 
 use crate::{empirical_var_and_es, gaussian_expected_shortfall, gaussian_var};
@@ -83,7 +85,8 @@ pub enum BacktestBenchmarkKind {
     SimmMargin,
 }
 
-/// Regulatory Basel II/III traffic-light classification zone.
+/// Historical Basel VaR traffic light (BCBS 1996, Table 2). The FRTB
+/// capital multiplier uses the distinct MAR32.9 schedule in `ql-xva`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BaselTrafficLightZone {
     Green,
@@ -151,7 +154,8 @@ pub struct ChristoffersenResult {
     pub lr_ind: f64,
     /// Exact $\chi^2_1$ right-tail $p$-value $\operatorname{erfc}(\sqrt{LR_{\text{ind}} / 2})$.
     pub p_value_ind: f64,
-    /// Conditional coverage statistic $LR_{\text{cc}} = LR_{\text{uc}} + LR_{\text{ind}}$ ($\sim \chi^2_2$).
+    /// Conditional coverage ($\sim \chi^2_2$) uses transition outcomes only.
+    /// The standalone Kupiec report includes the initial observation.
     pub lr_cc: f64,
     /// Exact $\chi^2_2$ right-tail $p$-value $\exp(-LR_{\text{cc}} / 2)$.
     pub p_value_cc: f64,
@@ -164,7 +168,7 @@ pub struct ChristoffersenResult {
 ///   (`None` when $N_{\text{exc}} = 0$).
 /// - $Z_2 = 1 - \frac{1}{N(1-c)} \sum_{t=1}^N I_t L_t / \mathrm{ES}_t$.
 ///
-/// Under the true law, $\mathbb{E}[Z_1 \mid N_{\text{exc}} > 0] = 0$ and $\mathbb{E}(Z_2) = 0$;
+/// At zero buffer under the continuous null, $\mathbb{E}[Z_1 \mid N_{\text{exc}} > 0] = 0$ and $\mathbb{E}(Z_2) = 0$;
 /// negative values indicate ES underestimation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AcerbiSzekelyBacktestResult {
@@ -251,32 +255,80 @@ fn validate_rag_levels(rag_levels: [f64; 2]) -> Result<(), MarketRiskBacktestErr
     Ok(())
 }
 
-/// Exact Binomial CDF $\mathbb{P}(X \le k)$ for $X \sim \operatorname{Binomial}(n, 1 - c)$
-/// using the regularized incomplete beta identity $P(X \le k) = I_c(n - k, k + 1)$.
+// Short panels can put an exact dyadic probability at a zone boundary.
+// Sum positive masses with extra precision to preserve ties and adjacent levels.
+fn short_binomial_sum(n: usize, k: usize, q: Wide) -> Wide {
+    let p = Wide::from_f64(1.) - q;
+    let mut mass = (0..n).fold(Wide::from_f64(1.), |x, _| x * q);
+    let mut total = mass;
+    for j in 0..k {
+        mass = mass * (n - j) as f64 * p / (j + 1) as f64 / q;
+        total = total + mass;
+    }
+    total
+}
+
+// P(X >= k) is a lower binomial tail for the number of non-exceptions.
+// Passing confidence directly avoids rounding 1 - c to one.
+fn binomial_upper_tail_at(
+    n: usize,
+    k: usize,
+    confidence: f64,
+) -> Result<Wide, MarketRiskBacktestError> {
+    let one = Wide::from_f64(1.);
+    if k == 0 {
+        return Ok(one);
+    }
+    if n <= 64 {
+        return Ok(short_binomial_sum(
+            n,
+            n - k,
+            one - Wide::from_f64(confidence),
+        ));
+    }
+    let tail = binomial_cdf((n - k) as u64, n as u64, confidence);
+    if tail.is_finite() {
+        Ok(Wide::from_f64(tail))
+    } else {
+        Err(MarketRiskBacktestError::Math("binomial upper tail".into()))
+    }
+}
+
 fn binomial_cdf_at(n: usize, k: usize, confidence: f64) -> Result<f64, MarketRiskBacktestError> {
-    if k >= n {
-        return Ok(1.0);
+    if 1. - (1. - confidence) == confidence {
+        return Ok(binomial_upper_tail_at(n, n - k, 1. - confidence)?.to_f64());
+    }
+    if k == n {
+        return Ok(1.);
+    }
+    if n <= 64 {
+        return Ok(short_binomial_sum(n, k, Wide::from_f64(confidence)).to_f64());
     }
     try_incomplete_beta_f64((n - k) as f64, (k + 1) as f64, confidence)
         .map_err(|e| MarketRiskBacktestError::Math(e.to_string()))
 }
 
-/// Exact Binomial upper tail $\mathbb{P}(X \ge k)$ for $X \sim \operatorname{Binomial}(n, 1 - c)$
-/// using $P(X \ge k) = I_{1 - c}(k, n - k + 1)$.
-fn binomial_upper_tail_at(
-    n: usize,
-    k: usize,
-    confidence: f64,
-) -> Result<f64, MarketRiskBacktestError> {
-    if k == 0 {
-        return Ok(1.0);
-    }
-    if k > n {
-        return Ok(0.0);
-    }
-    let p = 1.0 - confidence;
-    try_incomplete_beta_f64(k as f64, (n - k + 1) as f64, p)
-        .map_err(|e| MarketRiskBacktestError::Math(e.to_string()))
+// Only a cutoff within rounding error needs a higher precision comparison.
+// Sum the masses on either side relative to P(X=k), avoiding log-gammas.
+fn covers_at_boundary(n: usize, k: usize, confidence: f64, level: f64) -> bool {
+    let one = Wide::from_f64(1.);
+    let q = Wide::from_f64(confidence);
+    let p = one - q;
+    let relative = |distance: usize, odds: Wide| {
+        let mut term = one;
+        let mut sum = Wide::ZERO;
+        for i in (1..=distance).rev() {
+            term = term * odds * i as f64 / (n - i + 1) as f64;
+            sum = sum + term;
+            if term.exp2 < sum.exp2 - 110 {
+                break;
+            }
+        }
+        sum
+    };
+    let covered = one + relative(k, q / p);
+    let missed = relative(n - k, p / q);
+    (covered * (1. - level) - missed * level).hi >= 0.
 }
 
 /// Smallest integer $K \in \{0, \dots, n\}$ such that $\mathbb{P}(X \le K) \ge s$,
@@ -290,25 +342,26 @@ fn binomial_upper_quantile(
     let mut hi = n;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let cdf = binomial_cdf_at(n, mid, confidence)?;
-        if cdf >= level {
+        let tail = binomial_upper_tail_at(n, mid + 1, confidence)?;
+        let gap = tail - Wide::from_f64(1. - level);
+        // The recurrence needs exact integer multipliers. Beyond 2^53
+        // binomial_cdf retains the full integer offset in its beta argument.
+        let covered = if n > 64
+            && (n as u64) <= 1 << 53
+            && !(confidence == 0.5 && mid == n - mid - 1)
+            && gap.to_f64().abs() <= 256. * f64::EPSILON * (1. - level)
+        {
+            covers_at_boundary(n, mid, confidence, level)
+        } else {
+            gap.hi <= 0.
+        };
+        if covered {
             hi = mid;
         } else {
             lo = mid + 1;
         }
     }
     Ok(lo)
-}
-
-/// Boundary-safe $k \ln(k / n)$ using the exact continuous limit $0 \ln 0 = 0$.
-#[inline]
-fn k_ln_k_over_n(k: usize, n: usize) -> f64 {
-    if k == 0 || k == n {
-        0.0
-    } else {
-        let kf = k as f64;
-        kf * (kf / n as f64).ln()
-    }
 }
 
 /// Exact $\chi^2_1$ right-tail probability $\mathbb{P}(\chi^2_1 \ge x) = \operatorname{erfc}(\sqrt{x / 2})$.
@@ -419,7 +472,8 @@ pub fn basel_traffic_light(
     };
 
     let binomial_cdf = binomial_cdf_at(observations, exceptions, confidence)?;
-    let binomial_upper_tail = binomial_upper_tail_at(observations, exceptions, confidence)?;
+    let binomial_upper_tail =
+        binomial_upper_tail_at(observations, exceptions, confidence)?.to_f64();
 
     Ok(BaselTrafficLightResult {
         observations,
@@ -435,25 +489,91 @@ pub fn basel_traffic_light(
     })
 }
 
-/// Nonnegative contribution x log(x/e) - (x-e) to the binomial log likelihood ratio.
-fn deviance_term(x: f64, expected: f64) -> f64 {
-    let delta = x - expected;
-    if delta.abs() > 0.5 * expected {
-        let ratio = x / expected;
-        let log_ratio = if ratio.is_finite() {
-            ratio.ln()
-        } else {
-            // A subnormal nominal probability can overflow the ratio.
-            x.ln() - expected.ln()
-        };
-        return x * log_ratio - delta;
+// x log(x/e) - (x-e). Supply the residual separately to retain nearly
+// independent counts and departures from the nominal failure probability.
+pub(crate) fn deviance_term<T: Real>(x: T, expected: T, delta: T) -> T {
+    if x.val() == 0. {
+        return expected;
+    }
+    if delta.val().abs() > 0.5 * expected.val() {
+        return x * ql_math::scaled_math::log_ratio(x, expected) - delta;
     }
     let u = delta / expected;
-    if u.abs() < 1e-3 {
+    if u.val().abs() < 1e-3 {
         // (1+u) log(1+u) - u, expanded about the null.
-        return delta * u * (0.5 - u * (1. / 6. - u * (1. / 12. - u * (1. / 20. - u / 30.))));
+        let mut series = T::zero();
+        for k in (2..=8.max(T::derivative_order() + 5)).rev() {
+            series = T::from_f64(1. / (k * (k - 1)) as f64) - u * series;
+        }
+        return delta * u * series;
     }
     x * u.ln_1p() - delta
+}
+
+pub(crate) fn coverage_lr<T: Real>(hits: T, misses: T, p: T, q: T) -> T {
+    let n = hits + misses;
+    if hits.val() == 0. {
+        return -misses * (if p.val() < 0.5 { (-p).ln_1p() } else { q.ln() }) * 2.;
+    }
+    if misses.val() == 0. {
+        return -hits * (if q.val() < 0.5 { (-q).ln_1p() } else { p.ln() }) * 2.;
+    }
+    let delta = if p.val() < 0.5 {
+        (-n).mul_add(p, hits)
+    } else {
+        n.mul_add(q, -misses)
+    };
+    (deviance_term(hits, n * p, delta) + deviance_term(misses, n * q, -delta)) * 2.
+}
+
+pub(crate) fn kupiec_lr<T: Real>(observations: usize, exceptions: usize, confidence: T) -> T {
+    if observations == 0 {
+        return T::zero();
+    }
+    let x = exceptions as f64;
+    let y = (observations - exceptions) as f64;
+    let q = confidence.val();
+    let p = 1. - q;
+    let lr_uc = if observations as u64 > 1 << 53 && x > 0. && y > 0. {
+        // Keep a one-count deviation visible even above the binary64 integer limit.
+        let exact = |n: usize| {
+            let high = n as f64;
+            Wide::from_dd_exp2(high, (n as i128 - high as i128) as f64, 0)
+        };
+        let n = exact(observations);
+        let d = (n * q - exact(observations - exceptions)).to_f64();
+        (deviance_term(x, (n * p).to_f64(), d) + deviance_term(y, (n * q).to_f64(), -d)) * 2.
+    } else {
+        coverage_lr(x, y, p, q)
+    };
+    if !confidence.has_nonzero_derivative_lanes() {
+        return T::from_f64(lr_uc);
+    }
+    // Only the nominal likelihood depends on the confidence. For higher
+    // orders keep its full variation about the stable primal value.
+    if T::derivative_order() > 2 {
+        let h = confidence - q;
+        let mut value = T::from_f64(lr_uc);
+        if x > 0. {
+            value -= (-h / p).ln_1p() * (2. * x);
+        }
+        if y > 0. {
+            value -= (h / q).ln_1p() * (2. * y);
+        }
+        return value;
+    }
+    let q = Wide::from_f64(q);
+    let p = Wide::from_f64(1.) - q;
+    let a = Wide::from_f64(2. * x) / p;
+    let b = Wide::from_f64(2. * y) / q;
+    T::lift_jet2(
+        &[confidence],
+        lr_uc,
+        &Jet2Term {
+            grad: [a - b],
+            hess: [[a / p + b / q]],
+        },
+    )
 }
 
 /// Kupiec (1995) Proportion-of-Failures (`POF`) unconditional coverage test with exact
@@ -473,37 +593,55 @@ pub fn kupiec_pof_test(
         });
     }
     validate_confidence(confidence)?;
-
-    let n = observations as f64;
-    let x = exceptions as f64;
-    let q = confidence;
-    let p = 1.0 - q;
-    let p_hat = x / n;
-    let y = (observations - exceptions) as f64;
-
-    let lr_uc = if exceptions == 0 {
-        // Exact limit as p_hat -> 0+: -2 * N * ln(1 - p) = -2 * N * ln(q)
-        -2.0 * n * q.ln()
-    } else if exceptions == observations {
-        // Exact limit as p_hat -> 1-: -2 * N * ln(p)
-        -2.0 * n * (-q).ln_1p()
-    } else {
-        2.0 * (deviance_term(x, n * p) + deviance_term(y, n * q))
-    };
+    let lr_uc = kupiec_lr(observations, exceptions, confidence);
 
     Ok(KupiecPofResult {
         observations,
         exceptions,
         confidence,
-        nominal_failure_rate: p,
-        empirical_failure_rate: p_hat,
+        nominal_failure_rate: 1. - confidence,
+        empirical_failure_rate: exceptions as f64 / observations as f64,
         lr_uc,
         p_value: chi2_df1_sf(lr_uc),
     })
 }
 
-/// Christoffersen (1998) Markov independence ($LR_{\text{ind}}$) and conditional coverage
-/// ($LR_{\text{cc}} = LR_{\text{uc}} + LR_{\text{ind}}$) tests over a binary exception sequence.
+pub(crate) fn exception_counts(flags: impl IntoIterator<Item = bool>) -> (usize, [usize; 4]) {
+    let mut previous = None;
+    let mut exceptions = 0;
+    let mut counts = [0; 4];
+    for flag in flags {
+        let hit = usize::from(flag);
+        exceptions += hit;
+        if let Some(prev) = previous {
+            counts[prev * 2 + hit] += 1;
+        }
+        previous = Some(hit);
+    }
+    (exceptions, counts)
+}
+
+pub(crate) fn independence_lr<T: Real>([a, b, c, d]: [T; 4]) -> T {
+    let n0 = a + b;
+    let n1 = c + d;
+    let m = n0 + n1;
+    if n0.val() == 0. || n1.val() == 0. {
+        return T::zero();
+    }
+    // All four observed-minus-expected cells have the same magnitude.
+    let one = Wide::from_f64(1.);
+    let delta = T::sum_products(&[(one, [a, d]), (-one, [b, c])]) / m;
+    (deviance_term(a, n0 * (a + c) / m, delta)
+        + deviance_term(b, n0 * (b + d) / m, -delta)
+        + deviance_term(c, n1 * (a + c) / m, -delta)
+        + deviance_term(d, n1 * (b + d) / m, delta))
+        * 2.
+}
+
+/// [Christoffersen (1998), pp. 845–847](https://users.ssc.wisc.edu/~behansen/718/Christoffersen1998.pdf#page=7).
+/// Condition on the first flag in both likelihoods. The coverage term in
+/// `lr_cc` counts `n01 + n11` hits in `N - 1` transitions. A single flag
+/// gives no transitions, zero log ratios and survival probabilities of one.
 pub fn christoffersen_test(
     exceptions: &[bool],
     confidence: f64,
@@ -514,21 +652,8 @@ pub fn christoffersen_test(
     validate_confidence(confidence)?;
 
     let observations = exceptions.len();
-    let total_exceptions = exceptions.iter().filter(|&&b| b).count();
-    let kupiec = kupiec_pof_test(observations, total_exceptions, confidence)?;
-
-    let mut n00 = 0usize;
-    let mut n01 = 0usize;
-    let mut n10 = 0usize;
-    let mut n11 = 0usize;
-    for w in exceptions.windows(2) {
-        match (w[0], w[1]) {
-            (false, false) => n00 += 1,
-            (false, true) => n01 += 1,
-            (true, false) => n10 += 1,
-            (true, true) => n11 += 1,
-        }
-    }
+    let (total_exceptions, counts) = exception_counts(exceptions.iter().copied());
+    let [n00, n01, n10, n11] = counts;
 
     let n0 = n00 + n01;
     let n1 = n10 + n11;
@@ -538,18 +663,8 @@ pub fn christoffersen_test(
     let pi_11 = (n1 > 0).then(|| n11 as f64 / n1 as f64);
     let pi_pooled = (m > 0).then(|| (n01 + n11) as f64 / m as f64);
 
-    let lr_ind = if m == 0 || n0 == 0 || n1 == 0 {
-        0.0
-    } else {
-        let ll_alt = k_ln_k_over_n(n00, n0)
-            + k_ln_k_over_n(n01, n0)
-            + k_ln_k_over_n(n10, n1)
-            + k_ln_k_over_n(n11, n1);
-        let ll_null = k_ln_k_over_n(n00 + n10, m) + k_ln_k_over_n(n01 + n11, m);
-        (2.0 * (ll_alt - ll_null)).max(0.0)
-    };
-
-    let lr_cc = kupiec.lr_uc + lr_ind;
+    let lr_ind = independence_lr(counts.map(|x| x as f64));
+    let lr_cc = kupiec_lr(m, n01 + n11, confidence) + lr_ind;
 
     Ok(ChristoffersenResult {
         observations,
@@ -626,6 +741,16 @@ fn validate_joint_forecast<T: Real>(
     Ok(())
 }
 
+fn scaled_tail_ratio<T: Real>(loss: T, es: T, count: f64) -> T {
+    // Dividing in this order avoids overflowing a single ratio or ES times
+    // the count when their final quotient is representable.
+    if count > 1. && es.val() < 1. {
+        loss / (es * count)
+    } else {
+        loss / es / count
+    }
+}
+
 /// Mean FZ0 loss for joint VaR and ES forecasts (Patton, Ziegel & Chen, 2019, Eq. 6).
 /// Lower is better on the same P&L series. Loss is negative P&L and forecasts
 /// satisfy `0 < VaR <= ES`. At equality of loss and VaR, AD follows the
@@ -640,21 +765,16 @@ pub fn try_fz0_score<T: Real>(
         validate_tail_series(pnls, vars, expected_shortfalls, confidence)?;
         let n = pnls.len() as f64;
         let tail = n * (1. - confidence);
-        let mut score = T::zero();
+        let mut score = OrderedRiskSum::default();
         for i in 0..pnls.len() {
             let (pnl, var, es) = (pnls[i], vars[i], expected_shortfalls[i]);
             validate_joint_forecast("FZ0", i, pnl, var, es)?;
-            score += (es.ln() + (var - es) / es) / n;
+            score.add((es.ln() + (var - es) / es) / n);
             if -pnl.val() > var.val() {
-                let excess = -pnl - var;
-                // Avoid overflow of the daily score or of ES times the tail count.
-                score += if tail > 1. && es.val() < 1. {
-                    excess / (es * tail)
-                } else {
-                    excess / es / tail
-                };
+                score.add(scaled_tail_ratio(-pnl - var, es, tail));
             }
         }
+        let score = score.value();
         if !score.all_lanes_finite() {
             return Err(MarketRiskBacktestError::NonFiniteValue("FZ0 score"));
         }
@@ -689,7 +809,6 @@ pub fn try_es_murphy_diagram(
     es_b: &[f64],
     confidence: f64,
 ) -> Result<Vec<EsMurphyPoint>, MarketRiskBacktestError> {
-    use ql_ad::ScaledJetCoeff as Wide;
     use std::collections::BTreeMap;
 
     validate_tail_series(pnls, vars_a, es_a, confidence)?;
@@ -773,11 +892,28 @@ pub fn try_acerbi_szekely_z1_z2<T: Real>(
     exception_threshold: f64,
 ) -> Result<(Option<T>, T, usize), MarketRiskBacktestError> {
     TapeScope::rollback_on_err(|| {
-        validate_tail_series(pnls, vars, expected_shortfalls, confidence)?;
-        validate_threshold(exception_threshold)?;
-        acerbi_statistics(pnls, vars, expected_shortfalls, confidence, |i| {
-            -pnls[i].val() > vars[i].val() + exception_threshold
-        })
+        let (mean, z2, n_exc) = acerbi_tail_ratios(
+            pnls,
+            vars,
+            expected_shortfalls,
+            confidence,
+            exception_threshold,
+        )?;
+        Ok((mean.map(|r| T::one() - r), z2, n_exc))
+    })
+}
+
+fn acerbi_tail_ratios<T: Real>(
+    pnls: &[T],
+    vars: &[T],
+    expected_shortfalls: &[T],
+    confidence: f64,
+    exception_threshold: f64,
+) -> Result<(Option<T>, T, usize), MarketRiskBacktestError> {
+    validate_tail_series(pnls, vars, expected_shortfalls, confidence)?;
+    validate_threshold(exception_threshold)?;
+    acerbi_statistics(pnls, vars, expected_shortfalls, confidence, |i| {
+        -pnls[i].val() > vars[i].val() + exception_threshold
     })
 }
 
@@ -788,24 +924,34 @@ fn acerbi_statistics<T: Real>(
     confidence: f64,
     is_exception: impl Fn(usize) -> bool,
 ) -> Result<(Option<T>, T, usize), MarketRiskBacktestError> {
-    let mut ratio_sum = T::zero();
+    let n = pnls.len() as f64;
     let mut n_exc = 0usize;
+    let mut scale = 1.;
     for i in 0..pnls.len() {
         validate_tail_row(i, pnls[i], vars[i], expected_shortfalls[i])?;
         if is_exception(i) {
-            ratio_sum += -pnls[i] / expected_shortfalls[i];
             n_exc += 1;
+            if pnls[i].val().abs() / expected_shortfalls[i].val() >= f64::MAX / n {
+                scale = n;
+            }
         }
     }
 
-    let z1 = (n_exc > 0).then(|| T::one() - ratio_sum / T::from_f64(n_exc as f64));
-    let z2 = T::one() - ratio_sum / T::from_f64(pnls.len() as f64 * (1.0 - confidence));
-    if z1.is_some_and(|v| !v.all_lanes_finite()) || !z2.all_lanes_finite() {
+    let mut ratio_sum = OrderedRiskSum::default();
+    for i in 0..pnls.len() {
+        if is_exception(i) {
+            ratio_sum.add(scaled_tail_ratio(-pnls[i], expected_shortfalls[i], scale));
+        }
+    }
+    let ratio_sum = ratio_sum.value();
+    let mean = (n_exc > 0).then(|| ratio_sum / (n_exc as f64 / scale));
+    let z2 = T::one() - ratio_sum / ((n / scale) * (1.0 - confidence));
+    if mean.is_some_and(|v| !v.all_lanes_finite()) || !z2.all_lanes_finite() {
         return Err(MarketRiskBacktestError::NonFiniteValue(
             "Acerbi-Szekely Z1/Z2",
         ));
     }
-    Ok((z1, z2, n_exc))
+    Ok((mean, z2, n_exc))
 }
 
 /// Acerbi–Szekely (2014) Expected Shortfall backtest returning `Z_1`, `Z_2`, and tail ratio diagnostics.
@@ -816,7 +962,7 @@ pub fn acerbi_szekely_es_backtest(
     confidence: f64,
     exception_threshold: f64,
 ) -> Result<AcerbiSzekelyBacktestResult, MarketRiskBacktestError> {
-    let stats = try_acerbi_szekely_z1_z2(
+    let stats = acerbi_tail_ratios(
         pnls,
         vars,
         expected_shortfalls,
@@ -829,15 +975,15 @@ pub fn acerbi_szekely_es_backtest(
 fn acerbi_report(
     observations: usize,
     confidence: f64,
-    (z1, z2, exceptions): (Option<f64>, f64, usize),
+    (mean, z2, exceptions): (Option<f64>, f64, usize),
 ) -> AcerbiSzekelyBacktestResult {
     AcerbiSzekelyBacktestResult {
         observations,
         exceptions,
         confidence,
-        z1,
+        z1: mean.map(|v| 1. - v),
         z2,
-        mean_exceedance_loss_to_es_ratio: z1.map(|v| 1.0 - v),
+        mean_exceedance_loss_to_es_ratio: mean,
     }
 }
 
@@ -928,18 +1074,23 @@ impl MarketRiskBacktester {
                 empirical_var_and_es(benchmark_pnls, self.confidence)
             }
             BacktestBenchmarkKind::ParametricNormal => {
-                // Normalize before squaring and restore cash units only after combining moments.
-                if scale == 0.0 {
-                    return Ok((0.0, 0.0));
+                if benchmark_pnls.len() == 1 || scale == 0. {
+                    let loss = -benchmark_pnls[0];
+                    return Ok((loss, loss));
                 }
-                let n = benchmark_pnls.len();
-                let sample = benchmark_pnls.iter().map(|x| x / scale);
-                let mean = sample.clone().sum::<f64>() / n as f64;
-                let squares = sample.map(|x| (x - mean).powi(2)).sum::<f64>();
-                let std_dev = (squares / (n - 1).max(1) as f64).sqrt();
+                // Binary scaling preserves a narrow spread. Restore cash
+                // only after combining mean and sample standard deviation.
+                let unit = scalbn(0.5, frexp(scale).1);
+                let mut sample = MonteCarloMoments::in_path_order();
+                let invalid = |_| MarketRiskBacktestError::NonFiniteValue("benchmark moments");
+                for &pnl in benchmark_pnls {
+                    sample.push(pnl / unit).map_err(invalid)?;
+                }
+                let (mean, se) = sample.estimate().map_err(invalid)?;
+                let std_dev = se * (sample.count() as f64).sqrt();
                 let var = gaussian_var(mean, std_dev, self.confidence);
                 let es = gaussian_expected_shortfall(mean, std_dev, self.confidence);
-                (var * scale, es * scale)
+                (var * unit, es * unit)
             }
             BacktestBenchmarkKind::SimmMargin => return Err(MarketRiskBacktestError::InvalidBenchmark(
                 "SimmMargin thresholds are supplied externally via backtest_var or backtest_bilateral_simm".into(),
@@ -1128,7 +1279,7 @@ impl MarketRiskBacktester {
 
         let mut flags = Vec::with_capacity(n);
         let mut exception_indices = Vec::new();
-        let mut threshold_sum = 0.0_f64;
+        let mut thresholds = AntitheticMean::new(false);
         let mut max_loss = f64::NEG_INFINITY;
 
         for i in 0..n {
@@ -1150,7 +1301,7 @@ impl MarketRiskBacktester {
             if loss > max_loss {
                 max_loss = loss;
             }
-            threshold_sum += thr;
+            thresholds.push(thr);
             let eff_thr = match benchmark {
                 BacktestBenchmarkKind::SimmMargin => thr.max(self.exception_threshold),
                 _ => thr + self.exception_threshold,
@@ -1163,11 +1314,9 @@ impl MarketRiskBacktester {
         }
 
         let exceptions = exception_indices.len();
-        let mean_risk_threshold = if threshold_sum.is_finite() {
-            threshold_sum / n as f64
-        } else {
-            vars_or_margins.iter().map(|v| v / f64::MAX).sum::<f64>() / n as f64 * f64::MAX
-        };
+        let mean_risk_threshold = thresholds
+            .finish()
+            .map_err(|_| MarketRiskBacktestError::NonFiniteValue("mean threshold"))?;
         let basel = basel_traffic_light(n, exceptions, self.confidence, self.rag_levels)?;
         let kupiec = kupiec_pof_test(n, exceptions, self.confidence)?;
         let christoffersen = christoffersen_test(&flags, self.confidence)?;

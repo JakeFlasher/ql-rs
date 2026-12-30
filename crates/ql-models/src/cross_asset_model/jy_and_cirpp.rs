@@ -1,121 +1,27 @@
 //! Jarrow–Yildirim 2-factor inflation (`InfJyComponent`), Brigo–Mercurio / ORE shifted CIR++
 //! stochastic credit (`CrCirppComponent`), and cross-asset projection (`ProjectedCrossAssetModel`).
 
+use super::heston_sv::{
+    HestonQeMoments, smooth_cir_qe, smooth_quintic, smooth_softplus, smooth_upper_bound,
+};
 use super::lgm1f::merge_sorted_knots;
 use super::{
-    ComSchwartzComponent, CrLgm1fComponent, CrossAssetCurveProvider, CrossAssetError as E,
-    CrossAssetModel, CrossAssetStepPropagator, EqBsComponent, FxBsComponent, InfDkComponent,
-    IrLgm1fParametrization, integrate_piecewise_1d, pivoted_cholesky_psd,
-    validate_correlation_matrix,
+    CamResult, ComSchwartzComponent, CrLgm1fComponent, CrossAssetCurveProvider,
+    CrossAssetError as E, CrossAssetModel, CrossAssetStepPropagator, EqBsComponent, FxBsComponent,
+    InfDkComponent, IrLgm1fParametrization, cfin, cnneg, cpos, cwin, integrate_arr,
+    integrate_piecewise_1d, pivoted_cholesky_psd, req,
 };
-use crate::cev_gjr_clv::nc_chi2_cdf;
-use ql_ad::{Dual2, Real, TapeScope, try_ift_lift_1d};
+use crate::cir_and_ghw::{CirOptionFlow, CirShortRateParams, jamshidian_cir_bond_option};
+use ql_ad::{Dual, Real, TapeScope, try_ift_lift_1d_iterated};
 use ql_curves::YieldTermStructure;
-use ql_math::ou_moments::decay_ratio;
-use ql_math::quadrature::gauss_legendre;
-use ql_math::{brent_solve, brent_solve_ad_analytic, cir_riccati};
-use ql_vol::{bachelier_price, black76_undiscounted, implied_black_vol, implied_normal_vol};
+use ql_math::{brent_solve, cir_riccati};
+use ql_vol::{
+    bachelier_price, black76_undiscounted, black76_with_difference, implied_black_vol,
+    implied_black_with_difference, implied_normal_vol,
+};
 
-type CamResult<R> = Result<R, E>;
-
-fn req(ok: bool, err: E) -> CamResult<()> {
-    if ok { Ok(()) } else { Err(err) }
-}
-fn cpos<T: Real>(x: T, m: &'static str) -> CamResult<T> {
-    req(x.all_lanes_finite() && x.val() > 0.0, E::NonFiniteInput(m)).map(|()| x)
-}
-fn cfin<T: Real>(x: T, m: &'static str) -> CamResult<T> {
-    req(x.all_lanes_finite(), E::NonFiniteInput(m)).map(|()| x)
-}
-fn cnneg<T: Real>(x: T, m: &'static str) -> CamResult<T> {
-    req(x.all_lanes_finite() && x.val() >= 0.0, E::NonFiniteInput(m)).map(|()| x)
-}
-fn cwin(t0: f64, t1: f64, strict: bool, m: &'static str) -> CamResult<()> {
-    let ok =
-        t0.is_finite() && t1.is_finite() && t0 >= 0.0 && if strict { t1 > t0 } else { t1 >= t0 };
-    req(ok, E::InvalidTimeWindow(m))
-}
 fn cal_err<Err>(step: usize, reason: &'static str) -> impl FnOnce(Err) -> E {
     move |_| E::CalibrationFailed { step, reason }
-}
-
-fn integrate_arr<T: Real, const N: usize>(
-    t0: f64,
-    t1: f64,
-    knots: &[f64],
-    rate_scale: f64,
-    mut f: impl FnMut(f64) -> [T; N],
-) -> [T; N] {
-    let mut tot = [T::zero(); N];
-    if t1 <= t0 {
-        return tot;
-    }
-    let (rule, rate) = (gauss_legendre(16), rate_scale.max(1.0));
-    let mut bnd = vec![t0];
-    bnd.extend(
-        knots
-            .iter()
-            .copied()
-            .filter(|&k| k > t0 + 1e-13 && k < t1 - 1e-13),
-    );
-    bnd.push(t1);
-    for w in bnd.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        if b - a <= 1e-13 {
-            continue;
-        }
-        let n = (((b - a) * rate).ceil() as usize).clamp(1, 64);
-        let h = (b - a) / (n as f64);
-        for s in 0..n {
-            let sa = a + (s as f64) * h;
-            let sb = if s + 1 == n { b } else { sa + h };
-            let (mid, half, mut sub) = (0.5 * (sa + sb), 0.5 * (sb - sa), [T::zero(); N]);
-            for (&qx, &qw) in rule.nodes().iter().zip(rule.weights()) {
-                let v = f(mid + half * qx);
-                for i in 0..N {
-                    sub[i] += v[i] * qw;
-                }
-            }
-            for i in 0..N {
-                tot[i] += sub[i] * half;
-            }
-        }
-    }
-    tot
-}
-
-fn solve_strip_quad<T: Real>(
-    dt: f64,
-    b: T,
-    d: T,
-    scale: f64,
-    step: usize,
-    expiry: f64,
-) -> CamResult<T> {
-    let (disc, tol, arb) = (
-        b * b - d * dt,
-        1e-14 * scale.max(1.0),
-        E::CalendarArbitrage { step, expiry },
-    );
-    req(disc.val() >= -tol, arb.clone())?;
-    let sd = if disc.val() <= 0.0 {
-        T::zero()
-    } else {
-        disc.sqrt()
-    };
-    let root = if b.val() > 0.0 {
-        req(d.val() <= tol, arb)?;
-        if d.val() > 0.0 {
-            T::zero()
-        } else {
-            -d / (b + sd)
-        }
-    } else {
-        let r = (-b + sd) / dt;
-        req(r.val() >= -1e-14, arb)?;
-        if r.val() < 0.0 { T::zero() } else { r }
-    };
-    cfin(root, "calibrated CPI volatility")
 }
 
 // =============================================================================
@@ -189,25 +95,44 @@ fn yoy_res<U: Real>(
     s: U,
     tk: f64,
     dt: f64,
-    c: [U; 6],
+    c: [U; 5],
     k_opt: Option<U>,
     cap: bool,
     norm: bool,
 ) -> U {
-    let var = c[0] + c[1] * (s * 2.0) + s * s * dt;
+    let exposure = s + c[1];
+    let var = c[0] + exposure * exposure * dt;
     let vol = if var.val() > 0.0 {
         (var / tk).sqrt()
     } else {
         U::zero()
     };
-    let fwd = c[2] * (c[3] + c[4] * s).exp();
-    let (k, t) = (k_opt.unwrap_or(fwd), U::from_f64(tk));
+    let log_fwd = c[2] + c[3] * s;
+    let log_k = k_opt.unwrap_or(log_fwd);
+    let gap = exp_spread(log_fwd, log_k);
+    let t = U::from_f64(tk);
+    // For a normal quote both models have the same intrinsic value.
+    let side = if norm { gap.val() <= 0. } else { cap };
     let tp = if norm {
-        bachelier_price(fwd, k, c[5], t, U::one(), cap)
+        bachelier_price(gap, U::zero(), c[4], t, U::one(), side)
     } else {
-        c[5]
+        c[4]
     };
-    black76_undiscounted(fwd, k, vol, t, cap) - tp
+    black76_with_difference(log_fwd.exp(), log_k.exp(), gap, vol, t, side) - tp
+}
+
+fn log_compound<T: Real>(rate: T, tenor: f64) -> CamResult<T> {
+    cpos(T::one() + rate, "inflation strike > -1")?;
+    cfin(rate.ln_1p() * tenor, "inflation log strike")
+}
+
+// exp(a)-exp(b), including spreads smaller than an ulp of either level.
+fn exp_spread<T: Real>(a: T, b: T) -> T {
+    if a.val() >= b.val() {
+        -a.exp() * (b - a).exp_m1()
+    } else {
+        b.exp() * (a - b).exp_m1()
+    }
 }
 
 /// Jarrow–Yildirim (`INF-JY`) 2-factor inflation model coupled with a domestic nominal
@@ -240,13 +165,7 @@ impl<T: Real> InfJyComponent<T> {
     ) -> CamResult<Self> {
         TapeScope::rollback_on_err(|| {
             let cpi_index = FxBsComponent::piecewise(base_cpi, cpi_vol_times, cpi_vols)?;
-            let o = T::one();
-            let corr = vec![
-                vec![o, rho_nom_real, rho_nom_cpi],
-                vec![rho_nom_real, o, rho_real_cpi],
-                vec![rho_nom_cpi, rho_real_cpi, o],
-            ];
-            validate_correlation_matrix(&corr, 3)?;
+            super::calibration::validate_fx_correlations(rho_nom_real, rho_nom_cpi, rho_real_cpi)?;
             Ok(Self {
                 nominal_ir,
                 real_ir,
@@ -312,19 +231,15 @@ impl<T: Real> InfJyComponent<T> {
     }
 
     fn knots(&self) -> Vec<f64> {
-        let ir = merge_sorted_knots(self.nominal_ir.knot_times(), self.real_ir.knot_times());
-        merge_sorted_knots(&ir, self.cpi_index.knot_times())
+        super::calibration::collect_cc_lgm_fx_knots(
+            &self.nominal_ir,
+            &self.real_ir,
+            self.cpi_index.knot_times(),
+        )
     }
 
     fn max_rate(&self) -> f64 {
-        self.nominal_ir
-            .segments
-            .iter()
-            .chain(&self.real_ir.segments)
-            .fold(1.0_f64, |m, s| {
-                m.max(s.kappa.val().abs() * 2.0)
-                    .max(s.alpha_rate.val().abs() * 2.0)
-            })
+        super::calibration::max_pair_rate_scale(&self.nominal_ir, &self.real_ir)
     }
 
     /// Instantaneous deterministic drift $\gamma_r(u)$ of $z_r(u)$ under $\mathbb{Q}^{N_0}$.
@@ -335,43 +250,76 @@ impl<T: Real> InfJyComponent<T> {
             - self.rho_real_cpi * ar * self.sigma_cpi(u)
     }
 
-    fn strip_bc(&self, a: f64, b: f64, big_t: f64, knots: &[f64], rate: f64) -> (T, T) {
-        let (nir, rir) = (&self.nominal_ir, &self.real_ir);
-        let (hn_t, hr_t) = (nir.h(big_t), rir.h(big_t));
-        let [bc, cc] = integrate_arr(a, b, knots, rate, |u| {
-            let (gn, gr) = (
-                (hn_t - nir.h(u)) * nir.alpha(u),
-                (hr_t - rir.h(u)) * rir.alpha(u),
-            );
-            [
-                self.rho_nom_cpi * gn - self.rho_real_cpi * gr,
-                gn * gn + gr * gr - self.rho_nom_real * gn * gr * 2.0,
-            ]
+    fn rate_projection(&self, start: f64, end: f64) -> Option<super::HwProjection<T>> {
+        super::HwProjection::fx(
+            (&self.nominal_ir, self.rho_nom_cpi, T::zero()),
+            (&self.real_ir, self.rho_real_cpi, T::zero()),
+            self.rho_nom_real,
+            start,
+            end,
+        )
+    }
+
+    fn strip_projection(
+        &self,
+        a: f64,
+        b: f64,
+        maturity: f64,
+        knots: &[f64],
+        rate: f64,
+    ) -> super::HwMoments<T> {
+        if let Some(hw) = self.rate_projection(a, maturity) {
+            return hw.moments(a, b);
+        }
+        let nominal = self.nominal_ir.bond_loading(maturity);
+        let real = self.real_ir.bond_loading(maturity);
+        let project = |d: T, f: T| self.rho_nom_cpi * d - self.rho_real_cpi * f;
+        let u = super::IntegrationNode::exact(a);
+        let base = project(nominal(u), real(u));
+        let [mean, second] = integrate_arr(a, b, knots, rate, b - a, |u| {
+            let (d, f) = (nominal(u), real(u));
+            let x = project(d, f) - base;
+            let residual =
+                super::fx_residual(d, f, self.rho_nom_real, self.rho_nom_cpi, self.rho_real_cpi);
+            [x, residual + x * x]
         });
-        (bc, cc)
+        super::HwMoments {
+            spot: base + mean,
+            spot_low: 0.,
+            var: T::zero(),
+            drift: T::zero(),
+            residual: second - mean * mean,
+        }
     }
 
     fn quote_var(
         q: JyInflationOptionQuoteKind<T>,
-        fwd: T,
-        k: T,
+        log_fwd: T,
+        log_k: T,
         df: T,
         exp: f64,
         cap: bool,
         step: usize,
     ) -> CamResult<T> {
         let t = T::from_f64(exp);
+        let gap = exp_spread(log_fwd, log_k);
+        let cap = if matches!(q, JyInflationOptionQuoteKind::NormalVol(_)) {
+            gap.val() <= 0.
+        } else {
+            cap
+        };
         let und = match q {
             JyInflationOptionQuoteKind::BlackVol(v) => {
                 let v = cpos(v, "Black vol > 0")?;
                 return Ok(v * v * exp);
             }
             JyInflationOptionQuoteKind::NormalVol(v) => {
-                bachelier_price(fwd, k, cpos(v, "Normal vol > 0")?, t, T::one(), cap)
+                bachelier_price(gap, T::zero(), cpos(v, "Normal vol > 0")?, t, T::one(), cap)
             }
             JyInflationOptionQuoteKind::Price(pv) => cpos(pv, "quote price > 0")? / df,
         };
-        let bv = implied_black_vol(fwd, k, t, und, cap).map_err(cal_err(step, "Black vol"))?;
+        let bv = implied_black_with_difference(log_fwd.exp(), log_k.exp(), gap, t, und, cap)
+            .map_err(cal_err(step, "Black vol"))?;
         Ok(bv * bv * exp)
     }
 
@@ -391,7 +339,7 @@ impl<T: Real> InfJyComponent<T> {
             let pr0 = cpos(real.discount_factor(t0), "real DF")?;
             let pr1 = cpos(real.discount_factor(t1), "real DF")?;
             let (z, o) = (T::zero(), T::one());
-            if (t1 - t0).abs() <= 1e-15 {
+            if t1 == t0 {
                 let a_matrix = [[o, z, z], [z, o, z], [z, z, o]];
                 let z3 = [[z; 3]; 3];
                 return Ok(InfJyStep {
@@ -406,40 +354,32 @@ impl<T: Real> InfJyComponent<T> {
             }
 
             let (nir, rir) = (&self.nominal_ir, &self.real_ir);
-            let (hn0, hn1, hr0, hr1) = (nir.h(t0), nir.h(t1), rir.h(t0), rir.h(t1));
-            let a_matrix = [[o, z, z], [z, o, z], [hn1 - hn0, -(hr1 - hr0), o]];
+            let (n, r) = (nir.interval(t0, t1), rir.interval(t0, t1));
+            let a_matrix = [[o, z, z], [z, o, z], [n.dh, -r.dh, o]];
             let (rnr, rni, rri) = (self.rho_nom_real, self.rho_nom_cpi, self.rho_real_cpi);
-
-            let [m_zr, conv_rem, cross, c01, c02, c12, c22] =
-                integrate_arr(t0, t1, &self.knots(), self.max_rate(), |u| {
-                    let (hn, an) = (nir.h(u), nir.alpha(u));
-                    let (hr, ar, si) = (rir.h(u), rir.alpha(u), self.sigma_cpi(u));
-                    let gr_d = -hr * ar * ar + rnr * hn * an * ar - rri * ar * si;
-                    let (gn, gr) = ((hn1 - hn) * an, (hr1 - hr) * ar);
-                    let c_rem = ((hn1 - hn) * (hn1 + hn) * an * an
-                        - (hr1 - hr) * (hr1 + hr) * ar * ar)
-                        * 0.5;
+            let (nominal, real_loading) = (nir.bond_loading(t1), rir.bond_loading(t1));
+            let [c01, c02, c12, c22] =
+                integrate_arr(t0, t1, &self.knots(), self.max_rate(), 1., |node| {
+                    let u = node.time;
+                    let (an, ar, si) = (nir.alpha(u), rir.alpha(u), self.sigma_cpi(u));
+                    let (gn, gr) = (nominal(node), real_loading(node));
                     [
-                        gr_d,
-                        c_rem,
-                        rni * hn * an * si - (hr1 - hr) * gr_d,
                         rnr * an * ar,
                         an * (gn - rnr * gr + rni * si),
                         ar * (rnr * gn - gr + rri * si),
-                        gn * gn + gr * gr + si * si - rnr * gn * gr * 2.0
+                        super::rate_spread_variance(gn, gr, rnr)
+                            + si * si
                             + si * (rni * gn - rri * gr) * 2.0,
                     ]
                 });
-
-            let c_base = ((hn1 - hn0) * (hn1 + hn0) * nir.zeta(t0)
-                - (hr1 - hr0) * (hr1 + hr0) * rir.zeta(t0))
-                * 0.5;
-            let m_y = ((pn0 / pn1) * (pr1 / pr0)).ln()
-                - (self.cpi_variance(t1) - self.cpi_variance(t0)) * 0.5
-                + c_base
-                + conv_rem
-                + cross;
-            let (c00, c11) = (nir.zeta(t1) - nir.zeta(t0), rir.zeta(t1) - rir.zeta(t0));
+            let c11 = rir.zeta_increment(t0, t1);
+            let m_zr = n.h_end * c01 - r.h_end * c11 - c12;
+            let carry = ql_curves::log_discount_ratio(nom, t0, pn0, t1, pn1)
+                - ql_curves::log_discount_ratio(real, t0, pr0, t1, pr1);
+            let m_y = super::fx_step_drift(carry, &n, &r, c02, c22);
+            cfin(m_y, "JY CPI step drift")?;
+            cfin(m_zr, "JY real-rate step drift")?;
+            let c00 = nir.zeta_increment(t0, t1);
             let (l, active_rank) =
                 pivoted_cholesky_psd(&[c00, c01, c02, c01, c11, c12, c02, c12, c22], 3)?;
             Ok(InfJyStep {
@@ -468,7 +408,11 @@ impl<T: Real> InfJyComponent<T> {
                 cfin(x, "JY state0")?;
             }
             let step = self.step_kernel(nom, real, t0, t1)?;
-            Ok((step.mean_given(state0), step.covariance))
+            let mean = step.mean_given(state0);
+            for &x in &mean {
+                cfin(x, "JY conditional mean")?;
+            }
+            Ok((mean, step.covariance))
         })
     }
 
@@ -487,16 +431,9 @@ impl<T: Real> InfJyComponent<T> {
         state: [T; 3],
     ) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
-            cfin(state[2], "JY y_cpi")?;
-            let pn = cpos(
-                self.nominal_ir.try_discount_bond(nom, t, big_t, state[0])?,
-                "P_n",
-            )?;
-            let pr = cpos(
-                self.real_ir.try_discount_bond(real, t, big_t, state[1])?,
-                "P_r",
-            )?;
-            Ok(self.cpi_spot(state[2]) * pr / pn)
+            let growth = self.log_growth(nom, real, t, t, big_t, [state[0], state[1]])?;
+            let log_ratio = cfin(state[2], "JY y_cpi")? + growth;
+            cpos(self.base_cpi() * log_ratio.exp(), "JY forward CPI")
         })
     }
 
@@ -511,8 +448,11 @@ impl<T: Real> InfJyComponent<T> {
     ) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
             cwin(0.0, maturity, true, "ZCIIS maturity > 0")?;
-            let r = self.forward_cpi(nom, real, t, maturity, state)? / self.base_cpi();
-            Ok(r.powf(1.0 / maturity) - T::one())
+            let growth = self.log_growth(nom, real, t, t, maturity, [state[0], state[1]])?;
+            cfin(
+                ((cfin(state[2], "JY y_cpi")? + growth) / maturity).exp_m1(),
+                "ZCIIS fair rate",
+            )
         })
     }
 
@@ -531,15 +471,48 @@ impl<T: Real> InfJyComponent<T> {
     ) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
             cwin(0.0, maturity, true, "ZCIIS maturity > 0")?;
-            let k_g = cpos(T::one() + fixed_rate, "ZCIIS fixed_rate > -1")?.powf(maturity);
+            let strike = log_compound(fixed_rate, maturity)?;
             let pn = self
                 .nominal_ir
                 .try_discount_bond(nom, t, maturity, state[0])?;
-            let pr = self
-                .real_ir
-                .try_discount_bond(real, t, maturity, state[1])?;
-            let diff = cfin(state[2], "y_cpi")?.exp() * pr - pn * k_g;
-            Ok(cfin(notional, "notional")? * if receive_inflation { diff } else { -diff })
+            let growth = self.log_growth(nom, real, t, t, maturity, [state[0], state[1]])?;
+            let gap = exp_spread(cfin(state[2], "y_cpi")? + growth, strike);
+            let pv = cfin(notional, "notional")? * pn * gap;
+            cfin(if receive_inflation { pv } else { -pv }, "ZCIIS NPV")
+        })
+    }
+
+    // Pre-fixing variance and affine convexity coefficients on one CPI strip.
+    fn prefix(&self, a: f64, b: f64, s: f64, big_t: f64, knots: &[f64]) -> [T; 3] {
+        let integrand = |d, f, dn, fr| {
+            [
+                super::rate_spread_variance(d, f, self.rho_nom_real),
+                -f * (fr - self.rho_nom_real * dn),
+                f * self.rho_real_cpi,
+            ]
+        };
+        if let Some(hw) = self.rate_projection(a, big_t) {
+            let mut terms = [T::zero(); 3];
+            hw.integrate(b - a, |u, remaining, w| {
+                let elapsed = (s - b) + remaining;
+                let (d, f) = hw.delayed_loadings(s, elapsed);
+                let (dn, fr) = hw.loadings(a, u, elapsed);
+                for (total, val) in terms.iter_mut().zip(integrand(d, f, dn, fr)) {
+                    *total += val * w;
+                }
+            });
+            return terms;
+        }
+        let (nir, rir) = (&self.nominal_ir, &self.real_ir);
+        let (dh_n, dh_r) = (nir.h_increment(s, big_t), rir.h_increment(s, big_t));
+        let (n, r) = (nir.bond_loading(s), rir.bond_loading(s));
+        integrate_arr(a, b, knots, self.max_rate(), 1., |u| {
+            integrand(
+                dh_n * nir.alpha(u.time),
+                dh_r * rir.alpha(u.time),
+                n(u),
+                r(u),
+            )
         })
     }
 
@@ -548,19 +521,52 @@ impl<T: Real> InfJyComponent<T> {
         TapeScope::rollback_on_err(|| {
             cwin(t, s, false, "YoY 0 <= t <= S <= T")?;
             cwin(s, big_t, false, "YoY 0 <= t <= S <= T")?;
-            if (s - t).abs() <= 1e-15 || (big_t - s).abs() <= 1e-15 {
+            if s == t || big_t == s {
                 return Ok(T::zero());
             }
-            let (nir, rir) = (&self.nominal_ir, &self.real_ir);
-            let (hn_s, hr_s, hr_t) = (nir.h(s), rir.h(s), rir.h(big_t));
-            let inner = integrate_piecewise_1d(t, s, &self.knots(), self.max_rate(), |u| {
-                let (an, ar) = (nir.alpha(u), rir.alpha(u));
-                (hr_s - rir.h(u)) * ar * ar
-                    - self.rho_nom_real * (hn_s - nir.h(u)) * an * ar
-                    - self.rho_real_cpi * ar * self.sigma_cpi(u)
-            });
-            Ok((hr_s - hr_t) * inner)
+            let knots = merge_sorted_knots(self.nominal_ir.knot_times(), self.real_ir.knot_times());
+            let mut a = t;
+            let mut convexity = T::zero();
+            for b in self
+                .cpi_vol_knot_times()
+                .iter()
+                .copied()
+                .filter(|&x| x > t && x < s)
+                .chain([s])
+            {
+                let [_, base, slope] = self.prefix(a, b, s, big_t, &knots);
+                convexity += base + slope * self.sigma_cpi(a);
+                a = b;
+            }
+            cfin(convexity, "YoY convexity")
         })
+    }
+
+    fn log_growth(
+        &self,
+        nom: &impl YieldTermStructure<T>,
+        real: &impl YieldTermStructure<T>,
+        t: f64,
+        s: f64,
+        big_t: f64,
+        state: [T; 2],
+    ) -> CamResult<T> {
+        let c = self.yoy_convexity_exponent(t, s, big_t)?;
+        let n = self.nominal_ir.conditional_log_growth(
+            nom,
+            t,
+            cfin(state[0], "nominal state")?,
+            s,
+            big_t,
+        )?;
+        let r = self.real_ir.conditional_log_growth(
+            real,
+            t,
+            cfin(state[1], "real state")?,
+            s,
+            big_t,
+        )?;
+        cfin(n - r + c, "JY log forward growth")
     }
 
     /// Exact YoY swaplet forward ratio $\mathbb{E}_t^{\mathbb{Q}^T}[I(T)/I(S)]$ for $0 \le t \le S \le T$.
@@ -574,13 +580,10 @@ impl<T: Real> InfJyComponent<T> {
         state_ir: [T; 2],
     ) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
-            let c = self.yoy_convexity_exponent(t, s, big_t)?;
-            let (nir, rir) = (&self.nominal_ir, &self.real_ir);
-            let pn_s = cpos(nir.try_discount_bond(nom, t, s, state_ir[0])?, "P_n")?;
-            let pn_t = cpos(nir.try_discount_bond(nom, t, big_t, state_ir[0])?, "P_n")?;
-            let pr_s = cpos(rir.try_discount_bond(real, t, s, state_ir[1])?, "P_r")?;
-            let pr_t = cpos(rir.try_discount_bond(real, t, big_t, state_ir[1])?, "P_r")?;
-            Ok((pr_t / pn_t) / (pr_s / pn_s) * c.exp())
+            cpos(
+                self.log_growth(nom, real, t, s, big_t, state_ir)?.exp(),
+                "YoY forward ratio",
+            )
         })
     }
 
@@ -604,10 +607,10 @@ impl<T: Real> InfJyComponent<T> {
             let pn_t = self
                 .nominal_ir
                 .try_discount_bond(nom, t, big_t, state_ir[0])?;
-            let fwd = self.yoy_forward_ratio(nom, real, t, s, big_t, state_ir)?;
-            let diff = fwd - T::one() - cfin(fixed_rate, "fixed_rate")?;
-            let n = cfin(notional, "notional")?;
-            Ok(n * accrual * pn_t * if receive_inflation { diff } else { -diff })
+            let growth = self.log_growth(nom, real, t, s, big_t, state_ir)?;
+            let diff = growth.exp_m1() - cfin(fixed_rate, "fixed_rate")?;
+            let pv = cfin(notional, "notional")? * accrual * pn_t * diff;
+            cfin(if receive_inflation { pv } else { -pv }, "YoY swaplet NPV")
         })
     }
 
@@ -617,28 +620,31 @@ impl<T: Real> InfJyComponent<T> {
             cwin(s, big_t, true, "YoY option requires 0 <= S < T")?;
             let (nir, rir) = (&self.nominal_ir, &self.real_ir);
             let (knots, rate) = (self.knots(), self.max_rate());
-            let (hn_s, hn_t, hr_s, hr_t) = (nir.h(s), nir.h(big_t), rir.h(s), rir.h(big_t));
-            let (dhn, dhr) = (hn_t - hn_s, hr_t - hr_s);
-            let pre = if s > 0.0 {
-                let x =
-                    integrate_piecewise_1d(0.0, s, &knots, rate, |u| nir.alpha(u) * rir.alpha(u));
-                dhn * dhn * nir.zeta(s) + dhr * dhr * rir.zeta(s)
-                    - self.rho_nom_real * dhn * dhr * x * 2.0
+            let pre = if s > 0. {
+                self.prefix(0., s, s, big_t, &knots)[0]
             } else {
                 T::zero()
             };
+            let fx = super::AnalyticCcLgmFxOptionEngine {
+                ir_dom: nir,
+                ir_for: rir,
+                fx: &self.cpi_index,
+                rho_dom_for: self.rho_nom_real,
+                rho_dom_fx: self.rho_nom_cpi,
+                rho_for_fx: self.rho_real_cpi,
+            };
+            if let Some(post) = super::hw_fx_variance(&fx, s, big_t) {
+                return super::checked_variance(pre + post);
+            }
+            let (nominal, real) = (nir.bond_loading(big_t), rir.bond_loading(big_t));
             let post = integrate_piecewise_1d(s, big_t, &knots, rate, |u| {
-                let gn = (hn_t - nir.h(u)) * nir.alpha(u);
-                let gr = (hr_t - rir.h(u)) * rir.alpha(u);
-                gn * gn + gr * gr - self.rho_nom_real * gn * gr * 2.0
-                    + self.sigma_cpi(u) * (self.rho_nom_cpi * gn - self.rho_real_cpi * gr) * 2.0
+                let (gn, gr) = (nominal(u), real(u));
+                super::rate_spread_variance(gn, gr, self.rho_nom_real)
+                    + self.sigma_cpi(u.time)
+                        * (self.rho_nom_cpi * gn - self.rho_real_cpi * gr)
+                        * 2.0
             });
-            let tot = pre + (self.cpi_variance(big_t) - self.cpi_variance(s)) + post;
-            Ok(if tot.val() < 0.0 && tot.val() > -1e-14 {
-                T::zero()
-            } else {
-                tot
-            })
+            super::checked_variance(pre + self.cpi_index.variance_between(s, big_t) + post)
         })
     }
 
@@ -664,7 +670,7 @@ impl<T: Real> InfJyComponent<T> {
         TapeScope::rollback_on_err(|| {
             let var = self.yoy_option_variance(s, big_t)?;
             if var.val() > 0.0 {
-                return Ok((var / big_t).sqrt());
+                return cfin((var / big_t).sqrt(), "YoY Black volatility");
             }
             let ir0 = |ir: &IrLgm1fParametrization<T>| {
                 let z = ir.zeta(big_t);
@@ -686,21 +692,17 @@ impl<T: Real> InfJyComponent<T> {
         real: &impl YieldTermStructure<T>,
         s: f64,
         t: f64,
-        k: T,
+        log_strike: T,
         cap: bool,
     ) -> CamResult<(T, T, T)> {
+        let log_fwd = self.log_growth(nom, real, 0., s, t, [T::zero(); 2])?;
         let pn = cpos(nom.discount_factor(t), "nom DF")?;
-        let fwd = if s == 0.0 {
-            cpos(real.discount_factor(t), "real DF")? / pn
-        } else {
-            self.yoy_forward_ratio(nom, real, 0.0, s, t, [T::zero(); 2])?
-        };
+        let fwd = cpos(log_fwd.exp(), "JY forward")?;
+        let k = cpos(log_strike.exp(), "JY strike")?;
+        let gap = exp_spread(log_fwd, log_strike);
         let vol = self.yoy_option_black_vol(s, t)?;
-        Ok((
-            pn,
-            fwd,
-            black76_undiscounted(fwd, k, vol, T::from_f64(t), cap),
-        ))
+        let und = black76_with_difference(fwd, k, gap, vol, T::from_f64(t), cap);
+        Ok((pn, gap, cfin(und, "inflation option price")?))
     }
 
     /// Analytic JY ZCIIS caplet/floorlet price paying $N\max(\pm(I(T)/I_0 - (1 + K)^T), 0)$.
@@ -715,9 +717,9 @@ impl<T: Real> InfJyComponent<T> {
     ) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
             cwin(0.0, maturity, true, "ZCIIS maturity > 0")?;
-            let k = cpos(T::one() + strike_rate, "strike > -1")?.powf(maturity);
+            let k = log_compound(strike_rate, maturity)?;
             let (pn, _, und) = self.option_eval(nom, real, 0.0, maturity, k, is_cap)?;
-            Ok(cfin(notional, "notional")? * pn * und)
+            cfin(cfin(notional, "notional")? * pn * und, "ZCIIS option price")
         })
     }
 
@@ -732,9 +734,9 @@ impl<T: Real> InfJyComponent<T> {
     ) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
             cwin(0.0, maturity, true, "ZCIIS maturity > 0")?;
-            let k = cpos(T::one() + strike_rate, "strike > -1")?.powf(maturity);
-            let (_, fwd, und) = self.option_eval(nom, real, 0.0, maturity, k, is_cap)?;
-            implied_normal_vol(fwd, k, T::from_f64(maturity), und, is_cap)
+            let k = log_compound(strike_rate, maturity)?;
+            let (_, gap, und) = self.option_eval(nom, real, 0.0, maturity, k, is_cap)?;
+            implied_normal_vol(gap, T::zero(), T::from_f64(maturity), und, is_cap)
                 .map_err(cal_err(0, "ZCIIS Bachelier vol failed"))
         })
     }
@@ -754,9 +756,12 @@ impl<T: Real> InfJyComponent<T> {
     ) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
             cwin(0.0, accrual, true, "YoY accrual > 0")?;
-            let k = cpos(T::one() + strike_rate, "strike > -1")?;
+            let k = log_compound(strike_rate, 1.)?;
             let (pn, _, und) = self.option_eval(nom, real, s, big_t, k, is_cap)?;
-            Ok(cfin(notional, "notional")? * accrual * pn * und)
+            cfin(
+                cfin(notional, "notional")? * accrual * pn * und,
+                "YoY option price",
+            )
         })
     }
 
@@ -771,9 +776,9 @@ impl<T: Real> InfJyComponent<T> {
         is_cap: bool,
     ) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
-            let k = cpos(T::one() + strike_rate, "strike > -1")?;
-            let (_, fwd, und) = self.option_eval(nom, real, s, big_t, k, is_cap)?;
-            implied_normal_vol(fwd, k, T::from_f64(big_t), und, is_cap)
+            let k = log_compound(strike_rate, 1.)?;
+            let (_, gap, und) = self.option_eval(nom, real, s, big_t, k, is_cap)?;
+            implied_normal_vol(gap, T::zero(), T::from_f64(big_t), und, is_cap)
                 .map_err(cal_err(0, "YoY Bachelier vol failed"))
         })
     }
@@ -791,7 +796,7 @@ impl<T: Real> InfJyComponent<T> {
                 cwin(0.0, q.maturity, true, "ZCIIS maturity > 0")?;
                 let kg = q
                     .strike_rate
-                    .map(|sr| cpos(T::one() + sr, "strike > -1").map(|x| x.powf(q.maturity)))
+                    .map(|sr| log_compound(sr, q.maturity))
                     .transpose()?;
                 strips.push((0.0, q.maturity, kg, q.is_cap, q.quote));
             }
@@ -810,10 +815,7 @@ impl<T: Real> InfJyComponent<T> {
             let mut strips = Vec::with_capacity(quotes.len());
             for q in quotes {
                 cwin(q.start, q.end, true, "YoY 0 <= start < end")?;
-                let kg = q
-                    .strike_rate
-                    .map(|sr| cpos(T::one() + sr, "strike > -1"))
-                    .transpose()?;
+                let kg = q.strike_rate.map(|sr| log_compound(sr, 1.)).transpose()?;
                 strips.push((q.start, q.end, kg, q.is_cap, q.quote));
             }
             self.calibrate_strips(nom, real, &strips)
@@ -832,9 +834,39 @@ impl<T: Real> InfJyComponent<T> {
             E::InvalidKnotTimes("JY calibration requires increasing quotes"),
         )?;
         let (nir, rir) = (&self.nominal_ir, &self.real_ir);
+        // Zero-coupon Black quotes have exactly the coupled FX variance,
+        // with nominal and real rates as the domestic and foreign factors.
+        if strips
+            .iter()
+            .all(|(s, _, _, _, q)| *s == 0. && matches!(q, JyInflationOptionQuoteKind::BlackVol(_)))
+        {
+            let mut quotes = Vec::with_capacity(strips.len());
+            for &(_, t, _, _, q) in strips {
+                cpos(nom.discount_factor(0.), "nom DF")?;
+                cpos(nom.discount_factor(t), "nom DF")?;
+                cpos(real.discount_factor(0.), "real DF")?;
+                cpos(real.discount_factor(t), "real DF")?;
+                let JyInflationOptionQuoteKind::BlackVol(vol) = q else {
+                    unreachable!()
+                };
+                quotes.push(super::FxOptionQuote::new(t, cpos(vol, "Black vol > 0")?));
+            }
+            let cpi_index = super::calibrate_cam_fx_vols(
+                self.base_cpi(),
+                nir,
+                rir,
+                self.rho_nom_real,
+                self.rho_nom_cpi,
+                self.rho_real_cpi,
+                &quotes,
+            )?;
+            return Ok(Self {
+                cpi_index,
+                ..self.clone()
+            });
+        }
         let ir_k = merge_sorted_knots(nir.knot_times(), rir.knot_times());
         let rate = self.max_rate();
-        let alpha_int = |a, b| integrate_piecewise_1d(a, b, &ir_k, rate, |u| rir.alpha(u));
         let mut vols: Vec<T> = Vec::with_capacity(strips.len());
 
         for (k, &(sk, tk, kg, cap, quote)) in strips.iter().enumerate() {
@@ -843,130 +875,92 @@ impl<T: Real> InfJyComponent<T> {
             let pn_t = cpos(nom.discount_factor(tk), "nom DF")?;
             let pr_s = cpos(real.discount_factor(sk), "real DF")?;
             let pr_t = cpos(real.discount_factor(tk), "real DF")?;
-            let (hn_s, hn_t, hr_s, hr_t) = (nir.h(sk), nir.h(tk), rir.h(sk), rir.h(tk));
-            let (dhn, dhr) = (hn_t - hn_s, hr_t - hr_s);
-
-            let (mut v_prior, ir_conv) = if sk > 0.0 {
-                let [x0s, ic] = integrate_arr(0.0, sk, &ir_k, rate, |u| {
-                    let (an, ar) = (nir.alpha(u), rir.alpha(u));
-                    let c = (hr_s - rir.h(u)) * ar * ar
-                        - self.rho_nom_real * (hn_s - nir.h(u)) * an * ar;
-                    [an * ar, c]
-                });
-                let vp = dhn * dhn * nir.zeta(sk) + dhr * dhr * rir.zeta(sk)
-                    - self.rho_nom_real * dhn * dhr * x0s * 2.0;
-                (vp, ic)
-            } else {
-                (T::zero(), T::zero())
-            };
-
-            let mut cpi_prior = T::zero();
+            let (mut v_prior, mut c_base, mut c_slope) = (T::zero(), T::zero(), T::zero());
             for (m, &sm) in vols.iter().enumerate() {
-                let (ms, me) = (if m == 0 { 0.0 } else { strips[m - 1].1 }, strips[m].1);
+                let (ms, me) = (if m == 0 { 0. } else { strips[m - 1].1 }, strips[m].1);
                 let (va, cb) = (ms.max(sk), me.min(sk));
                 if me > va {
-                    let (bm, cm) = self.strip_bc(va, me, tk, &ir_k, rate);
-                    v_prior += sm * sm * (me - va) + bm * (sm * 2.0) + cm;
+                    v_prior += self
+                        .strip_projection(va, me, tk, &ir_k, rate)
+                        .total(sm, me - va);
                 }
                 if cb > ms {
-                    cpi_prior -= self.rho_real_cpi * sm * alpha_int(ms, cb);
+                    let [v, base, slope] = self.prefix(ms, cb, sk, tk, &ir_k);
+                    v_prior += v;
+                    c_base += base + slope * sm;
                 }
             }
-
+            if sk > tp {
+                let [v, base, slope] = self.prefix(tp, sk, sk, tk, &ir_k);
+                v_prior += v;
+                c_base += base;
+                c_slope = slope;
+            }
             let act_s = tp.max(sk);
-            let (b_c, c_c) = self.strip_bc(act_s, tk, tk, &ir_k, rate);
-            let growth = (pr_t / pn_t) / (pr_s / pn_s);
-            let c_base = (hr_s - hr_t) * (ir_conv + cpi_prior);
-            let c_slope = if sk > tp {
-                -(hr_s - hr_t) * self.rho_real_cpi * alpha_int(tp, sk)
-            } else {
-                T::zero()
-            };
-
+            let post = self.strip_projection(act_s, tk, tk, &ir_k, rate);
+            let growth = ql_curves::log_discount_ratio(nom, sk, pn_s, tk, pn_t)
+                - ql_curves::log_discount_ratio(real, sk, pr_s, tk, pr_t);
             let s_k = if matches!(quote, JyInflationOptionQuoteKind::BlackVol(_))
                 || (c_slope.val() == 0.0 && !c_slope.has_nonzero_derivative_lanes())
             {
-                let fwd = growth * c_base.exp();
-                let tv = Self::quote_var(quote, fwd, kg.unwrap_or(fwd), pn_t, tk, cap, k)?;
-                solve_strip_quad(tk - act_s, b_c, v_prior + c_c - tv, tv.val(), k, tk)?
+                let log_fwd = growth + c_base;
+                let tv = Self::quote_var(quote, log_fwd, kg.unwrap_or(log_fwd), pn_t, tk, cap, k)?;
+                post.fit(tk - act_s, v_prior, tv, k, tk)?
             } else {
                 let (norm, qp) = match quote {
                     JyInflationOptionQuoteKind::NormalVol(v) => (true, cpos(v, "Normal vol > 0")?),
                     JyInflationOptionQuoteKind::Price(pv) => (false, cpos(pv, "price > 0")? / pn_t),
                     JyInflationOptionQuoteKind::BlackVol(_) => unreachable!(),
                 };
-                let (c_t, dt) = (
-                    [v_prior + c_c, b_c, growth, c_base, c_slope, qp],
-                    tk - act_s,
-                );
-                let res = |s: T| yoy_res(s, tk, dt, c_t, kg, cap, norm);
+                let dt = tk - act_s;
+                let c_t = [
+                    v_prior + post.residual * dt,
+                    post.spot + post.spot_low,
+                    growth + c_base,
+                    c_slope,
+                    qp,
+                ];
                 let (c_f, k_f) = (c_t.map(Real::val), kg.map(Real::val));
                 let res_f = |x: f64| yoy_res(x, tk, dt, c_f, k_f, cap, norm);
-                let s_vtx = (-c_f[1] / dt).max(0.0);
+                let s_vtx = (-c_f[1]).max(0.);
                 let (r0, rv) = (res_f(0.0), res_f(s_vtx));
                 let (s_lo, r_lo) = if rv < r0 { (s_vtx, rv) } else { (0.0, r0) };
+                let price_scale = qp.val() * if norm { tk.sqrt() } else { 1. };
+                let tol = 64. * f64::EPSILON * price_scale;
                 req(
-                    r_lo <= 1e-14,
+                    r_lo <= tol,
                     E::CalendarArbitrage {
                         step: k,
                         expiry: tk,
                     },
                 )?;
-                if r_lo >= -1e-15 {
+                if r_lo >= -tol {
                     if s_lo == 0.0 {
                         T::zero()
                     } else {
-                        (-b_c / dt).max_val(T::zero())
+                        (-c_t[1]).max_val(T::zero())
                     }
                 } else {
                     let mut hi = (s_lo + 0.05).max(s_lo * 1.5);
                     while res_f(hi) < 0.0 && hi < 20.0 {
                         hi *= 2.0;
                     }
-                    let s_star = brent_solve(res_f, s_lo, hi, 1e-13, 200)
+                    let s_star = brent_solve(res_f, s_lo, hi, (tol / dt.sqrt()).min(1e-13), 200)
                         .map_err(cal_err(k, "coupled YoY solve"))?;
-                    let var = c_t[0] + c_t[1] * (2.0 * s_star) + T::from_f64(s_star * s_star * dt);
-                    let vol = (var / tk).sqrt();
-                    let sqt = tk.sqrt();
-                    let dvol_ds = (c_t[1] + T::from_f64(s_star * dt)) / (vol * tk);
-                    let fwd = c_t[2] * (c_t[3] + c_t[4] * s_star).exp();
-                    let dfwd_ds = fwd * c_t[4];
-                    let fx_t = if let Some(k_st) = kg {
-                        let vs = vol * sqt;
-                        let d1 = ((fwd / k_st).ln() + vs * vs * 0.5) / vs;
-                        let d_blk = if cap {
-                            d1.norm_cdf()
-                        } else {
-                            -(-d1).norm_cdf()
-                        };
-                        let d_tp = if norm {
-                            let dn = (fwd - k_st) / (c_t[5] * sqt);
-                            if cap {
-                                dn.norm_cdf()
-                            } else {
-                                -(-dn).norm_cdf()
-                            }
-                        } else {
-                            T::zero()
-                        };
-                        (d_blk - d_tp) * dfwd_ds + fwd * sqt * d1.norm_pdf() * dvol_ds
-                    } else {
-                        let h = vol * (0.5 * sqt);
-                        (h.norm_cdf() * 2.0 - T::one()) * dfwd_ds
-                            + fwd * sqt * h.norm_pdf() * dvol_ds
-                    };
-                    let (c_d2, k_d2) = (c_f.map(Dual2::from_value), k_f.map(Dual2::from_value));
-                    let jet = yoy_res(
-                        Dual2::<1>::variable(s_star, 0),
+                    let slope = yoy_res(
+                        Dual::<1>::variable(s_star, 0),
                         tk,
                         dt,
-                        c_d2,
-                        k_d2,
+                        c_f.map(Dual::from_value),
+                        k_f.map(Dual::from_value),
                         cap,
                         norm,
-                    );
-                    try_ift_lift_1d(s_star, res, fx_t, jet.d2[0][0])
-                        .map_err(cal_err(k, "coupled YoY IFT"))?
+                    )
+                    .d[0];
+                    try_ift_lift_1d_iterated(s_star, slope, |s| {
+                        yoy_res(s, tk, dt, c_t, kg, cap, norm)
+                    })
+                    .map_err(cal_err(k, "coupled YoY IFT"))?
                 }
             };
             vols.push(s_k);
@@ -991,35 +985,15 @@ impl<T: Real> InfJyComponent<T> {
 // 2. Shifted CIR++ Stochastic Credit (`CrCirppComponent<T>`)
 // =============================================================================
 
-fn smooth_softplus<T: Real>(x: T, eps: f64) -> T {
-    let u = x / eps;
-    match u.val() {
-        v if v > 40.0 => x,
-        v if v < -40.0 => T::zero(),
-        v if v >= 0.0 => x + (-u).exp().ln_1p() * eps,
-        _ => u.exp().ln_1p() * eps,
-    }
-}
-
-fn smooth_quintic<T: Real>(x: T, lo: f64, hi: f64) -> T {
-    if x.val() <= lo {
-        return T::zero();
-    }
-    if x.val() >= hi {
-        return T::one();
-    }
-    let u = (x - lo) / (hi - lo);
-    let u2 = u * u;
-    u2 * u * (T::from_f64(10.0) - u * 15.0 + u2 * 6.0)
-}
-
-fn neg_log_norm_cdf<T: Real>(x: T) -> T {
-    if x.val() >= -25.0 {
-        return -x.norm_cdf().ln();
-    }
-    let ax = -x;
-    T::from_f64(0.5) * ax * ax + (ax * std::f64::consts::TAU.sqrt()).ln()
-        - (-(T::one() / (ax * ax))).ln_1p()
+// Inputs are validated survival probabilities. Differencing before division
+// keeps adjacent quotes distinct and gives the right hazard risk at equality.
+pub(crate) fn forward_hazard<T: Real>(start: T, end: T, dt: f64) -> T {
+    let log_ratio = if end.val() > 0.5 * start.val() {
+        ((end - start) / start).ln_1p()
+    } else {
+        (end / start).ln()
+    };
+    -log_ratio / dt
 }
 
 /// Path discretization scheme for [`CrCirppComponent::step_with_scheme`].
@@ -1089,10 +1063,8 @@ impl<T: Real> CrCirppComponent<T> {
                 !pillar_times.is_empty() && pillar_times.len() == survival_probs.len(),
                 !survival_probs
                     .iter()
-                    .any(|q| !q.all_lanes_finite() || q.val() <= 0.0 || q.val() > 1.0 + 1e-14)
-                    && !survival_probs
-                        .windows(2)
-                        .any(|w| w[1].val() > w[0].val() + 1e-14),
+                    .any(|q| !q.all_lanes_finite() || q.val() <= 0.0 || q.val() > 1.0)
+                    && !survival_probs.windows(2).any(|w| w[1].val() > w[0].val()),
             );
             req(pt_ok, E::ParameterLengthMismatch("CIR++ schedule invalid"))?;
             let t_ok = !pillar_times.iter().any(|t| !t.is_finite() || *t < 0.0)
@@ -1106,7 +1078,7 @@ impl<T: Real> CrCirppComponent<T> {
                 E::NonFiniteInput("CIR++ Q_mkt in (0, 1] non-increasing"),
             )?;
             let (pt, sp) = if pillar_times[0] == 0.0 {
-                let ok0 = (survival_probs[0].val() - 1.0).abs() <= 1e-14 && pillar_times.len() >= 2;
+                let ok0 = survival_probs[0].val() == 1.0 && pillar_times.len() >= 2;
                 req(
                     ok0,
                     E::InvalidKnotTimes("CIR++ Q(0)=1 and >= 1 positive pillar"),
@@ -1116,13 +1088,13 @@ impl<T: Real> CrCirppComponent<T> {
                 (pillar_times, survival_probs)
             };
 
-            let (mut ch, mut hr, mut prev_t, mut prev_h) =
-                (Vec::new(), Vec::new(), 0.0_f64, T::zero());
+            let (mut ch, mut hr) = (Vec::with_capacity(pt.len()), Vec::with_capacity(pt.len()));
+            let (mut prev_t, mut prev_q) = (0., T::one());
             for (&ti, &qi) in pt.iter().zip(&sp) {
-                let hi = -qi.ln();
-                hr.push((hi - prev_h) / (ti - prev_t));
-                ch.push(hi);
-                (prev_t, prev_h) = (ti, hi);
+                let rate = forward_hazard(prev_q, qi, ti - prev_t);
+                hr.push(cfin(rate, "CIR++ forward hazard rate")?);
+                ch.push(cfin(-qi.ln(), "CIR++ cumulative hazard")?);
+                (prev_t, prev_q) = (ti, qi);
             }
             Ok(Self {
                 kappa,
@@ -1168,7 +1140,10 @@ impl<T: Real> CrCirppComponent<T> {
             cwin(t, big_t, false, "CIR affine requires 0 <= t <= T")?;
             let r = cir_riccati(self.kappa, self.sigma, T::from_f64(big_t - t))
                 .map_err(|_| E::NonFiniteInput("CIR Riccati out of range"))?;
-            Ok((-self.kappa * self.theta * r.integral, r.b))
+            Ok((
+                cfin(-self.kappa * self.theta * r.integral, "CIR log A")?,
+                r.b,
+            ))
         })
     }
 
@@ -1182,7 +1157,7 @@ impl<T: Real> CrCirppComponent<T> {
         TapeScope::rollback_on_err(|| {
             let y = cfin(y_t, "CIR y_t")?;
             let (la, b) = self.cir_log_a_and_b(t, big_t)?;
-            Ok((la - b * y).exp())
+            cfin((la - b * y).exp(), "CIR bond")
         })
     }
 
@@ -1194,18 +1169,31 @@ impl<T: Real> CrCirppComponent<T> {
                 return Ok(T::zero());
             }
             let idx = self.pillar_times.partition_point(|&pt| pt < t);
-            if idx == 0 {
-                return Ok(self.hazard_rates[0] * t);
+            if self.pillar_times.get(idx) == Some(&t) {
+                return Ok(self.cum_hazards[idx]);
             }
-            let k = (idx - 1).min(self.pillar_times.len() - 1);
+            let (start, h) = if idx == 0 {
+                (0., T::zero())
+            } else {
+                (self.pillar_times[idx - 1], self.cum_hazards[idx - 1])
+            };
             let r = self.hazard_rates[idx.min(self.hazard_rates.len() - 1)];
-            Ok(self.cum_hazards[k] + r * (t - self.pillar_times[k]))
+            cfin(h + r * (t - start), "CIR++ cumulative hazard")
         })
     }
 
     /// Interpolated market survival probability $Q_{\mathrm{mkt}}(0, T)$.
     pub fn market_survival_probability(&self, t: f64) -> CamResult<T> {
-        TapeScope::rollback_on_err(|| Ok((-self.market_cumulative_hazard(t)?).exp()))
+        TapeScope::rollback_on_err(|| {
+            let idx = self.pillar_times.partition_point(|&pt| pt < t);
+            if self.pillar_times.get(idx) == Some(&t) {
+                return Ok(self.survival_probs[idx]);
+            }
+            cfin(
+                (-self.market_cumulative_hazard(t)?).exp(),
+                "CIR++ market survival",
+            )
+        })
     }
 
     /// Piecewise-constant market instantaneous forward hazard rate $h_{\mathrm{mkt}}(t)$.
@@ -1217,22 +1205,59 @@ impl<T: Real> CrCirppComponent<T> {
         })
     }
 
+    // With B = B(t1-t0), the conditional negative log survival is
+    // dH_market + B (y_t0 - reference). Compose the Riccati flow at t0
+    // instead of differencing nearly equal bond prices on short windows.
+    fn shift_terms(&self, t0: f64, t1: f64, b: T) -> CamResult<(T, T)> {
+        if t0 == 0. {
+            return Ok((self.market_cumulative_hazard(t1)?, self.y0));
+        }
+        let mut start = t0;
+        let mut i = self.pillar_times.partition_point(|&pt| pt <= t0);
+        let mut market = T::zero();
+        while start < t1 {
+            let end = self.pillar_times.get(i).copied().unwrap_or(t1).min(t1);
+            market += self.hazard_rates[i.min(self.hazard_rates.len() - 1)] * (end - start);
+            start = end;
+            i += 1;
+        }
+        Ok((market, self.forward_state(t0, b, self.y0)?))
+    }
+
+    // Compose the CIR Riccati flow to the start of a coupon. Its reference
+    // state times B(end-start) gives the forward log bond adjustment.
+    fn forward_state(&self, age: f64, b: T, y: T) -> CamResult<T> {
+        if age == 0. {
+            return Ok(y);
+        }
+        let r = cir_riccati(self.kappa, self.sigma, T::from_f64(age))
+            .map_err(|_| E::NonFiniteInput("CIR Riccati out of range"))?;
+        let base = CirShortRateParams::new(y, self.kappa, self.theta, self.sigma);
+        cfin(base.forward_state(b, r.b, r.b_prime), "CIR forward state")
+    }
+
+    fn forward_hazard_increment(&self, t: f64, s: f64, end: f64, y: T) -> CamResult<T> {
+        let (_, b) = self.cir_log_a_and_b(s, end)?;
+        let (market, reference) = self.shift_terms(s, end, b)?;
+        let state = self.forward_state(s - t, b, y)?;
+        cfin(market + b * (state - reference), "CIR++ forward hazard")
+    }
+
+    fn conditional_hazard(&self, t0: f64, t1: f64, y: T) -> CamResult<T> {
+        self.forward_hazard_increment(t0, t0, t1, y)
+    }
+
     /// Integrated deterministic shift $\Psi(t_0, t_1) = \int_{t_0}^{t_1}\psi(u)\,du$ fitting
     /// $S(0, T \mid y_0) = Q_{\mathrm{mkt}}(0, T)$ identically at $t = 0$.
     pub fn integrated_shift(&self, t0: f64, t1: f64) -> CamResult<T> {
         TapeScope::rollback_on_err(|| {
             cwin(t0, t1, false, "CIR++ shift requires 0 <= t0 <= t1")?;
-            if (t1 - t0).abs() <= 1e-15 {
+            if t0 == t1 {
                 return Ok(T::zero());
             }
-            let psi = |t: f64| -> CamResult<T> {
-                if t == 0.0 {
-                    return Ok(T::zero());
-                }
-                let (la, b) = self.cir_log_a_and_b(0.0, t)?;
-                Ok(self.market_cumulative_hazard(t)? + la - b * self.y0)
-            };
-            Ok(psi(t1)? - psi(t0)?)
+            let (la, b) = self.cir_log_a_and_b(t0, t1)?;
+            let (market, reference) = self.shift_terms(t0, t1, b)?;
+            cfin(market + la - b * reference, "CIR++ integrated shift")
         })
     }
 
@@ -1242,7 +1267,10 @@ impl<T: Real> CrCirppComponent<T> {
             cwin(0.0, t, false, "CIR++ shift time >= 0")?;
             let r = cir_riccati(self.kappa, self.sigma, T::from_f64(t))
                 .map_err(|_| E::NonFiniteInput("CIR Riccati out of range"))?;
-            Ok(self.market_hazard_rate(t)? - self.kappa * self.theta * r.b - r.b_prime * self.y0)
+            cfin(
+                self.market_hazard_rate(t)? - self.kappa * self.theta * r.b - r.b_prime * self.y0,
+                "CIR++ shift",
+            )
         })
     }
 
@@ -1251,11 +1279,13 @@ impl<T: Real> CrCirppComponent<T> {
         TapeScope::rollback_on_err(|| {
             cwin(t, big_t, false, "CIR++ survival requires 0 <= t <= T")?;
             let y = cfin(y_t, "CIR++ y_t")?;
-            if (big_t - t).abs() <= 1e-15 {
+            if big_t == t {
                 return Ok(T::one());
             }
-            let (la, b) = self.cir_log_a_and_b(t, big_t)?;
-            Ok((-self.integrated_shift(t, big_t)? + la - b * y).exp())
+            cfin(
+                (-self.conditional_hazard(t, big_t, y)?).exp(),
+                "CIR++ survival probability",
+            )
         })
     }
 
@@ -1264,8 +1294,10 @@ impl<T: Real> CrCirppComponent<T> {
         self.step_with_scheme(t0, t1, y_t0, z, CirppDiscretization::AndersenQe)
     }
 
-    /// Positivity-preserving `<T: Real>` path step `(y_next, integrated_lambda_step)` over $[t_0, t_1]$
-    /// with smooth threshold blending so AD derivatives never jump across zero.
+    /// Positive CIR state and integrated shifted intensity on $[t_0, t_1]$.
+    /// QE matches the one-step conditional survival. Multi-step survival
+    /// still has time-discretization error. A negative market shift can imply
+    /// conditional survival above one, requiring a signed intensity integral.
     pub fn step_with_scheme(
         &self,
         t0: f64,
@@ -1279,34 +1311,34 @@ impl<T: Real> CrCirppComponent<T> {
             cnneg(y_t0, "CIR++ y_t0 >= 0")?;
             cfin(z, "CIR++ normal draw")?;
             let dt = t1 - t0;
-            if dt <= 1e-15 {
+            if dt == 0. {
                 return Ok((y_t0, T::zero()));
             }
-            let y_next = match scheme {
+            let (y_next, integrated) = match scheme {
                 CirppDiscretization::AndersenQe => {
-                    let k_dt = self.kappa * dt;
-                    let (e, one_m_e) = ((-k_dt).exp(), -(-k_dt).exp_m1());
-                    let m = y_t0 * e + self.theta * one_m_e;
-                    let vf = (decay_ratio(k_dt) * dt) * (y_t0 * e + self.theta * (one_m_e * 0.5));
-                    let sm = self.sigma * vf.sqrt() / m;
-                    let psi = sm * sm;
-                    let quad = || {
-                        let tmp = T::from_f64(2.0) - psi;
-                        let r = sm / (tmp + (tmp * 2.0).sqrt()).sqrt();
-                        let u = T::one() + r * z;
-                        (m / (T::one() + r * r)) * u * u
-                    };
-                    let exp_b = || {
-                        let omp = T::from_f64(2.0) / (psi + T::one());
-                        (m / omp) * smooth_softplus(omp.ln() + neg_log_norm_cdf(-z), 1e-3)
-                    };
-                    if psi.val() <= 1.2 {
-                        quad()
-                    } else if psi.val() >= 1.8 {
-                        exp_b()
+                    let h = self.conditional_hazard(t0, t1, y_t0)?;
+                    let (mean, vf, _) = HestonQeMoments::new(self.kappa, T::from_f64(dt))
+                        .evaluate(y_t0, self.theta);
+                    if mean.val() <= 0. || vf.val() <= 0. {
+                        (mean, h)
                     } else {
-                        let w = smooth_quintic(psi, 1.2, 1.8);
-                        quad() * (T::one() - w) + exp_b() * w
+                        // Start with the trapezoid's endpoint loading. For h>=0,
+                        // Jensen gives log E[exp(-a Y)] >= -a E[Y] >= -h
+                        // under this cap, keeping the corrected integral positive.
+                        let half_dt = 0.5 * dt;
+                        let a = if h.val() <= 0. {
+                            T::zero()
+                        } else if h.val() >= 1.1 * (half_dt * mean.val()) {
+                            T::from_f64(half_dt)
+                        } else {
+                            let ratio = h / (mean * half_dt);
+                            smooth_quintic(ratio, 0., 0.1)
+                                * smooth_upper_bound(ratio, T::one(), 0.1)
+                                * half_dt
+                        };
+                        let (next, log_factor) =
+                            smooth_cir_qe(mean, self.sigma, vf.sqrt(), z, -self.sigma * a);
+                        (next, h - log_factor)
                     }
                 }
                 CirppDiscretization::BrigoAlfonsi => {
@@ -1319,13 +1351,19 @@ impl<T: Real> CrCirppComponent<T> {
                         + (self.sigma * dt.sqrt() * z) / (c * 2.0);
                     let y_raw =
                         v * v + (self.kappa * self.theta - self.sigma * self.sigma * 0.25) * dt;
-                    smooth_softplus(y_raw - 1e-10, (1e-4 * self.theta.val().max(1e-4)).max(1e-8))
-                        + 1e-10
+                    let next = smooth_softplus(
+                        y_raw - 1e-10,
+                        (1e-4 * self.theta.val().max(1e-4)).max(1e-8),
+                    ) + 1e-10;
+                    (
+                        next,
+                        (y_t0 + next) * (0.5 * dt) + self.integrated_shift(t0, t1)?,
+                    )
                 }
             };
             Ok((
-                y_next,
-                (y_t0 + y_next) * (0.5 * dt) + self.integrated_shift(t0, t1)?,
+                cnneg(y_next, "CIR++ next state")?,
+                cfin(integrated, "CIR++ integrated intensity")?,
             ))
         })
     }
@@ -1340,11 +1378,12 @@ impl<T: Real> CrCirppComponent<T> {
         if !payer || ko {
             return Ok(T::zero());
         }
-        let q = self.market_survival_probability(cds.start_time)?;
-        Ok(cds.notional
-            * (T::one() - cds.recovery_rate)
-            * dc.discount_factor(cds.start_time)
-            * (T::one() - q))
+        let h = self.market_cumulative_hazard(cds.start_time)?;
+        let df = cpos(dc.discount_factor(cds.start_time), "CDS expiry discount")?;
+        cfin(
+            cds.notional * (T::one() - cds.recovery_rate) * df * (-(-h).exp_m1()),
+            "front end protection",
+        )
     }
 
     /// Evaluates a single-name CDS at `val_time <= cds.start_time` given state `y_t`.
@@ -1390,7 +1429,12 @@ impl<T: Real> CrCirppComponent<T> {
             for (&ti, &tau) in pt.iter().zip(ac) {
                 let (df_i, df_m) = (df(ti)? / df_v, df(0.5 * (t_p + ti))? / df_v);
                 let s_i = self.survival_probability(val_time, ti, y_t)?;
-                let dp = s_p - s_i;
+                let dp = if (s_p.val() - s_i.val()).abs() < 1e-5 * s_p.val() {
+                    let h = self.forward_hazard_increment(val_time, t_p, ti, y_t)?;
+                    -s_p * (-h).exp_m1()
+                } else {
+                    s_p - s_i
+                };
                 prot += lgd * df_m * dp;
                 rpv01 += (df_i * s_i + df_m * dp * 0.5) * tau;
                 (t_p, s_p) = (ti, s_i);
@@ -1398,10 +1442,10 @@ impl<T: Real> CrCirppComponent<T> {
             cpos(rpv01, "CDS RPV01 > 0")?;
             let buyer = cds.notional * (prot - cds.spread * rpv01);
             Ok(CdsValuation {
-                protection_leg_pv: cds.notional * prot,
+                protection_leg_pv: cfin(cds.notional * prot, "CDS protection PV")?,
                 risky_pv01: rpv01,
-                fair_spread: prot / rpv01,
-                npv: if buy_protection { buyer } else { -buyer },
+                fair_spread: cfin(prot / rpv01, "CDS fair spread")?,
+                npv: cfin(if buy_protection { buyer } else { -buyer }, "CDS NPV")?,
             })
         })
     }
@@ -1434,8 +1478,11 @@ impl<T: Real> CrCirppComponent<T> {
             cnneg(cds.spread, "CDS option strike >= 0")?;
             let fwd = self.cds_valuation(dc, cds, 0.0, self.y0, true)?;
             let fep = self.fep_pv(dc, cds, is_payer, knocks_out)?;
-            if exp < 1e-14 || self.sigma.val() < 1e-12 {
-                return Ok((if is_payer { fwd.npv } else { -fwd.npv }).max_val(T::zero()) + fep);
+            if exp == 0. || crate::cos::passive_zero(self.sigma) {
+                return cfin(
+                    (if is_payer { fwd.npv } else { -fwd.npv }).max_val(T::zero()) + fep,
+                    "CDS option price",
+                );
             }
 
             let df_e = dc.discount_factor(exp);
@@ -1450,7 +1497,8 @@ impl<T: Real> CrCirppComponent<T> {
                 cd.push((c, d));
                 tp = ti;
             }
-            let (c1, mut terms, mut min_b) = (cd[0].0, Vec::with_capacity(n), f64::INFINITY);
+            let c1 = cd[0].0;
+            let mut terms = Vec::with_capacity(n);
             for i in 0..n {
                 let g = cd[i].0 + cd[i].1 - if i + 1 < n { cd[i + 1].0 } else { T::zero() };
                 req(
@@ -1458,12 +1506,20 @@ impl<T: Real> CrCirppComponent<T> {
                     E::NonFiniteInput("CDS Jamshidian weights >= 0"),
                 )?;
                 let ti = cds.payment_times[i];
-                let (la, b) = self.cir_log_a_and_b(exp, ti)?;
-                min_b = min_b.min(b.val());
-                let ab = (la - self.integrated_shift(exp, ti)?).exp();
-                terms.push((g, ab, b, self.market_survival_probability(ti)?));
+                let (_, b) = self.cir_log_a_and_b(exp, ti)?;
+                let (market, reference) = self.shift_terms(exp, ti, b)?;
+                let log_a = cfin(
+                    b * reference - market,
+                    "CDS log affine survival coefficient",
+                )?;
+                terms.push(CirOptionFlow {
+                    amount: g,
+                    discount: self.market_survival_probability(ti)?,
+                    log_a,
+                    b,
+                    change: None,
+                });
             }
-            let payoff = |rec: T| if is_payer { (rec + fwd.npv).max_val(T::zero()) } else { rec } + fep;
             if c1.val() <= 0.0 {
                 return Ok(if is_payer {
                     fep
@@ -1471,56 +1527,10 @@ impl<T: Real> CrCirppComponent<T> {
                     (-fwd.npv).max_val(T::zero()) + fep
                 });
             }
-            let at0 = terms.iter().fold(T::zero(), |a, &(g, ab, _, _)| a + g * ab);
-            if at0.val() <= c1.val() {
-                return Ok(payoff(T::zero()));
-            }
-
-            let f = |y: T| {
-                terms
-                    .iter()
-                    .fold(T::zero(), |s, &(g, a, b, _)| s + g * a * (-b * y).exp())
-                    - c1
-            };
-            let mut hi = if min_b > 0.0 {
-                (1.0 / min_b).clamp(0.25, 1e6)
-            } else {
-                0.25
-            };
-            let f_val = |y: f64| {
-                terms.iter().fold(-c1.val(), |s, &(g, a, b, _)| {
-                    s + g.val() * a.val() * (-b.val() * y).exp()
-                })
-            };
-            while f_val(hi) > 0.0 && hi < 1e8 {
-                hi *= 2.0;
-            }
-            let derivs = |y: f64| {
-                terms
-                    .iter()
-                    .fold((T::zero(), 0.0), |(fx, fxx), &(g, a, b, _)| {
-                        let t = g * a * (-b * T::from_f64(y)).exp();
-                        (fx - t * b, fxx + t.val() * b.val() * b.val())
-                    })
-            };
-            let y_star = brent_solve_ad_analytic(f, derivs, 0.0, hi, 1e-13, 200)?;
-
-            let sig2 = self.sigma * self.sigma;
-            let gam = (self.kappa * self.kappa + sig2 * 2.0).sqrt();
-            let rho_eg = gam * 2.0 / (sig2 * (-(-gam * exp).exp_m1()));
-            let rho = rho_eg * (-gam * exp).exp();
-            let (psi_b, df, ncp_n) = (
-                (self.kappa + gam) / sig2,
-                self.kappa * self.theta * 4.0 / sig2,
-                rho * rho_eg * self.y0 * 2.0,
-            );
-            let rec_s = terms.iter().fold(T::zero(), |acc, &(g, _, b, q)| {
-                let d = rho + psi_b + b;
-                acc + g * q * nc_chi2_cdf(df, ncp_n / d, y_star * d * 2.0)
-            });
-            let d0 = rho + psi_b;
-            let rec_t = rec_s - c1 * q_e * nc_chi2_cdf(df, ncp_n / d0, y_star * d0 * 2.0);
-            Ok(payoff((cds.notional * df_e * rec_t).max_val(T::zero())))
+            // Receiving protection premium is a call on the survival bond.
+            let base = CirShortRateParams::new(self.y0, self.kappa, self.theta, self.sigma);
+            let value = jamshidian_cir_bond_option(&base, &terms, q_e, exp, c1, !is_payer)?;
+            cfin(cds.notional * df_e * value + fep, "CDS option price")
         })
     }
 
@@ -1542,7 +1552,10 @@ impl<T: Real> CrCirppComponent<T> {
             let fwd = self.cds_valuation(dc, cds, 0.0, self.y0, true)?;
             let t = T::from_f64(cds.start_time);
             let b = black76_undiscounted(fwd.fair_spread, cds.spread, black_vol, t, is_payer);
-            Ok(cds.notional * fwd.risky_pv01 * b + self.fep_pv(dc, cds, is_payer, knocks_out)?)
+            cfin(
+                cds.notional * fwd.risky_pv01 * b + self.fep_pv(dc, cds, is_payer, knocks_out)?,
+                "Black CDS option price",
+            )
         })
     }
 
@@ -1609,6 +1622,10 @@ impl<T: Real, P: CrossAssetCurveProvider<T> + ?Sized> CrossAssetCurveProvider<T>
     fn ir_discount_factor(&self, ccy_idx: usize, t: f64) -> T {
         self.full_curves
             .ir_discount_factor(self.currency_map[ccy_idx], t)
+    }
+    fn ir_log_discount_ratio(&self, ccy: usize, start: f64, ds: T, end: f64, dt: T) -> T {
+        self.full_curves
+            .ir_log_discount_ratio(self.currency_map[ccy], start, ds, end, dt)
     }
 }
 
@@ -1778,7 +1795,12 @@ impl<T: Real> ProjectedCrossAssetModel<T> {
         full_curves: &'a P,
     ) -> CamResult<ProjectedCrossAssetCurves<'a, T, P>> {
         TapeScope::rollback_on_err(|| {
-            let ok = full_curves.num_ir_curves() == self.full_num_currencies;
+            let ok = full_curves.num_ir_curves() == self.full_num_currencies
+                && self.currency_indices.len() == self.model.num_currencies()
+                && self
+                    .currency_indices
+                    .iter()
+                    .all(|&i| i < self.full_num_currencies);
             req(ok, E::ComponentCountMismatch("full_curves mismatch"))?;
             Ok(ProjectedCrossAssetCurves {
                 full_curves,
@@ -1805,7 +1827,19 @@ impl<T: Real> ProjectedCrossAssetModel<T> {
             let ok = full_state.len() == self.full_state_dim;
             req(ok, E::ParameterLengthMismatch("full_state length mismatch"))?;
             let map = &self.state_embedding_map;
-            Ok(map.iter().map(|&idx| full_state[idx]).collect())
+            req(
+                map.len() == self.model.state_dim(),
+                E::ParameterLengthMismatch("state projection size"),
+            )?;
+            map.iter()
+                .map(|&index| {
+                    let z = *full_state.get(index).ok_or(E::InvalidComponentIndex {
+                        index,
+                        count: full_state.len(),
+                    })?;
+                    cfin(z, "projected state")
+                })
+                .collect()
         })
     }
 
@@ -1816,18 +1850,16 @@ impl<T: Real> ProjectedCrossAssetModel<T> {
         full_cov: &[T],
     ) -> CamResult<(Vec<T>, Vec<T>)> {
         TapeScope::rollback_on_err(|| {
-            let (d, map) = (self.full_state_dim, &self.state_embedding_map);
-            let ok = full_mean.len() == d && full_cov.len() == d * d;
+            let d = self.full_state_dim;
             req(
-                ok,
+                d.checked_mul(d) == Some(full_cov.len()),
                 E::ParameterLengthMismatch("full moment dimensions mismatch"),
             )?;
-            let dp = map.len();
-            let mean = map.iter().map(|&i| full_mean[i]).collect();
-            let mut cov = vec![T::zero(); dp * dp];
-            for (r, &fi) in map.iter().enumerate() {
-                for (c, &fj) in map.iter().enumerate() {
-                    cov[r * dp + c] = full_cov[fi * d + fj];
+            let mean = self.project_state(full_mean)?;
+            let mut cov = Vec::with_capacity(mean.len() * mean.len());
+            for &i in &self.state_embedding_map {
+                for &j in &self.state_embedding_map {
+                    cov.push(cfin(full_cov[i * d + j], "projected covariance")?);
                 }
             }
             Ok((mean, cov))

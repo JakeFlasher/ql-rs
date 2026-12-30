@@ -8,11 +8,11 @@
 use crate::TargetRedemptionStyle;
 use crate::xccy_prdc_3f::model::{XccyHybrid3fModel, XccyMarketCurves, XccyPrdc3fError};
 use crate::xccy_prdc_3f::{
-    CallableTarnPrdcSpec, PrdcCouponPeriod, PrdcKnockoutTiming, PrecomputedSwapCurve,
+    CallableTarnPrdcSpec, PrdcCouponPeriod, PrdcKnockoutTiming, PrdcPath, PrecomputedSwapCurve,
     XccyBermudanSwaptionSpec, XccyNotionalSpec, constant_domestic_leg_pv_at,
-    constant_foreign_leg_pv_at, constant_xccy_swap_pv_at, mtm_domestic_reset_entry_adj,
-    mtm_domestic_reset_period_pv_at, mtm_foreign_reset_entry_adj, mtm_foreign_reset_period_pv_at,
-    prdc_period_coupon_fraction,
+    constant_foreign_leg_pv_at, constant_xccy_swap_pv_at, final_coupon,
+    mtm_domestic_reset_entry_adj, mtm_domestic_reset_period_pv_at, mtm_foreign_reset_entry_adj,
+    mtm_foreign_reset_period_pv_at,
 };
 use ql_ad::{Real, TapeScope};
 
@@ -141,14 +141,24 @@ pub struct Adi3dReport<T: Real = f64> {
 // 1D Grid, Tridiagonal Operator, and Reusable 3D HV-ADI Workspace
 // =============================================================================
 
-fn checked_grid_work<T>(
-    nd: usize,
-    nf: usize,
-    ns: usize,
+/// Check dimensions before constructing any axes, then charge each time
+/// segment to the remaining step budget before expanding its substeps.
+fn grid_budget<T: Real>(
+    model: &XccyHybrid3fModel<T>,
     n_slices: usize,
-    est_steps: usize,
     cfg: &Adi3dConfig,
 ) -> Result<(usize, usize), XccyPrdc3fError> {
+    let nd = if model.sigma_dom.is_identically_zero() {
+        1
+    } else {
+        cfg.n_dom
+    };
+    let nf = if model.sigma_for.is_identically_zero() {
+        1
+    } else {
+        cfg.n_for
+    };
+    let ns = cfg.n_fx;
     let spatial = nd.checked_mul(nf).and_then(|v| v.checked_mul(ns)).ok_or(
         XccyPrdc3fError::GridLimitExceeded("3D spatial grid dimensions overflow"),
     )?;
@@ -162,13 +172,8 @@ fn checked_grid_work<T>(
             "total 3D grid nodes exceed max_grid_nodes",
         ));
     }
-    let work =
-        total_nodes
-            .checked_mul(est_steps.max(1))
-            .ok_or(XccyPrdc3fError::GridLimitExceeded(
-                "3D ADI node-step work overflows",
-            ))?;
-    if work > cfg.max_total_work {
+    let budget = cfg.max_total_work / total_nodes;
+    if budget == 0 {
         return Err(XccyPrdc3fError::GridLimitExceeded(
             "3D ADI total node-step work exceeds max_total_work",
         ));
@@ -176,7 +181,7 @@ fn checked_grid_work<T>(
     std::alloc::Layout::array::<T>(total_nodes).map_err(|_| {
         XccyPrdc3fError::GridLimitExceeded("3D grid allocation exceeds memory layout")
     })?;
-    Ok((spatial, total_nodes))
+    Ok((spatial, budget))
 }
 
 /// Symmetric sinh-clustered 1D grid centered at `0.0` spanning `[-half_width, +half_width]`.
@@ -983,7 +988,7 @@ fn collect_model_vol_knots<T: Real>(model: &XccyHybrid3fModel<T>) -> Vec<f64> {
     }
     knots.retain(|t| t.is_finite() && *t > 0.0);
     knots.sort_by(f64::total_cmp);
-    knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+    knots.dedup();
     knots
 }
 
@@ -994,35 +999,20 @@ fn build_backward_substeps(
     t_start: f64,
     t_end: f64,
     ref_period_dt: f64,
-    steps_per_period: usize,
-    rannacher_steps: usize,
+    cfg: &Adi3dConfig,
     vol_knots: &[f64],
-) -> Vec<(f64, f64, bool)> {
-    let dt_tot = t_end - t_start;
-    if dt_tot <= 1e-15 {
-        return Vec::new();
-    }
-    // Build ascending partition [t_start, ..., t_end] including all interior vol knots.
-    let mut pts = Vec::with_capacity(vol_knots.len() + 2);
-    pts.push(t_start);
-    for &tk in vol_knots {
-        if tk > t_start + 1e-12 && tk < t_end - 1e-12 {
-            pts.push(tk);
-        }
-    }
-    pts.push(t_end);
-
+    budget: &mut usize,
+) -> Result<Vec<(f64, f64, bool)>, XccyPrdc3fError> {
+    let steps_per_period = cfg.steps_per_period;
+    let pts = super::model::sub_knots(&[vol_knots], t_start, t_end);
     let ref_dt = ref_period_dt.max(1e-6);
     let mut substeps = Vec::new();
-    let mut rann_remaining = rannacher_steps;
+    let mut rann_remaining = cfg.rannacher_steps;
 
     // Walk sub-intervals backward from t_end down to t_start.
     for seg in pts.windows(2).rev() {
         let (seg_lo, seg_hi) = (seg[0], seg[1]);
         let seg_dt = seg_hi - seg_lo;
-        if seg_dt <= 1e-15 {
-            continue;
-        }
         let n_seg = if pts.len() == 2 && seg_dt <= ref_dt * (1.0 + 1e-9) {
             steps_per_period
         } else {
@@ -1030,6 +1020,12 @@ fn build_backward_substeps(
                 .ceil()
                 .max(1.0) as usize
         };
+        *budget = budget
+            .checked_sub(n_seg)
+            .and_then(|b| b.checked_sub(n_seg.min(rann_remaining)))
+            .ok_or(XccyPrdc3fError::GridLimitExceeded(
+                "3D ADI total node-step work exceeds max_total_work",
+            ))?;
         let h = seg_dt / (n_seg as f64);
         let mut t_hi = seg_hi;
         for s in 0..n_seg {
@@ -1038,10 +1034,17 @@ fn build_backward_substeps(
             } else {
                 seg_hi - (s + 1) as f64 * h
             };
+            if t_lo >= t_hi {
+                continue;
+            }
             if rann_remaining > 0 {
                 let t_mid = 0.5 * (t_lo + t_hi);
-                substeps.push((t_mid, t_hi, true));
-                substeps.push((t_lo, t_mid, true));
+                if t_mid > t_lo && t_mid < t_hi {
+                    substeps.push((t_mid, t_hi, true));
+                    substeps.push((t_lo, t_mid, true));
+                } else {
+                    substeps.push((t_lo, t_hi, true));
+                }
                 rann_remaining -= 1;
             } else {
                 substeps.push((t_lo, t_hi, false));
@@ -1049,7 +1052,7 @@ fn build_backward_substeps(
             t_hi = t_lo;
         }
     }
-    substeps
+    Ok(substeps)
 }
 
 /// Evaluates origin value, spot delta, and spot gamma from a 3D grid at $(x_d = 0, x_f = 0, y_S = 0)$.
@@ -1125,6 +1128,59 @@ fn extract_origin_greeks<T: Real>(grid: &Grid3D, u: &[T], spot_fx: T) -> (T, T, 
 // Sub-Cell Breakpoint Integration for PRDC Coupons, FX-KO, and TARN
 // =============================================================================
 
+/// No spatial averaging at zero volatility. Between triggers each discounted
+/// cashflow is affine in spot with the contracted reference FX held fixed.
+fn deterministic_prdc<T: Real>(
+    model: &XccyHybrid3fModel<T>,
+    curves: &XccyMarketCurves<'_, T>,
+    spec: &CallableTarnPrdcSpec<T>,
+    funding_offset: T,
+) -> Result<Adi3dReport<T>, XccyPrdc3fError> {
+    type Jet1<T> = ql_ad::Jet1<T>;
+    let c = Jet1::constant;
+    let reference = c(spec.effective_reference_fx(model.spot_fx));
+    let mut path = PrdcPath::new(spec, c);
+    let mut events = Vec::with_capacity(spec.periods.len());
+    for (k, p) in spec.periods.iter().enumerate() {
+        let f = model.forward_fx(curves, p.payment_time)?;
+        let spot = Jet1 {
+            v: f,
+            dv: f / model.spot_fx,
+        };
+        let (coupon, redeem) = path.observe(spec, k, spot, reference, c);
+        let df_n = curves.domestic_df(p.payment_time)? * spec.notional;
+        let mut cash = coupon - c(spec.funding_spread() * p.accrual_factor);
+        if redeem {
+            cash += c(T::from_f64(spec.principal_redemption_fraction()));
+        }
+        events.push((
+            cash * c(df_n),
+            p.call_price.filter(|_| !redeem).map(|px| c(px * df_n)),
+        ));
+        if redeem {
+            break;
+        }
+    }
+    let mut pv = Jet1::zero();
+    for (cash, call) in events.into_iter().rev() {
+        if let Some(px) = call {
+            pv = pv.min_val(px);
+        }
+        pv += cash;
+    }
+    pv -= c(funding_offset);
+    if !pv.all_lanes_finite() {
+        return Err(XccyPrdc3fError::NonFiniteOutput);
+    }
+    Ok(Adi3dReport {
+        npv: pv.v,
+        spot_delta: pv.dv,
+        spot_gamma: T::zero(),
+        grid_dims: [1; 3],
+        time_steps: 0,
+    })
+}
+
 /// Exact 2-point Gauss-Legendre sub-cell quadrature over `[y_l, y_r]` split at exact
 /// analytical breakpoints (floor, cap, FX-KO, TARN trigger) for smooth AD and 2nd-order convergence.
 #[allow(clippy::too_many_arguments)]
@@ -1155,21 +1211,17 @@ fn eval_prdc_cell_update<T: Real>(
         if hit_ko && spec.knockout_timing == PrdcKnockoutTiming::PreCoupon {
             return par_u - spread_u;
         }
-        let cpn = prdc_period_coupon_fraction(period, spot, spot_fx_0);
+        let cpn = period.coupon(spot, spot_fx_0, std::convert::identity);
         if let Some((m, n_a, u_m, c_target, style)) = tarn_state {
             let room = c_target * (1.0 - u_m);
             let triggered = if m + 1 == n_a {
                 // Limiting R -> 0+ slice: triggers whenever positive coupon is paid.
-                cpn.val() > 1e-15
+                cpn.val() > 0.
             } else {
-                cpn.val() >= room.val() - 1e-15
+                cpn.val() >= room.val()
             };
             if triggered {
-                let final_cpn = match style {
-                    TargetRedemptionStyle::ExactCap => room,
-                    TargetRedemptionStyle::FullCoupon => cpn,
-                    TargetRedemptionStyle::ZeroKnockout => T::zero(),
-                };
+                let final_cpn = final_coupon(style, cpn, room);
                 return notional_pd * final_cpn - spread_u + par_u;
             }
             if hit_ko && spec.knockout_timing == PrdcKnockoutTiming::PostCoupon {
@@ -1210,7 +1262,7 @@ fn eval_prdc_cell_update<T: Real>(
             }
         }
     };
-    if period.foreign_gearing.val() > 1e-14 {
+    if period.foreign_gearing.val() > 0. {
         let s_flr =
             spot_fx_0 * ((period.domestic_gearing + period.coupon_floor) / period.foreign_gearing);
         let s_cap =
@@ -1303,13 +1355,12 @@ pub fn try_price_callable_tarn_prdc_adi_3d<T: Real>(
             });
         }
 
-        let grid = Grid3D::build(model, cap_t, cfg)?;
-        let (nd, nf, ns) = grid.dims();
         let n_a = if spec.tarn.is_some() { cfg.n_tarn } else { 1 };
+        let (spatial, mut budget) = grid_budget(model, n_a, cfg)?;
+
         let vol_knots = collect_model_vol_knots(model);
         let n_periods = spec.periods.len();
         let mut period_substeps: Vec<Vec<(f64, f64, bool)>> = Vec::with_capacity(n_periods);
-        let mut realized_steps = 0usize;
         let mut check_times = Vec::with_capacity(n_periods * 4);
         for p_idx in 0..n_periods {
             let t_pay = spec.periods[p_idx].payment_time;
@@ -1319,24 +1370,24 @@ pub fn try_price_callable_tarn_prdc_adi_3d<T: Real>(
                 spec.periods[p_idx - 1].payment_time
             };
             let ref_dt = (t_pay - t_prev).max(1e-6);
-            let subs = build_backward_substeps(
-                t_prev,
-                t_pay,
-                ref_dt,
-                cfg.steps_per_period,
-                cfg.rannacher_steps,
-                &vol_knots,
-            );
+            let subs =
+                build_backward_substeps(t_prev, t_pay, ref_dt, cfg, &vol_knots, &mut budget)?;
             check_times.push(t_pay);
             for &(t_lo, t_hi, _) in &subs {
                 check_times.push(0.5 * (t_lo + t_hi));
             }
-            realized_steps = realized_steps.saturating_add(subs.len());
             period_substeps.push(subs);
         }
         model.validate_skew_on_times(curves, &check_times)?;
-        let (spatial, _total_nodes) = checked_grid_work::<T>(nd, nf, ns, n_a, realized_steps, cfg)?;
 
+        if model.sigma_dom.is_identically_zero()
+            && model.sigma_for.is_identically_zero()
+            && model.sigma_fx.is_identically_zero()
+        {
+            return deterministic_prdc(model, curves, spec, funding_offset);
+        }
+        let grid = Grid3D::build(model, cap_t, cfg)?;
+        let (nd, nf, ns) = grid.dims();
         let mut slices: Vec<Vec<T>> = (0..n_a).map(|_| vec![T::zero(); spatial]).collect();
         let mut slices_next: Vec<Vec<T>> = (0..n_a).map(|_| vec![T::zero(); spatial]).collect();
         let mut ops = StepOperators3D::new(nd, nf, ns);
@@ -1417,7 +1468,7 @@ pub fn try_price_callable_tarn_prdc_adi_3d<T: Real>(
             // Step backward from t_pay to previous payment date (or 0.0), respecting all vol knots.
             for &(t_lo, t_hi, is_rann) in &period_substeps[p_idx] {
                 let h = t_hi - t_lo;
-                let t_mid = 0.5 * (t_lo + t_hi);
+                let t_mid = (0.5 * (t_lo + t_hi)).max(t_lo.next_up());
                 let th_h = if is_rann { h } else { cfg.theta * h };
                 ops.assemble(&grid, model, curves, t_mid, th_h)?;
                 for slice in &mut slices {
@@ -1494,9 +1545,8 @@ pub fn try_price_xccy_bermudan_swaption_adi_3d<T: Real>(
         // Anchor spatial domain to the underlying swap's final period start so a Bermudan
         // swaption and every embedded European sub-option share the exact same 3D mesh.
         let pde_horizon = spec.last_period_start_time().max(1e-6);
-        let grid = Grid3D::build(model, pde_horizon, cfg)?;
-        let (nd, nf, ns) = grid.dims();
         let n_grids = if is_mtm { 2 } else { 1 };
+        let (spatial, mut budget) = grid_budget(model, n_grids, cfg)?;
         let vol_knots = collect_model_vol_knots(model);
 
         // Build lookup table for exercise dates.
@@ -1527,7 +1577,6 @@ pub fn try_price_xccy_bermudan_swaption_adi_3d<T: Real>(
         // Precompute exact backward substep lists across all macro intervals and verify work cap.
         let mut interval_substeps: Vec<Vec<(f64, f64, bool)>> =
             Vec::with_capacity(event_indices.len());
-        let mut realized_steps = 0usize;
         let mut check_times = Vec::new();
         for w in event_indices.windows(2) {
             let t_lo_ev = spec.periods[w[0]].start_time;
@@ -1536,30 +1585,28 @@ pub fn try_price_xccy_bermudan_swaption_adi_3d<T: Real>(
                 t_lo_ev,
                 t_hi_ev,
                 (t_hi_ev - t_lo_ev).min(ref_period_dt).max(1e-6),
-                cfg.steps_per_period,
-                cfg.rannacher_steps,
+                cfg,
                 &vol_knots,
-            );
+                &mut budget,
+            )?;
             for &(a, b, _) in &subs {
                 check_times.push(0.5 * (a + b));
             }
-            realized_steps = realized_steps.saturating_add(subs.len());
             interval_substeps.push(subs);
         }
         let t_first_ev = spec.periods[event_indices[0]].start_time;
-        let pre_first_substeps = if t_first_ev > 1e-15 {
+        let pre_first_substeps = if t_first_ev > 0. {
             let subs = build_backward_substeps(
                 0.0,
                 t_first_ev,
                 ref_period_dt,
-                cfg.steps_per_period,
-                cfg.rannacher_steps,
+                cfg,
                 &vol_knots,
-            );
+                &mut budget,
+            )?;
             for &(a, b, _) in &subs {
                 check_times.push(0.5 * (a + b));
             }
-            realized_steps = realized_steps.saturating_add(subs.len());
             subs
         } else {
             Vec::new()
@@ -1569,9 +1616,9 @@ pub fn try_price_xccy_bermudan_swaption_adi_3d<T: Real>(
             check_times.push(p.end_time);
         }
         model.validate_skew_on_times(curves, &check_times)?;
-        let (spatial, _total_nodes) =
-            checked_grid_work::<T>(nd, nf, ns, n_grids, realized_steps, cfg)?;
 
+        let grid = Grid3D::build(model, pde_horizon, cfg)?;
+        let (nd, nf, ns) = grid.dims();
         let mut u_opt = vec![T::zero(); spatial];
         let mut u_mtm = if is_mtm {
             vec![T::zero(); spatial]
@@ -1591,7 +1638,7 @@ pub fn try_price_xccy_bermudan_swaption_adi_3d<T: Real>(
             if ev_pos < interval_substeps.len() {
                 for &(t_lo, t_hi, is_rann) in &interval_substeps[ev_pos] {
                     let h = t_hi - t_lo;
-                    let t_mid = 0.5 * (t_lo + t_hi);
+                    let t_mid = (0.5 * (t_lo + t_hi)).max(t_lo.next_up());
                     let th_h = if is_rann { h } else { cfg.theta * h };
                     ops.assemble(&grid, model, curves, t_mid, th_h)?;
                     if opt_active {
@@ -1722,7 +1769,7 @@ pub fn try_price_xccy_bermudan_swaption_adi_3d<T: Real>(
         // Propagate from the earliest event time down to t = 0.0.
         for &(t_lo, t_hi, is_rann) in &pre_first_substeps {
             let h = t_hi - t_lo;
-            let t_mid = 0.5 * (t_lo + t_hi);
+            let t_mid = (0.5 * (t_lo + t_hi)).max(t_lo.next_up());
             let th_h = if is_rann { h } else { cfg.theta * h };
             ops.assemble(&grid, model, curves, t_mid, th_h)?;
             ws.step_in_place(&grid, &ops, &mut u_opt, h, cfg.theta, is_rann);

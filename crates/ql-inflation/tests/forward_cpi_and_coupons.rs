@@ -2,12 +2,12 @@ use ql_ad::{Dual, Dual2, Real, TapeScope};
 use ql_curves::{FlatForwardCurve, SwapPayment, SwapValuationDates, YieldTermStructure};
 use ql_inflation::{
     BachelierCpiCouponPricer, BlackCpiCouponPricer, CappedFlooredCpiCoupon, CpiCouponBase,
-    CpiCouponStrikeMode, CpiExCouponSpec, CpiForwardBase, CpiInterpolation, CpiLegRedemption,
-    CpiMonthDeviation, CpiMonthQuote, CpiOptionBase, CpiRatioStrike, CpiRatioVolModel,
-    DatedCpiCoupon, DatedCpiCouponError, DatedCpiCouponTerms, DatedCpiLeg, DatedCpiLegTerms,
-    DatedCpiOption, DatedCpiOptionTerms, DatedForwardCpiCapFloor, DatedForwardCpiCapFloorTerms,
-    DatedZciis, DatedZciisRateHelper, DatedZciisTerms, ForwardCpiCapFloorError,
-    ForwardCpiCorrelation, ForwardCpiLifecycleRegime, ForwardCpiVolSource,
+    CpiCouponPricer, CpiCouponStrikeMode, CpiExCouponSpec, CpiForwardBase, CpiInterpolation,
+    CpiLegRedemption, CpiMonthDeviation, CpiMonthQuote, CpiOptionBase, CpiRatioStrike,
+    CpiRatioVolModel, DatedCpiCoupon, DatedCpiCouponError, DatedCpiCouponTerms, DatedCpiLeg,
+    DatedCpiLegTerms, DatedCpiOption, DatedCpiOptionTerms, DatedForwardCpiCapFloor,
+    DatedForwardCpiCapFloorTerms, DatedZciis, DatedZciisRateHelper, DatedZciisTerms,
+    ForwardCpiCapFloorError, ForwardCpiCorrelation, ForwardCpiLifecycleRegime, ForwardCpiVolSource,
     InterpolatingCpiCapFloorEngine, InterpolatingCpiCapFloorPriceBasis,
     InterpolatingCpiCapFloorPriceSurface, MonthlyCpiHistory, MonthlyCpiIndex,
     MonthlyZciisCalibration, MonthlyZciisMarket, MonthlyZeroCurve, MonthlyZeroExtrapolation,
@@ -195,6 +195,12 @@ fn cpi_price_surface_and_interpolating_engine_match_quantlib_156c70ecb_and_ad() 
         }
     }
     let d3y = surf.option_date_from_tenor(Period::Years(3)).unwrap();
+    assert!(matches!(
+        surf.option_date_from_tenor(Period::Years(i32::MAX)),
+        Err(ForwardCpiCapFloorError::Calendar(
+            ql_time::TimeError::OutOfRange
+        ))
+    ));
     near(
         surf.otm_price(d3y, 0.01, &history, |m| Ok(zero_curve.monthly_level(m)?))
             .unwrap(),
@@ -378,6 +384,224 @@ fn cpi_price_surface_and_interpolating_engine_match_quantlib_156c70ecb_and_ad() 
     let rm = eval_jet(Dual2::from_value(0.015), Dual2::from_value(0.035 - h)).val;
     near(jet.d1[0], (kp - km) / (2. * h), 1e-4);
     near(jet.d1[1], (rp - rm) / (2. * h), 1e-4);
+}
+
+#[test]
+fn flat_same_month_ratio_is_deterministic_and_paid_cash_needs_no_history() {
+    let idx = MonthlyCpiIndex::us_cpi();
+    let history = MonthlyCpiHistory::empty(&idx);
+    let dc = DayCounter::Act365Fixed;
+    let start = d(2026, 1, 3);
+    let end = d(2026, 1, 31);
+    let as_of = d(2025, 6, 1);
+    let trade = DatedForwardCpiCapFloor::new(
+        idx.clone(),
+        DatedForwardCpiCapFloorTerms {
+            start,
+            maturity: end,
+            payment: end,
+            accrual_clock: dc.clone(),
+            lag_months: 3,
+            interpolation: CpiInterpolation::Flat,
+            base: CpiForwardBase::ObservedStart,
+            strike: CpiRatioStrike::DirectRatio(1.),
+            notional: 1_000_000.,
+            is_cap: true,
+        },
+    )
+    .unwrap();
+    let price = |date, dates| {
+        let mut projected = false;
+        trade.price(
+            date,
+            &history,
+            dates,
+            &FlatForwardCurve::new(date, 0.02),
+            &dc,
+            CpiRatioVolModel::Black,
+            ForwardCpiVolSource::ExplicitTotalVariance(0.04),
+            |month| {
+                assert_eq!(month, d(2025, 10, 1));
+                assert!(!projected, "one fixing determines both CPI levels");
+                projected = true;
+                Ok(130.)
+            },
+        )
+    };
+    let value = price(as_of, SwapValuationDates::at(as_of)).unwrap();
+    let p = value.projection.unwrap();
+    assert_eq!((p.forward_ratio, p.total_variance, value.npv), (1., 0., 0.));
+    let settled = SwapValuationDates::at(end);
+    assert!(trade.regime(end, &history).is_err());
+    assert!(
+        price(
+            end,
+            SwapValuationDates {
+                include_settlement_payments: true,
+                ..settled
+            }
+        )
+        .is_err()
+    );
+    let paid = price(end, settled).unwrap();
+    assert_eq!(paid.regime, ForwardCpiLifecycleRegime::Historical);
+    assert_eq!((paid.npv, paid.projection), (0., None));
+    let spot = trade
+        .price_spot_month_quotes(
+            &history,
+            end,
+            settled,
+            &FlatForwardCurve::new(end, 0.02),
+            &dc,
+            0.,
+            |_| panic!("no quote for a settled option"),
+        )
+        .unwrap();
+    assert_eq!((spot.npv, spot.projection), (0., None));
+}
+
+#[test]
+fn detached_and_paid_cpi_coupons_skip_missing_fixings() {
+    let idx = MonthlyCpiIndex::us_cpi();
+    let history = MonthlyCpiHistory::empty(&idx);
+    let dc = DayCounter::Act365Fixed;
+    let end = d(2026, 1, 31);
+    let ex = end.add_days(-5);
+    let coupon = DatedCpiCoupon::new(
+        &idx,
+        DatedCpiCouponTerms {
+            payment_date: end,
+            accrual_start: d(2025, 1, 31),
+            accrual_end: end,
+            reference_start: None,
+            reference_end: None,
+            ex_coupon_date: Some(ex),
+            day_counter: dc.clone(),
+            lag_months: 3,
+            interpolation: CpiInterpolation::Linear,
+            base: CpiCouponBase::PeriodReset,
+            notional: 100.,
+            real_rate: 0.02,
+            gearing: 1.,
+            spread: 0.,
+        },
+    )
+    .unwrap();
+    let capped = CappedFlooredCpiCoupon::new(
+        coupon.clone(),
+        Some(1.02),
+        None,
+        CpiCouponStrikeMode::IndexRatio,
+    )
+    .unwrap();
+    let pricer = BlackCpiCouponPricer::constant(ex, dc.clone(), 0.1);
+    let forecast = |_| panic!("no projection of missing historical prints");
+    for date in [ex.add_days(-1), ex, end] {
+        let curve = FlatForwardCurve::new(date, 0.02);
+        let dates = SwapValuationDates::at(date);
+        let base = coupon.price(&idx, date, &history, &curve, &dc, dates, forecast);
+        let value = capped.price(&idx, date, &history, &curve, &dc, dates, &pricer, forecast);
+        if date < ex {
+            assert!(matches!(base, Err(DatedCpiCouponError::Cpi(_))));
+            assert!(matches!(value, Err(DatedCpiCouponError::Cpi(_))));
+        } else {
+            assert_eq!(base.unwrap().npv, 0.);
+            assert_eq!(value.unwrap().npv, 0.);
+        }
+    }
+}
+
+#[test]
+fn known_base_cpi_coupon_zero_gearing_has_the_correct_smooth_slope() {
+    type D = Dual<1>;
+    let index = MonthlyCpiIndex::us_cpi();
+    let history = MonthlyCpiHistory::try_new(&index, vec![(d(2025, 10, 1), 120.)]).unwrap();
+    let end = d(2026, 1, 31);
+    let dc = DayCounter::Act365Fixed;
+    let coupon = DatedCpiCoupon::new(
+        &index,
+        DatedCpiCouponTerms {
+            payment_date: end,
+            accrual_start: d(2025, 1, 31),
+            accrual_end: end,
+            reference_start: None,
+            reference_end: None,
+            ex_coupon_date: None,
+            day_counter: dc.clone(),
+            lag_months: 3,
+            interpolation: CpiInterpolation::Flat,
+            base: CpiCouponBase::FixedBase(D::from_value(100.)),
+            notional: D::from_value(100.),
+            real_rate: D::from_value(0.10),
+            gearing: D::variable(0., 0),
+            spread: D::from_value(0.05),
+        },
+    )
+    .unwrap();
+    for (today, slope_in_range) in [(d(2026, 1, 15), 12.), (d(2025, 8, 15), 13.)] {
+        let curve = FlatForwardCurve::new(today, D::zero());
+        let pricer = BlackCpiCouponPricer::constant(today, dc.clone(), D::from_value(0.01));
+        for (cap, value, slope) in [(0.06, 5., slope_in_range), (0.04, 4., 0.)] {
+            let report = CappedFlooredCpiCoupon::new(
+                coupon.clone(),
+                Some(D::from_value(cap)),
+                None,
+                CpiCouponStrikeMode::CouponRate,
+            )
+            .unwrap()
+            .price(
+                &index,
+                today,
+                &history,
+                &curve,
+                &dc,
+                SwapValuationDates::at(today),
+                &pricer,
+                |_| Ok(D::from_value(130.)),
+            )
+            .unwrap();
+            near(report.npv.val, value, 1e-14);
+            near(report.npv.d[0], slope, 1e-14);
+        }
+    }
+}
+
+#[test]
+fn cpi_optionlets_have_zero_variance_on_the_volatility_base_date() {
+    let today = d(2026, 1, 1);
+    let dc = DayCounter::Act360IncludeLast;
+    let black = BlackCpiCouponPricer::new(today, dc.clone(), |_, _: f64| {
+        panic!("no future volatility")
+    });
+    let model = ql_inflation::DatedJy3fModel::new(ql_inflation::Jy3fParams::from_constant(
+        today,
+        dc,
+        ql_inflation::JarrowYildirimParams {
+            a_nom: 0.02,
+            a_real: 0.02,
+            sigma_nom: 0.,
+            sigma_real: 0.,
+            sigma_cpi: 0.1,
+            rho_nom_real: 0.,
+            rho_nom_cpi: 0.,
+            rho_real_cpi: 0.,
+        },
+    ))
+    .unwrap();
+    let jy = ql_inflation::JyCpiCouponPricer::new(&model, 0);
+    for pricer in [&black as &dyn CpiCouponPricer<f64>, &jy] {
+        let v = pricer
+            .price_ratio_option(
+                ForwardCpiLifecycleRegime::SpotBase,
+                1.,
+                1.,
+                true,
+                None,
+                today,
+            )
+            .unwrap();
+        assert_eq!(v, (1., 0., 0.));
+    }
 }
 
 #[test]
@@ -1239,4 +1463,621 @@ fn periodic_cpi_coupons_legs_and_stripped_options_match_quantlib_156c70ecb() {
             near((pv - acc) * 100.0 / 1_000_000.0, 394.79676680, 1e-8);
         }
     }
+}
+
+#[test]
+fn live_forward_cpi_options_preserve_annual_strikes_below_one_ulp_of_gross() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let index = MonthlyCpiIndex::us_cpi();
+    let history = MonthlyCpiHistory::empty(&index);
+    let date = d(2025, 1, 1);
+    let start = d(2026, 6, 1);
+    let maturity = start.add_days(365);
+    let discount = FlatForwardCurve::new(date, c(0.));
+    for (model, vol) in [
+        (CpiRatioVolModel::Black, 1e-18),
+        (CpiRatioVolModel::ShiftedBlack { shift: c(0.25) }, 0.8e-18),
+        (CpiRatioVolModel::Bachelier, 1e-18),
+    ] {
+        let price = |is_cap| {
+            DatedForwardCpiCapFloor::new(
+                index.clone(),
+                DatedForwardCpiCapFloorTerms {
+                    start,
+                    maturity,
+                    payment: maturity,
+                    accrual_clock: DayCounter::Act365Fixed,
+                    lag_months: 3,
+                    interpolation: CpiInterpolation::Flat,
+                    base: CpiForwardBase::ObservedStart,
+                    strike: CpiRatioStrike::AnnualRate(J::variable(1., 0) * 1e-18),
+                    notional: c(1e18),
+                    is_cap,
+                },
+            )
+            .unwrap()
+            .price(
+                date,
+                &history,
+                SwapValuationDates::at(date),
+                &discount,
+                &DayCounter::Act365Fixed,
+                model,
+                ForwardCpiVolSource::ExplicitForwardVol(c(vol)),
+                |_| Ok(c(100.)),
+            )
+            .unwrap()
+            .npv
+        };
+        let (cap, floor) = (price(true), price(false));
+        // In cash units the limit is a normal call with gap −1 and width one.
+        near(cap.val, 0.0833154705876863, 2e-15);
+        near(cap.d1[0], -0.15865525393145705, 2e-15);
+        near(cap.d2[0][0], 0.24197072451914337, 2e-15);
+        near((cap - floor).val, -1., 3e-15);
+    }
+}
+
+#[test]
+fn coupon_volatility_limits_preserve_convexity_and_reject_bad_term_marks() {
+    let date = d(2025, 1, 1);
+    let start = date.add_days(365);
+    let end = date.add_days(4 * 365);
+    let regime = ForwardCpiLifecycleRegime::ForwardStarting;
+    let black = BlackCpiCouponPricer::new(date, DayCounter::Act365Fixed, |t, _| {
+        Ok(if t == start { 0.02 } else { 0.01 })
+    })
+    .with_shift(1e20)
+    .with_correlation(ForwardCpiCorrelation::Correlated {
+        rho: 1.,
+        jensen_convexity: true,
+    });
+    let (forward, call, var) = black
+        .price_ratio_option(regime, 1.125, 1., true, Some(start), end)
+        .unwrap();
+    // Equal perfectly correlated total shocks cancel, even with a large displacement.
+    assert_eq!((forward, call, var), (1.125, 0.125, 0.));
+
+    for correlation in [
+        ForwardCpiCorrelation::IndependentIncrements,
+        ForwardCpiCorrelation::Correlated {
+            rho: 0.5,
+            jensen_convexity: false,
+        },
+    ] {
+        let normal = BachelierCpiCouponPricer::constant(date, DayCounter::Act365Fixed, 1e-200)
+            .with_correlation(correlation);
+        let (_, v, _) = normal
+            .price_ratio_option(regime, 1., 1., true, Some(start), end)
+            .unwrap();
+        near(v / 1e-200, (3. / std::f64::consts::TAU).sqrt(), 3e-15);
+    }
+    let bad = BachelierCpiCouponPricer::new(date, DayCounter::Act365Fixed, |t, _| {
+        Ok(if t == start { 1e-8 } else { 0. })
+    });
+    assert!(matches!(
+        bad.price_ratio_option(regime, 1., 1., true, Some(start), end),
+        Err(DatedCpiCouponError::ForwardOption(
+            ForwardCpiCapFloorError::NegativeForwardVariance
+        ))
+    ));
+    let bad = BachelierCpiCouponPricer::constant(date, DayCounter::Act365FixedCanadian, 0.02);
+    assert!(
+        bad.price_ratio_option(regime, 1., 1., true, Some(start), end)
+            .is_err()
+    );
+    let _guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(0.02));
+    let bad = BlackCpiCouponPricer::new(date, DayCounter::Act365Fixed, |t, _| {
+        Ok(if t == start { x } else { x * 0.1 })
+    });
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        bad.price_ratio_option(regime, x, x, true, Some(start), end)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn interpolated_cpi_cash_preserves_accrual_caps_and_indexed_growth() {
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let today = d(2025, 1, 10);
+    let dates = SwapValuationDates::at(today);
+    let dc = DayCounter::Act365Fixed;
+    let df = FlatForwardCurve::new(today, 0.);
+    let start = d(2024, 1, 15);
+    let end = d(2025, 1, 15);
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let schedule = ScheduleBuilder::new(start, end, Period::Years(1), cal.clone())
+        .convention(Unadjusted)
+        .termination_convention(Unadjusted)
+        .try_build()
+        .unwrap();
+    let n = 1e17;
+    let pricer = BlackCpiCouponPricer::constant(today, dc.clone(), 0.2);
+    let base = 100_f64;
+    let at = |day: u8, second: f64| n * (second - base) / base * (f64::from(day - 1) / 31.);
+    for second in [base.next_up(), base.next_down()] {
+        let history = MonthlyCpiHistory::try_new(
+            &idx,
+            vec![(d(2024, 10, 1), base), (d(2024, 11, 1), second)],
+        )
+        .unwrap();
+        let forecast = |_| panic!("observations are historical");
+        for (mode, k) in [
+            (CpiCouponStrikeMode::CouponRate, 0.),
+            (CpiCouponStrikeMode::IndexRatio, 1.),
+        ] {
+            let leg = DatedCpiLeg::from_schedule(
+                &schedule,
+                DatedCpiLegTerms {
+                    index: idx.clone(),
+                    tenor: Period::Years(1),
+                    day_counter: dc.clone(),
+                    payment: SwapPayment {
+                        calendar: &cal,
+                        convention: Unadjusted,
+                        lag_business_days: 0,
+                    },
+                    ex_coupon: Some(CpiExCouponSpec {
+                        calendar: &cal,
+                        period: Period::Days(2),
+                        convention: Preceding,
+                        end_of_month: false,
+                    }),
+                    observation_lag_months: 3,
+                    interpolation: CpiInterpolation::Linear,
+                    base: CpiCouponBase::FixedBase(base),
+                    notionals: vec![n],
+                    real_rates: vec![1.],
+                    gearings: vec![],
+                    spreads: vec![-1.],
+                    caps: vec![Some(k)],
+                    floors: vec![Some(k)],
+                    strike_mode: mode,
+                    redemption: CpiLegRedemption::GrowthOnly,
+                },
+            )
+            .unwrap();
+            let c = leg.coupons()[0].underlying();
+            let vanilla = c
+                .price(&idx, today, &history, &df, &dc, dates, forecast)
+                .unwrap();
+            near(vanilla.npv, at(15, second) * 366. / 365., 1e-13);
+            let accrued = c
+                .accrued_amount(d(2025, 1, 13), &idx, today, &history, forecast)
+                .unwrap();
+            near(accrued, -at(13, second) * 2. / 365., 1e-14);
+            let v = leg
+                .price(today, &history, &df, &dc, dates, &pricer, forecast)
+                .unwrap();
+            near(v.vanilla_coupon_npv, vanilla.npv, 1e-13);
+            near(v.principal_npv, at(15, second), 1e-13);
+            near(v.coupon_npv, 0., 1e-13);
+            let cap = v.coupons[0].caplet_rate.unwrap() * n;
+            let floor = v.coupons[0].floorlet_rate.unwrap() * n;
+            near(cap, at(15, second).max(0.), 1e-13);
+            near(floor, (-at(15, second)).max(0.), 1e-13);
+        }
+    }
+}
+#[test]
+fn realized_cpi_clamp_preserves_a_small_active_strike() {
+    type D = Dual<1>;
+    let today = d(2025, 1, 1);
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let dc = DayCounter::Act365Fixed;
+    let c = DatedCpiCoupon::new(
+        &idx,
+        DatedCpiCouponTerms {
+            payment_date: d(2025, 1, 2),
+            accrual_start: d(2024, 1, 2),
+            accrual_end: d(2025, 1, 1),
+            reference_start: None,
+            reference_end: None,
+            ex_coupon_date: None,
+            day_counter: dc.clone(),
+            lag_months: 3,
+            interpolation: CpiInterpolation::Flat,
+            base: CpiCouponBase::FixedBase(D::from_value(100.)),
+            notional: D::from_value(1e20),
+            real_rate: D::one(),
+            gearing: D::one(),
+            spread: D::zero(),
+        },
+    )
+    .unwrap();
+    let h = MonthlyCpiHistory::try_new(&idx, vec![(d(2024, 10, 1), 100.)]).unwrap();
+    let df = FlatForwardCurve::new(today, D::zero());
+    let k = D::variable(1., 0) * 1e-20;
+    for mode in [
+        CpiCouponStrikeMode::CouponRate,
+        CpiCouponStrikeMode::IndexRatio,
+    ] {
+        let cap = CappedFlooredCpiCoupon::new(c.clone(), Some(k), None, mode).unwrap();
+        let pricer = BlackCpiCouponPricer::constant(today, dc.clone(), D::zero());
+        let v = cap
+            .price(
+                &idx,
+                today,
+                &h,
+                &df,
+                &dc,
+                SwapValuationDates::at(today),
+                &pricer,
+                |_| panic!(),
+            )
+            .unwrap();
+        near(v.npv.val, 1., 1e-14);
+        near(v.npv.d[0], 1., 1e-14);
+    }
+}
+fn legacy_surface<T: Real>(
+    nominal: f64,
+    k: f64,
+    cap0: T,
+    cap1: T,
+) -> InterpolatingCpiCapFloorPriceSurface<T> {
+    let today = d(2025, 1, 1);
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let history = MonthlyCpiHistory::try_new(&idx, vec![(d(2024, 10, 1), 100.)]).unwrap();
+    let basis = InterpolatingCpiCapFloorPriceBasis {
+        nominal,
+        observation_lag_months: 3,
+        calendar: BitsetCalendar::weekend_only(),
+        convention: Unadjusted,
+        clock: DayCounter::Act365Fixed,
+        index: idx,
+        interpolation: CpiInterpolation::Flat,
+    };
+    let df = FlatForwardCurve::new(today, T::zero());
+    InterpolatingCpiCapFloorPriceSurface::from_cap_floor_grids(
+        basis,
+        today,
+        T::from_f64(0.031),
+        &history,
+        &df,
+        |_| Ok(T::from_f64(100.)),
+        &[k, 0.01],
+        &[-0.01, -0.005],
+        &[Period::Years(1), Period::Years(2)],
+        &[vec![cap0, cap0], vec![cap1, cap1]],
+        &[vec![cap1, cap1], vec![cap0, cap0]],
+    )
+    .unwrap()
+}
+#[test]
+fn legacy_cpi_grid_preserves_small_otm_quotes_and_zciis_parity() {
+    for k in [0., 1e-20] {
+        let s = legacy_surface(1., k, 1e-20, 1e-300);
+        let date = d(2026, 1, 1);
+        near(
+            s.floor_price(date, k).unwrap() / 1e-20,
+            1. + k / 1e-20,
+            1e-14,
+        );
+        near(s.cap_price(date, 0.01).unwrap() / 1e-300, 1., 1e-14);
+        let history =
+            MonthlyCpiHistory::try_new(&s.basis().index, vec![(d(2024, 10, 1), 100.)]).unwrap();
+        let delta = 100_f64.next_up() - 100.;
+        let atm = s
+            .atm_rate(date, &history, |_| Ok(100_f64.next_up()))
+            .unwrap();
+        near(atm * 100. / delta, 1., 1e-14);
+    }
+}
+#[test]
+fn legacy_cpi_transfer_keeps_currency_and_risk_for_a_tiny_surface_face() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let s = legacy_surface(1e-250, 0., D::variable(1., 0) * 1e-251, c(1e-252));
+    let idx = s.basis().index.clone();
+    let today = d(2025, 1, 1);
+    let history = MonthlyCpiHistory::try_new(&idx, vec![(d(2024, 10, 1), 100.)]).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let df = FlatForwardCurve::new(today, c(0.));
+    let maturity = d(2026, 1, 1);
+    let trade = DatedForwardCpiCapFloor::new(
+        idx,
+        DatedForwardCpiCapFloorTerms {
+            start: today,
+            maturity,
+            payment: maturity,
+            accrual_clock: dc.clone(),
+            lag_months: 3,
+            interpolation: CpiInterpolation::Flat,
+            base: CpiForwardBase::ExplicitBase(c(100.)),
+            strike: CpiRatioStrike::AnnualRate(c(0.)),
+            notional: c(1e250),
+            is_cap: true,
+        },
+    )
+    .unwrap();
+    let p = InterpolatingCpiCapFloorEngine::new(&s)
+        .price(
+            &trade,
+            today,
+            &history,
+            &df,
+            &dc,
+            SwapValuationDates::at(today),
+        )
+        .unwrap();
+    near(p.val / 1e249, 1., 1e-13);
+    near(p.d1[0] / 1e249, 1., 1e-13);
+}
+#[test]
+fn legacy_cpi_engine_distinguishes_adjacent_explicit_bases() {
+    let s = legacy_surface(1., 0., 0.1, 0.01);
+    let idx = s.basis().index.clone();
+    let today = d(2025, 1, 1);
+    let history = MonthlyCpiHistory::try_new(&idx, vec![(d(2024, 10, 1), 100.)]).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let df = FlatForwardCurve::new(today, 0.);
+    let maturity = d(2026, 1, 1);
+    let b = 100_f64.next_up();
+    let trade = DatedForwardCpiCapFloor::new(
+        idx,
+        DatedForwardCpiCapFloorTerms {
+            start: today,
+            maturity,
+            payment: maturity,
+            accrual_clock: dc.clone(),
+            lag_months: 3,
+            interpolation: CpiInterpolation::Flat,
+            base: CpiForwardBase::ExplicitBase(b),
+            strike: CpiRatioStrike::AnnualRate(0.),
+            notional: 1e15,
+            is_cap: true,
+        },
+    )
+    .unwrap();
+    let p = InterpolatingCpiCapFloorEngine::new(&s)
+        .price(
+            &trade,
+            today,
+            &history,
+            &df,
+            &dc,
+            SwapValuationDates::at(today),
+        )
+        .unwrap();
+    let k = (b - 100.) / 100.;
+    near(p, (0.1 - 9. * k) * 1e15 * (100. / b), 0.05);
+    assert!(matches!(
+        s.cap_price(maturity, -1.),
+        Err(ForwardCpiCapFloorError::InvalidTerms)
+    ));
+}
+
+fn publication_coupon_terms<T: Real>(notional: T) -> DatedCpiCouponTerms<T> {
+    DatedCpiCouponTerms {
+        payment_date: d(2026, 1, 18),
+        accrual_start: d(2025, 1, 15),
+        accrual_end: d(2026, 1, 15),
+        reference_start: None,
+        reference_end: None,
+        ex_coupon_date: None,
+        day_counter: DayCounter::Thirty360Euro,
+        lag_months: 3,
+        interpolation: CpiInterpolation::Flat,
+        base: CpiCouponBase::FixedBase(T::from_f64(100.)),
+        notional,
+        real_rate: T::one(),
+        gearing: T::one(),
+        spread: T::zero(),
+    }
+}
+
+#[test]
+fn coupon_retains_its_index_and_publication_lag() {
+    use ql_inflation::DatedCpiError;
+    let index = MonthlyCpiIndex::us_cpi();
+    let coupon = DatedCpiCoupon::new(&index, publication_coupon_terms(100.)).unwrap();
+    let now = d(2025, 1, 1);
+    let curve = FlatForwardCurve::new(now, 0.);
+    for other in [
+        MonthlyCpiIndex::uk_rpi(),
+        MonthlyCpiIndex::new(index.name(), 6).unwrap(),
+    ] {
+        let history = MonthlyCpiHistory::empty(&other);
+        let wrong = |result| {
+            matches!(
+                result,
+                Err(DatedCpiCouponError::Cpi(DatedCpiError::WrongHistory))
+            )
+        };
+        assert!(wrong(coupon.price(
+            &other,
+            now,
+            &history,
+            &curve,
+            &DayCounter::Act365Fixed,
+            SwapValuationDates::at(now),
+            |_| Ok(100.)
+        )));
+        let capped = CappedFlooredCpiCoupon::vanilla(coupon.clone());
+        assert!(matches!(
+            DatedCpiLeg::from_coupons(other, vec![capped]),
+            Err(DatedCpiCouponError::Cpi(DatedCpiError::WrongHistory))
+        ));
+    }
+}
+
+#[test]
+fn same_month_base_cannot_be_later_than_the_payment_observation() {
+    let index = MonthlyCpiIndex::us_cpi();
+    let make = |base| {
+        DatedCpiCoupon::new(
+            &index,
+            DatedCpiCouponTerms {
+                base,
+                interpolation: CpiInterpolation::Linear,
+                ..publication_coupon_terms(100.)
+            },
+        )
+    };
+    for b in [
+        CpiCouponBase::ContractBaseDate(d(2026, 1, 16)),
+        CpiCouponBase::FixingBaseDate(d(2025, 10, 16)),
+    ] {
+        assert!(matches!(make(b), Err(DatedCpiCouponError::InvalidTerms)));
+    }
+    let same = make(CpiCouponBase::ContractBaseDate(d(2026, 1, 15))).unwrap();
+    assert_eq!(same.start_observation(), Some(same.end_observation()));
+    let base = make(CpiCouponBase::FixingBaseDate(d(2025, 4, 15))).unwrap();
+    assert_eq!(
+        base.start_observation().unwrap().second_month(),
+        Some((d(2025, 5, 1), 14. / 30.))
+    );
+}
+
+#[test]
+fn live_cpi_caps_keep_the_small_strike_and_complementary_premium() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let index = MonthlyCpiIndex::us_cpi();
+    let history = MonthlyCpiHistory::empty(&index);
+    let now = d(2025, 1, 2);
+    let curve = FlatForwardCurve::new(now, c(0.));
+    let dc = DayCounter::Act365Fixed;
+    let k = J::variable(1., 0) * 1e-20;
+    for vol in [0_f64, 0.2, 10.] {
+        let pricer = BlackCpiCouponPricer::constant(d(2024, 10, 1), dc.clone(), c(vol));
+        // E[min(R,K)] = F Phi(-d1) + K Phi(d2). The active seed is
+        // a relative strike change. At zero volatility R=F=1.
+        let (asset, digital, curvature) = if vol == 0. {
+            (0., 1., 0.)
+        } else {
+            let d1 = -k.val.ln() / vol + vol * 0.5;
+            let d2 = d1 - vol;
+            (1e20 * (-d1).norm_cdf(), d2.norm_cdf(), -d2.norm_pdf() / vol)
+        };
+        for mode in [
+            CpiCouponStrikeMode::CouponRate,
+            CpiCouponStrikeMode::IndexRatio,
+        ] {
+            for sign in [1., -1.] {
+                let plain = DatedCpiCoupon::new(
+                    &index,
+                    DatedCpiCouponTerms {
+                        gearing: c(sign),
+                        ..publication_coupon_terms(c(1e20))
+                    },
+                )
+                .unwrap();
+                let (cap, floor) = if mode == CpiCouponStrikeMode::CouponRate && sign < 0. {
+                    (None, Some(-k))
+                } else {
+                    (Some(k), None)
+                };
+                let coupon = CappedFlooredCpiCoupon::new(plain, cap, floor, mode).unwrap();
+                let v = coupon
+                    .price(
+                        &index,
+                        now,
+                        &history,
+                        &curve,
+                        &dc,
+                        SwapValuationDates::at(now),
+                        &pricer,
+                        |_| Ok(c(100.)),
+                    )
+                    .unwrap();
+                near(v.npv.val, sign * (asset + digital), 2e-13);
+                near(v.npv.d1[0], sign * digital, 2e-13);
+                near(v.npv.d2[0][0], sign * curvature, 2e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn large_face_cpi_cash_multiplies_discount_accrual_and_rate_together() {
+    let idx = MonthlyCpiIndex::us_cpi();
+    let now = d(2026, 1, 17);
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(now, -2_f64.ln() * 365.);
+    let dates = SwapValuationDates::at(now);
+    let h = MonthlyCpiHistory::try_new(&idx, vec![(d(2025, 10, 1), 100.)]).unwrap();
+    let coupon = DatedCpiCoupon::new(
+        &idx,
+        DatedCpiCouponTerms {
+            real_rate: 0.001,
+            ..publication_coupon_terms(1e308)
+        },
+    )
+    .unwrap();
+    let vanilla = coupon
+        .price(&idx, now, &h, &curve, &dc, dates, |_| unreachable!())
+        .unwrap();
+    near(vanilla.npv / 2e305, 1., 2e-15);
+    let capped =
+        CappedFlooredCpiCoupon::new(coupon, Some(0.00025), None, CpiCouponStrikeMode::CouponRate)
+            .unwrap();
+    let pricer = BlackCpiCouponPricer::constant(now, dc.clone(), 0.);
+    let v = capped
+        .price(
+            &idx,
+            now,
+            &h,
+            &curve,
+            &dc,
+            dates,
+            &pricer,
+            |_| unreachable!(),
+        )
+        .unwrap();
+    near(v.npv / 5e304, 1., 2e-15);
+    let opt = capped
+        .stripped()
+        .price(
+            &idx,
+            now,
+            &h,
+            &curve,
+            &dc,
+            dates,
+            &pricer,
+            |_| unreachable!(),
+        )
+        .unwrap();
+    near(opt.npv / 1.5e305, 1., 2e-15);
+}
+
+#[test]
+fn exact_day_fraction_does_not_create_spurious_growth_on_a_large_notional() {
+    // At January 15 the interpolated level is 100 + 31 * 14/31 = 114.
+    // Pricing a net-growth coupon must not capitalize the binary approximation to 14/31.
+    let index = MonthlyCpiIndex::us_cpi();
+    let now = d(2026, 1, 16);
+    let curve = FlatForwardCurve::new(now, 0.);
+    let history =
+        MonthlyCpiHistory::try_new(&index, vec![(d(2025, 10, 1), 100.), (d(2025, 11, 1), 131.)])
+            .unwrap();
+    let coupon = DatedCpiCoupon::new(
+        &index,
+        DatedCpiCouponTerms {
+            base: CpiCouponBase::FixedBase(114.),
+            interpolation: CpiInterpolation::Linear,
+            spread: -1.,
+            ..publication_coupon_terms(1e20)
+        },
+    )
+    .unwrap();
+    let v = coupon
+        .price(
+            &index,
+            now,
+            &history,
+            &curve,
+            &DayCounter::Act365Fixed,
+            SwapValuationDates::at(now),
+            |_| unreachable!(),
+        )
+        .unwrap();
+    assert_eq!(v.end_cpi, Some(114.));
+    assert_eq!(v.npv, 0.);
 }

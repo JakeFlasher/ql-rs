@@ -141,28 +141,15 @@ struct AccumulatorChart {
     terminal_min: f64,
     terminal_max: f64,
     normalized: Vec<f64>,
-    /// Physical pre/post intervals encountered while streaming the slices.
-    boundaries: Vec<(f64, f64)>,
     pad: f64,
 }
 
 #[derive(Clone, Debug)]
 struct PreparedFixing {
-    slice_counts: Vec<usize>,
+    dates: Vec<Date>,
     slice_times: Vec<Vec<(f64, f64)>>,
     numerator19: Option<AccumulatorChart>,
     numerator1: Option<AccumulatorChart>,
-    numerator19_envelope: Option<(f64, f64)>,
-    numerator1_envelope: Option<(f64, f64)>,
-    floor_surface: Vec<f64>,
-    floor_min: f64,
-    floor_max: f64,
-    u_active: bool,
-    l_active: bool,
-    volume20: f64,
-    volume1: f64,
-    historical_u: f64,
-    historical_l: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -204,11 +191,15 @@ impl BoundResetFixing {
         )
     }
 
-    fn matches(&self, fixing: &CbVwapRollingResetFixing<'_>) -> bool {
+    fn same_schedule(&self, fixing: &CbVwapRollingResetFixing<'_>) -> bool {
         self.reset_index == fixing.reset_index
             && self.board_notice_date == fixing.board_notice_date
             && self.anchor == fixing.anchor
             && self.effective_date == fixing.effective_date
+    }
+
+    fn matches(&self, fixing: &CbVwapRollingResetFixing<'_>) -> bool {
+        self.same_schedule(fixing)
             && self
                 .rebases
                 .iter()
@@ -223,8 +214,6 @@ impl BoundResetFixing {
 }
 
 pub struct PreparedCbVwapRollingReset {
-    dates: Vec<Vec<Date>>,
-    fixing_count: usize,
     reset_rules: Vec<crate::contract::ResetRule>,
     corporate_actions: Vec<CorporateAction>,
     bound_fixings: Vec<BoundResetFixing>,
@@ -273,6 +262,7 @@ struct VwapDiagnostics {
     poisson_tail: f64,
     kinks: [bool; 32],
     ties: [bool; 32],
+    history: rolling_delivery::HistoryProjection,
 }
 
 fn invalid(message: impl Into<String>) -> CbPricingError {
@@ -331,7 +321,6 @@ fn joined_observation_status(
 }
 
 fn validate_vwap_status_join(
-    contract: &ResolvedConvertibleBond,
     sessions: &[CbRollingObservationSession],
     fixing: &CbVwapRollingResetFixing<'_>,
 ) -> Result<(), CbPricingError> {
@@ -356,21 +345,6 @@ fn validate_vwap_status_join(
                 session.date, status
             )));
         }
-    }
-    if sessions
-        .iter()
-        .enumerate()
-        .any(|(i, session)| sessions[..i].iter().any(|old| old.date == session.date))
-    {
-        return Err(invalid("duplicate rolling-observation status date"));
-    }
-    // The rolling validator rejects pre-valuation status rows; retain that
-    // invariant here so a status cannot silently alter historical turnover.
-    if sessions
-        .iter()
-        .any(|session| session.date <= contract.valuation_date)
-    {
-        return Err(invalid("rolling-observation status must be future-dated"));
     }
     Ok(())
 }
@@ -548,23 +522,19 @@ struct Reachable {
     hi: f64,
     volume: f64,
     active: bool,
-    historical: f64,
 }
 
-fn reachable_chart(
+fn reachable_range(
     contract: &ResolvedConvertibleBond,
     statuses: &[CbRollingObservationSession],
     fixing: &CbVwapRollingResetFixing<'_>,
     spot_hi: f64,
     sessions: Range<usize>,
-    nodes: &[f64],
-) -> Result<(Option<AccumulatorChart>, Reachable), CbPricingError> {
+) -> Result<Reachable, CbPricingError> {
     let mut lo = 0.0;
     let mut hi = 0.0;
     let mut volume = 0.0;
-    let mut boundaries = Vec::new();
     let mut active = false;
-    let mut historical = 0.0;
     for index in sessions {
         let session = &fixing.sessions[index];
         let status = joined_observation_status(statuses, session.date);
@@ -575,14 +545,11 @@ fn reachable_chart(
             lo += delta;
             hi += delta;
             volume += gamma * realized.traded_volume;
-            historical = hi;
-            boundaries.push((lo, hi));
         } else if !matches!(
             status,
             crate::state::ObservationStatus::Suspended | crate::state::ObservationStatus::NoTrade
         ) {
             for slice in session.future_volume {
-                boundaries.push((lo, hi));
                 let dv = slice.volume_rate * (slice.end_time - slice.start_time);
                 if dv > 0.0 {
                     active = true;
@@ -592,27 +559,31 @@ fn reachable_chart(
                 lo += e0.min(e1);
                 hi += e0.max(e1);
                 volume += gamma * dv;
-                boundaries.push((lo, hi));
             }
         }
-    }
-    if !active {
-        historical = hi;
     }
     if !lo.is_finite() || !hi.is_finite() || !volume.is_finite() || lo > hi {
         return Err(invalid("future VWAP accumulator envelope is nonfinite"));
     }
-    let reachable = Reachable {
+    Ok(Reachable {
         lo,
         hi,
         volume,
         active,
-        historical,
-    };
-    if !active {
-        return Ok((None, reachable));
+    })
+}
+
+fn prepare_chart(
+    reach: Reachable,
+    nodes: &[f64],
+    name: &str,
+) -> Result<Option<AccumulatorChart>, CbPricingError> {
+    if !reach.active {
+        return Ok(None);
     }
-    if nodes.len() < 2 || nodes[0] > lo || *nodes.last().unwrap() < hi {
+    validate_nodes(nodes, name)?;
+    let (lo, hi) = (reach.lo, reach.hi);
+    if nodes[0] > lo || *nodes.last().unwrap() < hi {
         return Err(invalid("accumulator nodes do not cover reachable envelope"));
     }
     let span = hi - lo;
@@ -620,18 +591,16 @@ fn reachable_chart(
         return Err(invalid("future VWAP accumulator envelope is degenerate"));
     }
     let node_span = *nodes.last().unwrap() - nodes[0];
+    if !node_span.is_finite() || !span.is_finite() {
+        return Err(invalid("nonfinite VWAP accumulator width"));
+    }
     let normalized = nodes.iter().map(|x| (*x - nodes[0]) / node_span).collect();
-    let pad = 0.05 * span.max(node_span).max(1.0);
-    Ok((
-        Some(AccumulatorChart {
-            terminal_min: lo,
-            terminal_max: hi,
-            normalized,
-            boundaries,
-            pad,
-        }),
-        reachable,
-    ))
+    Ok(Some(AccumulatorChart {
+        terminal_min: lo,
+        terminal_max: hi,
+        normalized,
+        pad: 0.05 * node_span,
+    }))
 }
 
 fn chart_nodes(chart: &AccumulatorChart) -> Vec<f64> {
@@ -650,6 +619,14 @@ fn prepare_contract_market(
     validate_passive_action_maps(problem.contract)?;
     validate_delivery_policy(problem.contract, problem.delivery)?;
     problem.market.validate_for_pricing()?;
+    let (spot_lo, spot_hi) = numerics.positive_spot_bounds;
+    if !problem.market.spot.is_finite()
+        || problem.market.spot < 0.
+        || problem.market.spot > spot_hi
+        || (problem.market.spot > 0. && problem.market.spot < spot_lo)
+    {
+        return Err(invalid("invalid VWAP rolling reset geometry"));
+    }
     if problem.contract.valuation_date != problem.market.valuation_date
         || problem.contract.spec.spec.venue != problem.market.venue
         || problem.contract.spec.spec.currency != problem.market.currency
@@ -711,7 +688,15 @@ fn rounded_floor(floor: f64, rounding: CbVwapRollingResetRounding) -> Result<f64
         CbVwapRollingResetRounding::CeilingTick { tick_size }
             if tick_size.is_finite() && tick_size > 0.0 =>
         {
-            Ok((floor / tick_size).ceil() * tick_size)
+            // A decimal tick can have a binary quotient just above an integer.
+            let overflow = || invalid("VWAP reset floor exceeds exact tick domain");
+            let (n, d) = crate::state::decimal_ratio(floor).ok_or_else(overflow)?;
+            let (tn, td) = crate::state::decimal_ratio(tick_size).ok_or_else(overflow)?;
+            let ticks = n
+                .checked_mul(td)
+                .ok_or_else(overflow)?
+                .div_ceil(d.checked_mul(tn).ok_or_else(overflow)?);
+            Ok(ticks.checked_mul(tn).ok_or_else(overflow)? as f64 / td as f64)
         }
         _ => Err(invalid("invalid VWAP reset tick")),
     }
@@ -777,7 +762,8 @@ fn validate_prepared_projection_ranges(
         }
     }
     if (fixing.effective_date > fixing_date(fixing.anchor))
-        && (floor_lo < numerics.frozen_floor_nodes[0] - tol
+        && (numerics.frozen_floor_nodes.len() < 2
+            || floor_lo < numerics.frozen_floor_nodes[0] - tol
             || floor_hi > *numerics.frozen_floor_nodes.last().unwrap() + tol)
     {
         return Err(invalid(
@@ -785,6 +771,172 @@ fn validate_prepared_projection_ranges(
         ));
     }
     Ok(())
+}
+
+fn validate_fixing(
+    problem: &CbVwapRollingResetProblem<'_>,
+    numerics: &CbVwapRollingResetNumerics,
+    fixing: &CbVwapRollingResetFixing<'_>,
+    prepared: Option<&PreparedFixing>,
+) -> Result<(Reachable, Reachable, f64), CbPricingError> {
+    let anchor = fixing_date(fixing.anchor);
+    let reset = problem
+        .contract
+        .spec
+        .spec
+        .resets
+        .get(fixing.reset_index)
+        .ok_or_else(|| invalid("VWAP reset index out of range"))?;
+    if reset.effective_date != fixing.effective_date {
+        return Err(invalid("VWAP fixing/reset effective dates disagree"));
+    }
+    if fixing.board_notice_date >= anchor
+        || fixing.effective_date < anchor
+        || fixing.effective_date > problem.contract.spec.spec.maturity_date
+        || fixing.sessions.len() != 20
+        || problem
+            .fixings
+            .iter()
+            .filter(|x| x.reset_index == fixing.reset_index)
+            .count()
+            > 1
+    {
+        return Err(invalid("invalid VWAP fixing chronology or duplicate reset"));
+    }
+    if let CbVwapRollingResetCandidate::FractionOfCurrent { fraction } = fixing.candidate
+        && (!fraction.is_finite() || fraction <= 0.0)
+    {
+        return Err(invalid("invalid VWAP candidate fraction"));
+    }
+    if let CbVwapRollingResetRounding::CeilingTick { tick_size } = fixing.rounding
+        && (!tick_size.is_finite() || tick_size <= 0.0)
+    {
+        return Err(invalid("invalid VWAP reset tick"));
+    }
+    if let CbVwapRollingResetApproval::ExogenousProbability { probability } = fixing.approval
+        && (!probability.is_finite() || !(0.0..=1.0).contains(&probability))
+    {
+        return Err(invalid("invalid VWAP reset approval probability"));
+    }
+    if !fixing.audited_bps.is_finite() || !fixing.contractual_price_floor.is_finite() {
+        return Err(invalid("nonfinite VWAP contractual floor"));
+    }
+    for rebase in fixing.rebases {
+        validate_rebase(rebase)?;
+        if rebase.effective_date > anchor {
+            return Err(invalid("VWAP rebase is after its fixing coordinate date"));
+        }
+    }
+    let (rebase_alpha, rebase_beta, rebase_gamma) =
+        session_rebase_factors_with_actions(problem.contract, fixing, fixing.sessions[0].date);
+    if !rebase_alpha.is_finite()
+        || rebase_alpha <= 0.0
+        || !rebase_beta.is_finite()
+        || !rebase_gamma.is_finite()
+        || rebase_gamma <= 0.0
+    {
+        return Err(invalid("composed VWAP rebase is outside positive support"));
+    }
+    validate_vwap_status_join(problem.future_sessions, fixing)?;
+    if fixing
+        .rebases
+        .windows(2)
+        .any(|w| w[0].effective_date > w[1].effective_date)
+    {
+        return Err(invalid("VWAP rebases must be chronological"));
+    }
+    if fixing.rebases.windows(2).any(|w| {
+        w[0].effective_date == w[1].effective_date
+            && (w[0].price_multiplier != w[1].price_multiplier
+                || w[0].price_shift != w[1].price_shift
+                || w[0].volume_multiplier != w[1].volume_multiplier)
+    }) {
+        return Err(invalid("conflicting same-date VWAP rebases"));
+    }
+    let anchor_time = (anchor - problem.contract.valuation_date) as f64 / 365.0;
+    for (s, session) in fixing.sessions.iter().enumerate() {
+        if !problem.contract.calendar.is_business_day(session.date)?
+            || session.date >= anchor
+            || session.date > problem.contract.spec.spec.maturity_date
+            || s > 0 && fixing.sessions[s - 1].date >= session.date
+        {
+            return Err(invalid(
+                "VWAP sessions must be distinct preceding exchange days",
+            ));
+        }
+        validate_session(session)?;
+        if session.date <= problem.contract.valuation_date {
+            if session.realized.is_none() {
+                return Err(CbPricingError::Data(
+                    crate::errors::CbDataError::MissingObservation { date: session.date },
+                ));
+            }
+            if !session.future_volume.is_empty() {
+                return Err(invalid("historical VWAP session has future volume"));
+            }
+        } else {
+            if session.realized.is_some() {
+                return Err(invalid("future VWAP session has a realized observation"));
+            }
+            let day = (session.date - problem.contract.valuation_date) as f64;
+            let lo = (day - 1.0) / 365.0;
+            let hi = day / 365.0;
+            let mut end = None;
+            for slice in session.future_volume {
+                if slice.start_time < lo
+                    || slice.end_time > hi
+                    || slice.end_time >= anchor_time
+                    || end.is_some_and(|x| slice.start_time < x)
+                {
+                    return Err(invalid(
+                        "future VWAP volume slice lies outside session window",
+                    ));
+                }
+                end = Some(slice.end_time);
+            }
+        }
+    }
+    let range = |sessions| {
+        reachable_range(
+            problem.contract,
+            problem.future_sessions,
+            fixing,
+            numerics.positive_spot_bounds.1,
+            sessions,
+        )
+    };
+    let (u, l) = (range(0..19)?, range(19..20)?);
+    if let Some(p) = prepared {
+        for (reach, chart) in [(u, &p.numerator19), (l, &p.numerator1)] {
+            if reach.active != chart.is_some()
+                || chart.as_ref().is_some_and(|chart| {
+                    reach.lo < chart.terminal_min - chart.pad
+                        || reach.hi > chart.terminal_max + chart.pad
+                })
+            {
+                return Err(invalid(
+                    "VWAP projection query outside prepared chart envelope",
+                ));
+            }
+        }
+    }
+    let volume20 = u.volume + l.volume;
+    if !volume20.is_finite() || volume20 <= 0. || l.volume <= 0. {
+        return Err(invalid("VWAP denominator is zero or nonfinite"));
+    }
+    let floor = |first: f64, last: f64| {
+        ((first + last) / volume20)
+            .max(last / l.volume)
+            .max(fixing.contractual_price_floor)
+            .max(fixing.audited_bps)
+    };
+    let floor_min = floor(u.lo, l.lo);
+    let floor_max = floor(u.hi, l.hi);
+    if !floor_min.is_finite() || !floor_max.is_finite() || floor_min > floor_max {
+        return Err(invalid("nonfinite VWAP reset floor range"));
+    }
+    validate_prepared_projection_ranges(problem, fixing, numerics, floor_min, floor_max)?;
+    Ok((u, l, floor_min))
 }
 
 pub fn prepare_cb_vwap_rolling_reset(
@@ -809,10 +961,6 @@ pub fn prepare_cb_vwap_rolling_reset(
         || !numerics.poisson_tail_tolerance.is_finite()
         || numerics.poisson_tail_tolerance <= 0.0
         || numerics.poisson_tail_tolerance >= 1.0
-        || !problem.market.spot.is_finite()
-        || problem.market.spot < 0.0
-        || problem.market.spot > spot_hi
-        || (problem.market.spot > 0.0 && problem.market.spot < spot_lo)
     {
         return Err(invalid("invalid VWAP rolling reset geometry"));
     }
@@ -824,22 +972,6 @@ pub fn prepare_cb_vwap_rolling_reset(
         validate_nodes(&numerics.frozen_floor_nodes, "frozen_floor_nodes")?;
     }
     validate_rolling_sessions(problem.contract, problem.future_sessions)?;
-    if problem.future_sessions.len() > 1
-        && problem
-            .future_sessions
-            .windows(2)
-            .any(|w| w[0].date >= w[1].date)
-    {
-        return Err(invalid(
-            "rolling-observation statuses must be chronological",
-        ));
-    }
-    let spots: Vec<f64> = std::iter::once(0.0)
-        .chain((0..numerics.pide.afv.spot_nodes).map(|i| {
-            spot_lo + (spot_hi - spot_lo) * i as f64 / (numerics.pide.afv.spot_nodes - 1) as f64
-        }))
-        .collect();
-    let mut dates = Vec::with_capacity(problem.fixings.len());
     let mut prepared_fixings = Vec::with_capacity(problem.fixings.len());
     let mut previous_key = None;
     let mut previous_effective = None;
@@ -860,203 +992,10 @@ pub fn prepare_cb_vwap_rolling_reset(
                 "overlapping VWAP twenty-session windows".into(),
             ));
         }
-        let reset = problem
-            .contract
-            .spec
-            .spec
-            .resets
-            .get(fixing.reset_index)
-            .ok_or_else(|| invalid("VWAP reset index out of range"))?;
-        if reset.effective_date != fixing.effective_date {
-            return Err(invalid("VWAP fixing/reset effective dates disagree"));
-        }
-        if fixing.board_notice_date >= anchor
-            || fixing.effective_date < anchor
-            || fixing.effective_date > problem.contract.spec.spec.maturity_date
-            || fixing.sessions.len() != 20
-            || problem
-                .fixings
-                .iter()
-                .filter(|x| x.reset_index == fixing.reset_index)
-                .count()
-                > 1
-        {
-            return Err(invalid("invalid VWAP fixing chronology or duplicate reset"));
-        }
-        if let CbVwapRollingResetCandidate::FractionOfCurrent { fraction } = fixing.candidate
-            && (!fraction.is_finite() || fraction <= 0.0)
-        {
-            return Err(invalid("invalid VWAP candidate fraction"));
-        }
-        if let CbVwapRollingResetRounding::CeilingTick { tick_size } = fixing.rounding
-            && (!tick_size.is_finite() || tick_size <= 0.0)
-        {
-            return Err(invalid("invalid VWAP reset tick"));
-        }
-        if let CbVwapRollingResetApproval::ExogenousProbability { probability } = fixing.approval
-            && (!probability.is_finite() || !(0.0..=1.0).contains(&probability))
-        {
-            return Err(invalid("invalid VWAP reset approval probability"));
-        }
-        if !fixing.audited_bps.is_finite() || !fixing.contractual_price_floor.is_finite() {
-            return Err(invalid("nonfinite VWAP contractual floor"));
-        }
-        for rebase in fixing.rebases {
-            validate_rebase(rebase)?;
-            if rebase.effective_date > anchor {
-                return Err(invalid("VWAP rebase is after its fixing coordinate date"));
-            }
-        }
-        let (rebase_alpha, rebase_beta, rebase_gamma) =
-            session_rebase_factors_with_actions(problem.contract, fixing, fixing.sessions[0].date);
-        if !rebase_alpha.is_finite()
-            || rebase_alpha <= 0.0
-            || !rebase_beta.is_finite()
-            || !rebase_gamma.is_finite()
-            || rebase_gamma <= 0.0
-        {
-            return Err(invalid("composed VWAP rebase is outside positive support"));
-        }
-        validate_vwap_status_join(problem.contract, problem.future_sessions, fixing)?;
-        if fixing
-            .rebases
-            .windows(2)
-            .any(|w| w[0].effective_date > w[1].effective_date)
-        {
-            return Err(invalid("VWAP rebases must be chronological"));
-        }
-        if fixing.rebases.windows(2).any(|w| {
-            w[0].effective_date == w[1].effective_date
-                && (w[0].price_multiplier != w[1].price_multiplier
-                    || w[0].price_shift != w[1].price_shift
-                    || w[0].volume_multiplier != w[1].volume_multiplier)
-        }) {
-            return Err(invalid("conflicting same-date VWAP rebases"));
-        }
-        let mut row = Vec::with_capacity(20);
-        let mut seen = BTreeSet::new();
-        let anchor_time = (anchor - problem.contract.valuation_date) as f64 / 365.0;
-        for (s, session) in fixing.sessions.iter().enumerate() {
-            if !problem.contract.calendar.is_business_day(session.date)?
-                || session.date >= anchor
-                || session.date > problem.contract.spec.spec.maturity_date
-                || !seen.insert(session.date)
-                || s > 0 && fixing.sessions[s - 1].date >= session.date
-            {
-                return Err(invalid(
-                    "VWAP sessions must be distinct preceding exchange days",
-                ));
-            }
-            validate_session(session)?;
-            if session.date <= problem.contract.valuation_date {
-                if session.realized.is_none() {
-                    return Err(CbPricingError::Data(
-                        crate::errors::CbDataError::MissingObservation { date: session.date },
-                    ));
-                }
-                if !session.future_volume.is_empty() {
-                    return Err(invalid("historical VWAP session has future volume"));
-                }
-            } else {
-                if session.realized.is_some() {
-                    return Err(invalid("future VWAP session has a realized observation"));
-                }
-                let day = (session.date - problem.contract.valuation_date) as f64;
-                let lo = (day - 1.0) / 365.0;
-                let hi = day / 365.0;
-                let mut end = None;
-                for slice in session.future_volume {
-                    if slice.start_time < lo
-                        || slice.end_time > hi
-                        || slice.end_time >= anchor_time
-                        || end.is_some_and(|x| slice.start_time < x)
-                    {
-                        return Err(invalid(
-                            "future VWAP volume slice lies outside session window",
-                        ));
-                    }
-                    end = Some(slice.end_time);
-                }
-            }
-            row.push(session.date);
-        }
-        let (u_chart, u_reach) = reachable_chart(
-            problem.contract,
-            problem.future_sessions,
-            fixing,
-            spot_hi,
-            0..19,
-            &numerics.numerator19_nodes,
-        )?;
-        let (l_chart, l_reach) = reachable_chart(
-            problem.contract,
-            problem.future_sessions,
-            fixing,
-            spot_hi,
-            19..20,
-            &numerics.numerator1_nodes,
-        )?;
-        let u_active = u_reach.active;
-        let l_active = l_reach.active;
-        if u_active {
-            validate_nodes(&numerics.numerator19_nodes, "numerator19_nodes")?;
-        }
-        if l_active {
-            validate_nodes(&numerics.numerator1_nodes, "numerator1_nodes")?;
-        }
-        if u_reach.volume + l_reach.volume <= 0.0 || l_reach.volume <= 0.0 {
-            return Err(invalid("VWAP denominator is zero"));
-        }
-        let u_range = if u_active {
-            (u_reach.lo, u_reach.hi)
-        } else {
-            (u_reach.historical, u_reach.historical)
-        };
-        let l_range = if l_active {
-            (l_reach.lo, l_reach.hi)
-        } else {
-            (l_reach.historical, l_reach.historical)
-        };
-        let volume20 = u_reach.volume + l_reach.volume;
-        let volume1 = l_reach.volume;
-        let floor_min = ((u_range.0 + l_range.0) / volume20)
-            .max(l_range.0 / volume1)
-            .max(fixing.contractual_price_floor)
-            .max(fixing.audited_bps);
-        let floor_max = ((u_range.1 + l_range.1) / volume20)
-            .max(l_range.1 / volume1)
-            .max(fixing.contractual_price_floor)
-            .max(fixing.audited_bps);
-        if !floor_min.is_finite() || !floor_max.is_finite() || floor_min > floor_max {
-            return Err(invalid("nonfinite VWAP reset floor range"));
-        }
-        if (u_active || l_active)
-            && fixing.effective_date > anchor
-            && (numerics.frozen_floor_nodes.len() < 2
-                || numerics.frozen_floor_nodes[0] > floor_min + 1e-12 * (1.0 + floor_min.abs())
-                || *numerics.frozen_floor_nodes.last().unwrap()
-                    < floor_max - 1e-12 * (1.0 + floor_max.abs()))
-        {
-            return Err(invalid(
-                "frozen_floor_nodes do not cover reachable VWAP floor",
-            ));
-        }
-        validate_prepared_projection_ranges(problem, fixing, numerics, floor_min, floor_max)?;
-        let floor_surface = spots.iter().map(|_| floor_min).collect::<Vec<_>>();
-        let numerator19_envelope = u_chart
-            .as_ref()
-            .map(|c| (c.terminal_min - c.pad, c.terminal_max + c.pad));
-        let numerator1_envelope = l_chart
-            .as_ref()
-            .map(|c| (c.terminal_min - c.pad, c.terminal_max + c.pad));
+        let (u, l, _) = validate_fixing(problem, numerics, fixing, None)?;
         previous_effective = Some(fixing.effective_date);
-        dates.push(row.clone());
         prepared_fixings.push(PreparedFixing {
-            slice_counts: fixing
-                .sessions
-                .iter()
-                .map(|s| s.future_volume.len())
-                .collect(),
+            dates: fixing.sessions.iter().map(|session| session.date).collect(),
             slice_times: fixing
                 .sessions
                 .iter()
@@ -1067,36 +1006,30 @@ pub fn prepare_cb_vwap_rolling_reset(
                         .collect()
                 })
                 .collect(),
-            numerator19: u_chart,
-            numerator1: l_chart,
-            numerator19_envelope,
-            numerator1_envelope,
-            floor_surface,
-            floor_min,
-            floor_max,
-            u_active,
-            l_active,
-            volume20,
-            volume1,
-            historical_u: u_reach.historical,
-            historical_l: l_reach.historical,
+            numerator19: prepare_chart(u, &numerics.numerator19_nodes, "numerator19_nodes")?,
+            numerator1: prepare_chart(l, &numerics.numerator1_nodes, "numerator1_nodes")?,
         });
     }
-    let max_axis = prepared_fixings
-        .iter()
-        .map(|f| {
-            f.numerator19.as_ref().map_or(1, |x| x.normalized.len())
-                * f.numerator1.as_ref().map_or(1, |x| x.normalized.len())
-        })
-        .max()
-        .unwrap_or(1);
+    let max_axis = prepared_fixings.iter().try_fold(1, |peak, f| {
+        f.numerator19
+            .as_ref()
+            .map_or(1, |x| x.normalized.len())
+            .checked_mul(f.numerator1.as_ref().map_or(1, |x| x.normalized.len()))
+            .map(|axes| axes.max(peak))
+            .ok_or_else(|| limit("VWAP accumulator size overflow"))
+    })?;
     let history_bound =
         super::rolling_delivery::legal(problem.contract, numerics.pide.max_legal_states.max(1))?
             .count
             .max(1);
     let lanes = numerics.max_tangent_lanes.saturating_add(1);
-    let peak_active_cells = spots
-        .len()
+    let spot_count = numerics
+        .pide
+        .afv
+        .spot_nodes
+        .checked_add(1)
+        .ok_or_else(|| limit("VWAP spot grid overflow"))?;
+    let peak_active_cells = spot_count
         .checked_mul(4)
         .and_then(|x| x.checked_mul(history_bound))
         .and_then(|x| x.checked_mul(max_axis))
@@ -1122,9 +1055,20 @@ pub fn prepare_cb_vwap_rolling_reset(
     if transport_work > numerics.pide.max_jump_work {
         return Err(limit("VWAP transport work exceeds max_jump_work"));
     }
+    let mut spots = Vec::new();
+    spots
+        .try_reserve_exact(spot_count)
+        .map_err(|_| limit("VWAP spot grid allocation failed"))?;
+    spots.push(0.);
+    for i in 0..numerics.pide.afv.spot_nodes {
+        let spot =
+            spot_lo + (spot_hi - spot_lo) * i as f64 / (numerics.pide.afv.spot_nodes - 1) as f64;
+        if !spot.is_finite() || spot <= spots[i] {
+            return Err(invalid("VWAP spot grid must be increasing and finite"));
+        }
+        spots.push(spot);
+    }
     Ok(PreparedCbVwapRollingReset {
-        dates,
-        fixing_count: problem.fixings.len(),
         reset_rules: problem.contract.spec.spec.resets.clone(),
         corporate_actions: problem.contract.spec.spec.corporate_actions.clone(),
         bound_fixings: problem.fixings.iter().map(BoundResetFixing::new).collect(),
@@ -1134,53 +1078,6 @@ pub fn prepare_cb_vwap_rolling_reset(
         peak_active_cells,
         transport_work,
     })
-}
-
-fn check_chart_envelope(
-    problem: &CbVwapRollingResetProblem<'_>,
-    fixing: &CbVwapRollingResetFixing<'_>,
-    prepared: &PreparedFixing,
-    numerics: &CbVwapRollingResetNumerics,
-) -> Result<(), CbPricingError> {
-    for (chart, envelope, range, nodes) in [
-        (
-            prepared.numerator19.as_ref(),
-            prepared.numerator19_envelope,
-            0..19,
-            numerics.numerator19_nodes.as_slice(),
-        ),
-        (
-            prepared.numerator1.as_ref(),
-            prepared.numerator1_envelope,
-            19..20,
-            numerics.numerator1_nodes.as_slice(),
-        ),
-    ] {
-        let Some((lo, hi)) = envelope else { continue };
-        let probes = [lo, hi];
-        let probe = reachable_chart(
-            problem.contract,
-            problem.future_sessions,
-            fixing,
-            numerics.positive_spot_bounds.1,
-            range,
-            &probes,
-        )
-        .map_err(|_| invalid("VWAP projection query outside prepared chart envelope"))?;
-        if probe.0.is_none()
-            || probe
-                .0
-                .is_some_and(|x| x.terminal_min < lo || x.terminal_max > hi)
-        {
-            return Err(invalid(
-                "VWAP projection query outside prepared chart envelope",
-            ));
-        }
-        if chart.is_none() || nodes.len() < 2 {
-            return Err(invalid("VWAP prepared accumulator topology changed"));
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn validate_cb_vwap_rolling_reset_binding(
@@ -1203,13 +1100,14 @@ pub(crate) fn validate_cb_vwap_rolling_reset_binding(
         prepared,
         &CbVwapRollingResetTangentRequest { parameters: &[] },
     )
+    .map(|_| ())
 }
 
 fn validate_request(
     problem: &CbVwapRollingResetProblem<'_>,
     prepared: &PreparedCbVwapRollingReset,
     request: &CbVwapRollingResetTangentRequest<'_>,
-) -> Result<(), CbPricingError> {
+) -> Result<Vec<f64>, CbPricingError> {
     prepare_contract_market(problem, &prepared.numerics)?;
     validate_rolling_sessions(problem.contract, problem.future_sessions)?;
     let max_lanes = prepared.numerics.max_tangent_lanes.min(32);
@@ -1222,119 +1120,83 @@ fn validate_request(
     {
         return Err(invalid("invalid VWAP tangent lane request"));
     }
-    if prepared.fixing_count != problem.fixings.len()
-        || prepared.dates.len() != problem.fixings.len()
-    {
+    if prepared.fixings.len() != problem.fixings.len() {
         return Err(invalid("VWAP prepared topology changed"));
     }
-    for (k, (dates, fixing)) in prepared.dates.iter().zip(problem.fixings).enumerate() {
-        let pf = &prepared.fixings[k];
-        if dates
-            .iter()
-            .copied()
-            .ne(fixing.sessions.iter().map(|s| s.date))
-            || pf.slice_counts
-                != fixing
-                    .sessions
-                    .iter()
-                    .map(|s| s.future_volume.len())
-                    .collect::<Vec<_>>()
-            || pf.slice_times
-                != fixing
-                    .sessions
-                    .iter()
-                    .map(|s| {
-                        s.future_volume
-                            .iter()
-                            .map(|x| (x.start_time, x.end_time))
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>()
-            || fixing
-                .sessions
+    let mut floors = Vec::new();
+    for ((pf, bound), fixing) in prepared
+        .fixings
+        .iter()
+        .zip(&prepared.bound_fixings)
+        .zip(problem.fixings)
+    {
+        if !bound.same_schedule(fixing)
+            || pf
+                .dates
                 .iter()
-                .any(|s| s.realized.is_some() != (s.date <= problem.contract.valuation_date))
+                .copied()
+                .ne(fixing.sessions.iter().map(|session| session.date))
+            || pf
+                .slice_times
+                .iter()
+                .zip(fixing.sessions)
+                .any(|(times, s)| {
+                    s.realized.is_some() != (s.date <= problem.contract.valuation_date)
+                        || times
+                            .iter()
+                            .copied()
+                            .ne(s.future_volume.iter().map(|x| (x.start_time, x.end_time)))
+                })
         {
             return Err(invalid("VWAP prepared session topology changed"));
         }
-        check_chart_envelope(problem, fixing, pf, &prepared.numerics)?;
-        if pf.floor_surface.len() != prepared.spots.len()
-            || !pf.volume20.is_finite()
-            || !pf.volume1.is_finite()
-            || !pf.historical_u.is_finite()
-            || !pf.historical_l.is_finite()
-            || pf.floor_min > pf.floor_max
-        {
-            return Err(CbPricingError::NonFiniteResult);
+        let (_, _, floor) = validate_fixing(problem, &prepared.numerics, fixing, Some(pf))?;
+        if !request.parameters.is_empty() {
+            floors.push(floor);
         }
-        for chart in [pf.numerator19.as_ref(), pf.numerator1.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            if chart
-                .boundaries
-                .iter()
-                .any(|(lo, hi)| !lo.is_finite() || !hi.is_finite() || lo > hi)
+    }
+    for parameter in request.parameters {
+        match *parameter {
+            CbVwapRollingResetRiskParameter::AuditedBps { fixing: i }
+            | CbVwapRollingResetRiskParameter::ContractualPriceFloor { fixing: i }
+            | CbVwapRollingResetRiskParameter::CandidateFraction { fixing: i }
+            | CbVwapRollingResetRiskParameter::ApprovalProbability { fixing: i }
+                if i >= problem.fixings.len() =>
             {
-                return Err(CbPricingError::NonFiniteResult);
+                return Err(invalid("VWAP tangent fixing index out of range"));
             }
-        }
-        for parameter in request.parameters {
-            match *parameter {
-                CbVwapRollingResetRiskParameter::AuditedBps { fixing: i }
-                | CbVwapRollingResetRiskParameter::ContractualPriceFloor { fixing: i }
-                | CbVwapRollingResetRiskParameter::CandidateFraction { fixing: i }
-                | CbVwapRollingResetRiskParameter::ApprovalProbability { fixing: i }
-                    if i >= problem.fixings.len() =>
+            CbVwapRollingResetRiskParameter::RealizedTurnover { fixing: i, session }
+            | CbVwapRollingResetRiskParameter::RealizedVolume { fixing: i, session }
+            | CbVwapRollingResetRiskParameter::FutureVolumeScale { fixing: i, session } => {
+                let s = problem
+                    .fixings
+                    .get(i)
+                    .and_then(|f| f.sessions.get(session))
+                    .ok_or_else(|| invalid("VWAP tangent session index out of range"))?;
+                if matches!(
+                    parameter,
+                    CbVwapRollingResetRiskParameter::RealizedTurnover { .. }
+                        | CbVwapRollingResetRiskParameter::RealizedVolume { .. }
+                ) && s.realized.is_none()
                 {
-                    return Err(invalid("VWAP tangent fixing index out of range"));
+                    return Err(invalid(
+                        "realized VWAP tangent requires a historical observation",
+                    ));
                 }
-                CbVwapRollingResetRiskParameter::RealizedTurnover { fixing: i, session }
-                | CbVwapRollingResetRiskParameter::RealizedVolume { fixing: i, session }
-                | CbVwapRollingResetRiskParameter::FutureVolumeScale { fixing: i, session } => {
-                    let s = problem
-                        .fixings
-                        .get(i)
-                        .and_then(|f| f.sessions.get(session))
-                        .ok_or_else(|| invalid("VWAP tangent session index out of range"))?;
-                    if matches!(
-                        parameter,
-                        CbVwapRollingResetRiskParameter::RealizedTurnover { .. }
-                            | CbVwapRollingResetRiskParameter::RealizedVolume { .. }
-                    ) && s.realized.is_none()
-                    {
-                        return Err(invalid(
-                            "realized VWAP tangent requires a historical observation",
-                        ));
-                    }
-                    if matches!(
-                        parameter,
-                        CbVwapRollingResetRiskParameter::FutureVolumeScale { .. }
-                    ) && s.realized.is_some()
-                    {
-                        return Err(invalid(
-                            "future-volume tangent requires an unreleased session",
-                        ));
-                    }
+                if matches!(
+                    parameter,
+                    CbVwapRollingResetRiskParameter::FutureVolumeScale { .. }
+                ) && s.realized.is_some()
+                {
+                    return Err(invalid(
+                        "future-volume tangent requires an unreleased session",
+                    ));
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
-    Ok(())
-}
-
-fn validate_prepared_topology(
-    problem: &CbVwapRollingResetProblem<'_>,
-    prepared: &PreparedCbVwapRollingReset,
-) -> Result<(), CbPricingError> {
-    if prepared.fixing_count != problem.fixings.len() || prepared.spots.len() < 4 {
-        return Err(invalid("VWAP prepared topology changed"));
-    }
-    for (k, fixing) in problem.fixings.iter().enumerate() {
-        check_chart_envelope(problem, fixing, &prepared.fixings[k], &prepared.numerics)?;
-    }
-    Ok(())
+    Ok(floors)
 }
 
 fn seed_param(
@@ -1400,7 +1262,11 @@ fn interpolate_axis(
     if grid.len() < 2 || vals.len() != grid.len() {
         return Err(invalid("invalid VWAP accumulator interpolation axis"));
     }
-    if target.val < grid[0] - pad || target.val > *grid.last().unwrap() + pad {
+    if !target.val.is_finite()
+        || !pad.is_finite()
+        || target.val < grid[0] - pad
+        || target.val > *grid.last().unwrap() + pad
+    {
         return Err(invalid(
             "VWAP projection query outside prepared chart envelope",
         ));
@@ -1552,13 +1418,8 @@ fn reset_price_for_floor(
         let q = rounded.val / tick_size;
         if (q - q.round()).abs() <= 1e-10 && rounded.d.iter().any(|x| *x != 0.0) {
             eb.mark(rounded);
-            // A tangent request must not change the primary value.  The
-            // shadow side only selects a deterministic one-sided slope; the
-            // ceiling projection itself is always the mathematical ceiling.
-            rounded = jc(q.ceil() * tick_size);
-        } else {
-            rounded = jc(q.ceil() * tick_size);
         }
+        rounded = jc(rounded_floor(rounded.val, fixing.rounding)?);
     }
     if rounded.val > cap.val + tol {
         return Ok(None);
@@ -1568,7 +1429,6 @@ fn reset_price_for_floor(
 
 struct ChartFloorContext<'a> {
     fixing: &'a CbVwapRollingResetFixing<'a>,
-    prepared: &'a PreparedFixing,
     request: &'a [CbVwapRollingResetRiskParameter],
     fixing_index: usize,
     eb: &'a EbContext<'a>,
@@ -1597,7 +1457,6 @@ fn chart_floor(
         },
         context.request,
     );
-    debug_assert!(context.prepared.floor_min <= context.prepared.floor_max);
     max_tie(
         context.eb,
         max_tie(context.eb, v20, v1),
@@ -1608,6 +1467,7 @@ fn chart_floor(
 fn parameter_status(
     problem: &CbVwapRollingResetProblem<'_>,
     prepared: &PreparedCbVwapRollingReset,
+    floors: &[f64],
     parameter: CbVwapRollingResetRiskParameter,
 ) -> Result<DeliveryDerivativeStatus, CbPricingError> {
     let index = match parameter {
@@ -1633,13 +1493,7 @@ fn parameter_status(
         ) {
             continue;
         }
-        let p = &prepared.fixings[k];
-        let components = [
-            p.floor_min,
-            fixing.contractual_price_floor,
-            fixing.audited_bps,
-        ];
-        let max = components.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let max = floors[k];
         let tol = 1e-10 * (1.0 + max.abs());
         if let CbVwapRollingResetRounding::CeilingTick { tick_size } = fixing.rounding {
             let q = max / tick_size;
@@ -2181,141 +2035,31 @@ fn reset_trigger_active(
         })
 }
 
-fn copy_basis(value: &EbBasis) -> EbBasis {
-    EbBasis {
-        share: value.share.clone(),
-        share_cash: value.share_cash.clone(),
-        cash: value.cash.clone(),
-        recovery: value.recovery.clone(),
-    }
-}
-
-/// Accrued conversion cash at an arbitrary election date.  Resolved coupon
-/// amounts are often amortisation-scaled; reconstruct the full-face amount
-/// before applying the date's remaining-principal factor so the scaling is
-/// performed exactly once.  Ex-coupon dates remove the entitlement.
-fn date_aware_conversion_accrued_cash(
-    contract: &ResolvedConvertibleBond,
-    date: Date,
-    units: f64,
-) -> f64 {
-    if !units.is_finite() || units < 0.0 {
-        return f64::NAN;
-    }
-    let remaining_principal = contract
-        .outstanding_principal_after_events_at((date - contract.valuation_date) as f64 / 365.0);
-    if !remaining_principal.is_finite() || remaining_principal <= 0.0 {
-        return 0.0;
-    }
-    let face = contract.spec.spec.face_per_unit;
-    if !face.is_finite() || face <= 0.0 {
-        return f64::NAN;
-    }
-    let mut full_face_accrued = 0.0;
-    for coupon in &contract.coupons {
-        if date <= coupon.accrual_start
-            || date >= coupon.payment_date
-            || coupon.ex_coupon_date.is_some_and(|ex| date >= ex)
-        {
-            continue;
-        }
-        let Some(amount) = coupon.amount else {
-            continue;
-        };
-        let payment_principal = contract.outstanding_principal_after_events_at(
-            (coupon.payment_date - contract.valuation_date) as f64 / 365.0,
-        );
-        if !payment_principal.is_finite() || payment_principal <= 0.0 {
-            continue;
-        }
-        let full_amount = amount * face / payment_principal;
-        let full_coupon = crate::cashflows::ResolvedCoupon {
-            amount: Some(full_amount),
-            ..*coupon
-        };
-        full_face_accrued += crate::cashflows::accrued_interest(&full_coupon, date, face).amount;
-    }
-    units * (remaining_principal / face) * full_face_accrued
-}
-
-fn election_basis(
-    eb: &EbContext<'_>,
-    cache: &mut BTreeMap<(Date, Date), EbBasis>,
-    date: Date,
-    strike: VwapJet,
-    contract: &ResolvedConvertibleBond,
-    forced: bool,
-    request: &[CbVwapRollingResetRiskParameter],
-) -> Result<(ResolvedConversionDelivery, EbBasis), CbPricingError> {
-    let ratio_multiplier = ratio_multiplier_jet(contract, request);
-    let principal = contract
-        .outstanding_principal_after_events_at((date - contract.valuation_date) as f64 / 365.0);
-    let ratio = principal * ratio_multiplier.val / strike.val;
-    let delivery_result = resolve_delivery_election(
-        contract,
-        date,
-        1.0,
-        eb.market.spot,
-        &eb.pending_policy(),
-        forced,
-        Some((strike.val, ratio)),
-    );
-    let delivery = match delivery_result {
-        Ok(delivery) => delivery,
-        Err(CbPricingError::UnsupportedClause(ref message))
-            if message.contains("future accrued conversion cash") =>
-        {
-            let (shares, residual) =
-                crate::resolve::conversion_entitlement(contract, date, 1.0, strike.val)?;
-            let lag = effective_conversion_lag(contract)?;
-            let adjusted = contract
-                .calendar
-                .adjust(date, ql_time::BusinessDayConvention::Following)?;
-            let settlement_date = if lag == 0 {
-                date
-            } else {
-                contract.calendar.advance_business_days(adjusted, lag)?
-            };
-            let accrued = date_aware_conversion_accrued_cash(contract, date, 1.0);
-            ResolvedConversionDelivery {
-                election_date: date,
-                settlement_date,
-                shares,
-                fixed_cash: residual + accrued,
-                election_value_for_recovery: shares * eb.market.spot + residual + accrued,
-            }
-        }
-        Err(error) => return Err(error),
-    };
-    let key = (date, delivery.settlement_date);
-    let basis = if let Some(value) = cache.get(&key) {
-        copy_basis(value)
-    } else {
-        let value = eb.pending(date, delivery.settlement_date)?;
-        cache.insert(key, copy_basis(&value));
-        value
-    };
-    Ok((delivery, basis))
-}
-
 fn choose_pair_hard(
     eb: &EbContext<'_>,
-    a: VwapJet,
-    ab: VwapJet,
-    b: VwapJet,
-    bb: VwapJet,
+    branches: &mut rolling_delivery::HistoryProjection,
+    a: (VwapJet, VwapJet),
+    b: (VwapJet, VwapJet),
     maximum: bool,
 ) -> (VwapJet, VwapJet) {
-    if (a.val - b.val).abs() <= 8.0 * f64::EPSILON * (1.0 + a.val.abs())
-        && (a.d != b.d || ab.d != bb.d)
-        && eb.reverse_exercise_tie(a, ab, b, bb)
-    {
-        return (b, bb);
-    }
-    if (b.val > a.val) == maximum && a.val != b.val {
-        (b, bb)
+    if a.0.val == b.0.val {
+        // Keep the first claim at equality. A directional repricing uses
+        // the winning price slope, and takes its entire cash component.
+        if a.0.d != b.0.d || a.1.d != b.1.d {
+            eb.reverse_exercise_tie(a.0, a.1, b.0, b.1);
+            branches.mark(eb, a.0 - b.0);
+            if let Some((j, left)) = branches.side
+                && a.0.d[j] != b.0.d[j]
+                && (b.0.d[j] > a.0.d[j]) == (maximum != left)
+            {
+                return b;
+            }
+        }
+        a
+    } else if (b.0.val > a.0.val) == maximum {
+        b
     } else {
-        (a, ab)
+        a
     }
 }
 
@@ -2326,55 +2070,52 @@ fn conversion_delivery_terms(
     strike: VwapJet,
     delivery: &ResolvedConversionDelivery,
     request: &[CbVwapRollingResetRiskParameter],
-) -> (VwapJet, VwapJet) {
-    let ratio_multiplier = ratio_multiplier_jet(contract, request);
+    branches: &mut rolling_delivery::HistoryProjection,
+) -> Result<(VwapJet, VwapJet), CbPricingError> {
     let principal = contract
         .outstanding_principal_after_events_at((date - contract.valuation_date) as f64 / 365.0);
-    let claim_jet = ratio_multiplier * principal;
-    let q_val = claim_jet.val / strike.val;
-    let q_round = q_val.round();
-    let knot_jet = claim_jet - strike * q_round;
-    let knot_tol = 64.0 * f64::EPSILON * (1.0 + claim_jet.val.abs() + (q_round * strike.val).abs());
-    let at_integer = q_round >= 0.0
-        && (q_val - q_round).abs() <= 1e-10 * (1.0 + q_val.abs())
-        && knot_jet.d[..request.len()]
-            .iter()
-            .any(|d| d.abs() > knot_tol);
-    if at_integer {
-        eb.mark(knot_jet);
-    }
-    let accrued = if contract.spec.spec.conversion.accrued_interest
-        || contract
-            .spec
-            .spec
-            .conversion_settlement
-            .accrued_interest_on_conversion
-    {
-        date_aware_conversion_accrued_cash(contract, date, 1.0)
-    } else {
-        0.0
-    };
-    if contract.spec.spec.conversion.fractional_cash_in_lieu {
-        if at_integer && eb.left.get() {
-            let left_shares = (q_round - 1.0).max(0.0);
-            (
-                jc(left_shares),
-                jc(accrued) + claim_jet - strike * left_shares,
-            )
-        } else if at_integer {
-            (jc(q_round), jc(accrued) + claim_jet - strike * q_round)
+    let claim = ratio_multiplier_jet(contract, request) * principal;
+    let spec = &contract.spec.spec;
+    let mut shares = delivery.shares;
+    // The resolver already floored the exact contractual decimal ratio.
+    // Preserve both nominal amounts and differentiate only the residual.
+    let mut cash = claim - strike * shares;
+    cash.val = delivery.fixed_cash;
+    if shares > 0.0 && cash.d.iter().any(|d| *d != 0.0) {
+        let residual = if spec.conversion.accrued_interest
+            || spec.conversion_settlement.accrued_interest_on_conversion
+        {
+            crate::resolve::conversion_entitlement(contract, date, 1.0, strike.val)?.1
         } else {
-            (
-                jc(delivery.shares),
-                jc(delivery.fixed_cash) + (claim_jet - jc(claim_jet.val))
-                    - (strike - jc(strike.val)) * delivery.shares,
-            )
+            delivery.fixed_cash
+        };
+        if residual == 0.0 {
+            // A separately quoted ratio scales the claim with its initial
+            // price. Here claim = shares * strike exactly, so differentiate
+            // that scale without first rounding ratio / face * principal.
+            if !is_nominal_ratio(contract)
+                && let Some(j) = request
+                    .iter()
+                    .position(|p| *p == CbVwapRollingResetRiskParameter::InitialConversionPrice)
+            {
+                cash.d[j] = shares * (strike.val / spec.conversion.initial_price - strike.d[j]);
+            }
+            branches.mark(eb, cash);
+            if let Some((j, left)) = branches.side
+                && cash.d[j] != 0.0
+                && (cash.d[j] > 0.0) == left
+            {
+                shares -= 1.0;
+                cash += strike;
+            }
         }
-    } else if at_integer && eb.left.get() {
-        (jc((q_round - 1.0).max(0.0)), jc(accrued))
-    } else {
-        (jc(delivery.shares), jc(delivery.fixed_cash))
     }
+    if !spec.conversion.fractional_cash_in_lieu
+        || !spec.conversion_settlement.fractional_cash_in_lieu
+    {
+        cash = jc(delivery.fixed_cash);
+    }
+    Ok((jc(shares), cash))
 }
 
 struct HistEventContext<'a> {
@@ -2401,141 +2142,78 @@ fn notice_grids<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn history_destination(
-    contract: &ResolvedConvertibleBond,
-    legal: &LegalLayers,
-    history: usize,
-    date: Date,
-    spot: f64,
-    strike: f64,
-    status: crate::state::ObservationStatus,
-    override_bit: Option<(usize, bool)>,
-) -> Result<usize, CbPricingError> {
-    let mut observed = history;
-    if date == contract.valuation_date || !contract.calendar.is_business_day(date)? {
-        return Ok(observed);
-    }
-    for (owner, layer) in legal.triggers.iter().enumerate() {
-        let old = history / layer.stride % layer.space.state_count;
-        let bit = if override_bit.is_some_and(|(i, _)| i == owner) {
-            override_bit.unwrap().1
-        } else {
-            layer.space.rule.qualifies(spot, strike)
-        };
-        let new = if date >= layer.start
-            && date <= layer.end
-            && layer.protection.is_none_or(|p| date > p)
-            && !layer.waivers.iter().any(|(a, b)| date >= *a && date <= *b)
-        {
-            if let Some(q) = layer.quotient.as_ref() {
-                q.observation(old, bit, status, layer.space.rule.missing_policy)?
-            } else {
-                layer.space.transition(old, bit)
-            }
-        } else {
-            old
-        };
-        observed = observed - old * layer.stride + new * layer.stride;
-    }
-    Ok(observed)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn conversion_election_hist(
+fn conversion_election(
     eb: &EbContext<'_>,
-    legal: &LegalLayers,
     cache: &mut BTreeMap<(Date, Date), EbBasis>,
     contract: &ResolvedConvertibleBond,
     date: Date,
     strike: VwapJet,
     forced: bool,
     request: &[CbVwapRollingResetRiskParameter],
-) -> Result<(HistGrid, HistGrid), CbPricingError> {
-    let (delivery, basis) = election_basis(eb, cache, date, strike, contract, forced, request)?;
+    branches: &mut rolling_delivery::HistoryProjection,
+    quote: Option<rolling_delivery::ValuationQuote<'_>>,
+) -> Result<(Vec<VwapJet>, Vec<VwapJet>), CbPricingError> {
+    let ratio_multiplier = ratio_multiplier_jet(contract, request);
+    let principal = contract
+        .outstanding_principal_after_events_at((date - contract.valuation_date) as f64 / 365.0);
+    let ratio = principal * ratio_multiplier.val / strike.val;
+    let delivery = resolve_delivery_election(
+        contract,
+        date,
+        1.0,
+        quote.map_or(eb.market.spot, |q| q.spot.val),
+        &eb.pending_policy(),
+        forced,
+        Some((strike.val, ratio)),
+    )?;
     let (shares, fixed_cash) =
-        conversion_delivery_terms(eb, contract, date, strike, &delivery, request);
+        conversion_delivery_terms(eb, contract, date, strike, &delivery, request, branches)?;
     let n = eb.spots.len();
-    let mut values = vec![vec![jc(0.0); 4 * n]; legal.count];
-    let mut cash = values.clone();
-    for history in 0..legal.count {
-        for i in 0..4 * n {
-            let state = i / n;
-            if state != 0 && state != 2 {
-                continue;
-            }
-            let spot = if state == 0 { eb.stock(i % n) } else { jc(0.0) };
-            let election = spot * shares + fixed_cash;
-            let fixed = basis.cash[i] * fixed_cash + basis.recovery[i] * election;
-            values[history][i] = basis.share[i] * shares + fixed;
-            cash[history][i] = basis.share_cash[i] * shares + fixed;
+    if let Some(q) = quote
+        && delivery.settlement_date == date
+    {
+        return Ok(q.immediate(shares, fixed_cash, 4 * n));
+    }
+    // A given conversion strike has the same delivery in every history.
+    let basis = match cache.entry((date, delivery.settlement_date)) {
+        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::btree_map::Entry::Vacant(e) => {
+            e.insert(eb.pending(date, delivery.settlement_date)?)
         }
+    };
+    let mut values = vec![jc(0.0); 4 * n];
+    let mut cash = values.clone();
+    for i in 0..4 * n {
+        let state = i / n;
+        if state != 0 && state != 2 {
+            continue;
+        }
+        let spot = if state == 0 { eb.stock(i % n) } else { jc(0.0) };
+        let election = spot * shares + fixed_cash;
+        let fixed = basis.cash[i] * fixed_cash + basis.recovery[i] * election;
+        values[i] = basis.share[i] * shares + fixed;
+        cash[i] = basis.share_cash[i] * shares + fixed;
+    }
+    if let Some(q) = quote {
+        q.project(&mut values)?;
+        q.project(&mut cash)?;
     }
     Ok((values, cash))
 }
 
-fn trigger_barriers(
-    legal: &LegalLayers,
-    request: &[CbVwapRollingResetRiskParameter],
-    date: Date,
+fn trigger_barrier(
+    owner: usize,
+    rule: TriggerRule,
     strike: VwapJet,
-    status: crate::state::ObservationStatus,
-) -> Vec<(usize, VwapJet)> {
-    if !matches!(
-        status,
-        crate::state::ObservationStatus::Traded | crate::state::ObservationStatus::LimitHit
-    ) {
-        return Vec::new();
-    }
-    legal
-        .triggers
-        .iter()
-        .enumerate()
-        .filter(|(_, layer)| {
-            date >= layer.start
-                && date <= layer.end
-                && layer.protection.is_none_or(|p| date > p)
-                && !layer.waivers.iter().any(|(a, b)| date >= *a && date <= *b)
-        })
-        .map(|(owner, layer)| {
-            let alpha = seed_param(
-                layer.space.rule.threshold,
-                CbVwapRollingResetRiskParameter::Rolling(
-                    CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(owner),
-                ),
-                request,
-            );
-            (owner, alpha * strike)
-        })
-        .collect()
-}
-
-fn hist_integral(
-    eb: &EbContext<'_>,
-    row: &[VwapJet],
-    state: usize,
-    a: VwapJet,
-    b: VwapJet,
+    request: &[CbVwapRollingResetRiskParameter],
 ) -> VwapJet {
-    let n = eb.spots.len();
-    let mut cuts = vec![a];
-    cuts.extend(
-        eb.spots
-            .iter()
-            .filter(|s| **s > a.val && **s < b.val)
-            .map(|s| jc(*s)),
-    );
-    cuts.push(b);
-    let mut out = jc(0.0);
-    for w in cuts.windows(2) {
-        let mid = 0.5 * (w[0].val + w[1].val);
-        let hi = eb.spots.partition_point(|s| *s < mid).clamp(1, n - 1);
-        let lo = hi - 1;
-        let slope = (row[state * n + hi] - row[state * n + lo]) / (eb.spots[hi] - eb.spots[lo]);
-        let l = w[0] - eb.stock(lo);
-        let r = w[1] - eb.stock(lo);
-        out += row[state * n + lo] * (w[1] - w[0]) + slope * (r * r - l * l) * 0.5;
-    }
-    out
+    seed_param(
+        rule.threshold,
+        CbVwapRollingResetRiskParameter::Rolling(
+            CbRollingDeliveryRiskParameter::OwnerThresholdMultiplier(owner),
+        ),
+        request,
+    ) * strike
 }
 
 fn market_spot_jet(eb: &EbContext<'_>, request: &[CbVwapRollingResetRiskParameter]) -> VwapJet {
@@ -2723,177 +2401,44 @@ fn close_observation_hist(
     {
         return Ok(strike);
     }
-    let status = context
-        .problem
-        .future_sessions
+    let status = joined_observation_status(context.problem.future_sessions, date);
+    let traded = matches!(
+        status,
+        crate::state::ObservationStatus::Traded | crate::state::ObservationStatus::LimitHit
+    );
+    let barrier = |owner, rule| trigger_barrier(owner, rule, strike, context.request);
+    let barriers: Vec<_> = context
+        .legal
+        .triggers
         .iter()
-        .find(|session| session.date == date)
-        .map_or(crate::state::ObservationStatus::Traded, |session| {
-            session.status
-        });
-    let barriers = trigger_barriers(context.legal, context.request, date, strike, status);
+        .enumerate()
+        .filter(|(_, layer)| traded && layer.observes(date))
+        .map(|(owner, layer)| (layer.space.rule.threshold, barrier(owner, layer.space.rule)))
+        .collect();
     eb.affine.borrow_mut().clear();
-    let old = values.clone();
-    let old_cash = cash.clone();
+    let old = (values.clone(), cash.clone());
     let n = eb.spots.len();
+    let side = diag.history.side;
+    let average = context.projection == CbVwapRollingProjection::CellAverage;
     for history in 0..context.legal.count {
-        for state in 0..4 {
-            for j in 0..n {
-                let i = state * n + j;
-                let spot = if state < 2 { eb.stock(j) } else { jc(0.0) };
-                let hard = context.projection == CbVwapRollingProjection::LinearInterp
-                    || state >= 2
-                    || j == 0
-                    || j + 1 == n
-                    || !matches!(
-                        status,
-                        crate::state::ObservationStatus::Traded
-                            | crate::state::ObservationStatus::LimitHit
-                    );
-                if hard {
-                    let mut query = spot.val;
-                    for (_, barrier) in &barriers {
-                        if (query - barrier.val).abs() < 1e-12 * (1.0 + query.abs()) {
-                            eb.mark(*barrier);
-                            if eb.left.get() {
-                                query -= 1e-10 * (1.0 + query.abs());
-                            }
-                        }
-                    }
-                    let dest = history_destination(
-                        context.problem.contract,
-                        context.legal,
-                        history,
-                        date,
-                        query,
-                        strike.val,
-                        status,
-                        None,
-                    )?;
-                    values[history][i] = old[dest][i];
-                    cash[history][i] = old_cash[dest][i];
-                    continue;
-                }
-                let half = 0.5 * (eb.spots[j] - eb.spots[j - 1]).min(eb.spots[j + 1] - eb.spots[j]);
-                let a = spot.val - half;
-                let b = spot.val + half;
-                let mut cuts = vec![jc(a), jc(b)];
-                for (_, barrier) in &barriers {
-                    if barrier.val > a && barrier.val < b {
-                        cuts.push(jc(barrier.val));
-                    }
-                }
-                cuts.sort_by(|x, y| x.val.total_cmp(&y.val));
-                cuts.dedup_by(|x, y| x.val == y.val);
-                let boundary_tie = barriers.iter().any(|(_, barrier)| {
-                    let tol = 1e-12 * (1.0 + barrier.val.abs());
-                    (barrier.val - a).abs() <= tol || (barrier.val - b).abs() <= tol
-                });
-                if context.projection == CbVwapRollingProjection::CellAverage
-                    && cuts.len() == 2
-                    && !boundary_tie
-                {
-                    let mid = 0.5 * (a + b);
-                    let dest = history_destination(
-                        context.problem.contract,
-                        context.legal,
-                        history,
-                        date,
-                        mid,
-                        strike.val,
-                        status,
-                        None,
-                    )?;
-                    values[history][i] = old[dest][i];
-                    cash[history][i] = old_cash[dest][i];
-                    continue;
-                }
-                let mut v = jc(0.0);
-                let mut c = jc(0.0);
-                let mut mass = 0.0;
-                for w in cuts.windows(2) {
-                    mass += (w[1].val - w[0].val) / (b - a);
-                    let mid = 0.5 * (w[0].val + w[1].val);
-                    let dest = history_destination(
-                        context.problem.contract,
-                        context.legal,
-                        history,
-                        date,
-                        mid,
-                        strike.val,
-                        status,
-                        None,
-                    )?;
-                    v += hist_integral(eb, &old[dest], state, w[0], w[1]) / (b - a);
-                    c += hist_integral(eb, &old_cash[dest], state, w[0], w[1]) / (b - a);
-                }
-                for &(owner, barrier) in &barriers {
-                    let tol = 1e-12 * (1.0 + barrier.val.abs());
-                    if barrier.val < a - tol || barrier.val > b + tol {
-                        continue;
-                    }
-                    let at_left = (barrier.val - a).abs() <= tol;
-                    let at_right = (barrier.val - b).abs() <= tol;
-                    let coincident = barriers
-                        .iter()
-                        .any(|(other, x)| *other != owner && (x.val - barrier.val).abs() <= tol);
-                    if at_left || at_right || coincident {
-                        eb.mark(barrier);
-                    }
-                    if at_left && eb.left.get() || at_right && !eb.left.get() {
-                        continue;
-                    }
-                    let gap = barriers
-                        .iter()
-                        .map(|(_, x)| (x.val - barrier.val).abs())
-                        .filter(|gap| *gap > tol)
-                        .fold(1e-8 * (1.0 + barrier.val.abs()), f64::min)
-                        * 0.25;
-                    let query = barrier.val + if eb.left.get() { -gap } else { gap };
-                    let layer = &context.legal.triggers[owner];
-                    let left_bit = matches!(
-                        layer.space.rule.direction,
-                        crate::contract::TriggerDirection::AtMost
-                            | crate::contract::TriggerDirection::Less
-                    );
-                    let left = history_destination(
-                        context.problem.contract,
-                        context.legal,
-                        history,
-                        date,
-                        query,
-                        strike.val,
-                        status,
-                        Some((owner, left_bit)),
-                    )?;
-                    let right = history_destination(
-                        context.problem.contract,
-                        context.legal,
-                        history,
-                        date,
-                        query,
-                        strike.val,
-                        status,
-                        Some((owner, !left_bit)),
-                    )?;
-                    let x = jc(barrier.val.clamp(a, b));
-                    let dv = (eb.interpolate(&old[left], state, x)?.val
-                        - eb.interpolate(&old[right], state, x)?.val)
-                        / (b - a);
-                    let dc = (eb.interpolate(&old_cash[left], state, x)?.val
-                        - eb.interpolate(&old_cash[right], state, x)?.val)
-                        / (b - a);
-                    for lane in 0..context.request.len() {
-                        v.d[lane] += barrier.d[lane] * dv;
-                        c.d[lane] += barrier.d[lane] * dc;
-                    }
-                }
-                diag.mass_residual = diag.mass_residual.max((mass - 1.0).abs());
-                values[history][i] = v;
-                cash[history][i] = c;
-            }
+        for i in 0..4 * n {
+            (values[history][i], cash[history][i]) =
+                diag.history
+                    .cell(eb, &old, i, &barriers, strike.val, average, |piece| {
+                        eb.observed_history(
+                            context.problem.contract,
+                            context.legal,
+                            history,
+                            date,
+                            piece,
+                            status,
+                            side,
+                            barrier,
+                        )
+                    })?;
         }
     }
+    diag.mass_residual = diag.mass_residual.max(diag.history.mass_error);
     if let Some(actions) = context.maps.get(&date) {
         for action in actions.iter().rev() {
             let old = values.clone();
@@ -2921,6 +2466,7 @@ fn close_observation_hist(
 fn post_action_hist(
     eb: &EbContext<'_>,
     context: &mut HistEventContext<'_>,
+    branches: &mut rolling_delivery::HistoryProjection,
     cache: &mut BTreeMap<(Date, Date), EbBasis>,
     date: Date,
     strike: VwapJet,
@@ -2998,16 +2544,26 @@ fn post_action_hist(
         && !mandatory
         && context.problem.contract.conversion_is_available(legal_date)
         && (lag == 0 || context.problem.contract.calendar.is_business_day(date)?);
+    let quote = (date == context.problem.contract.valuation_date
+        && (forced || voluntary || events.iter().any(|e| e.kind.is_exercise())))
+    .then(|| rolling_delivery::ValuationQuote::new(eb, context.problem.market.spot, 0));
+    if !terminal
+        && !mandatory
+        && let Some(q) = quote
+    {
+        q.project_grid(values, cash)?;
+    }
     let conversion = if forced || voluntary {
-        Some(conversion_election_hist(
+        Some(conversion_election(
             eb,
-            context.legal,
             cache,
             context.problem.contract,
             legal_date,
             conversion_strike,
             forced,
             context.request,
+            branches,
+            quote,
         )?)
     } else {
         None
@@ -3041,78 +2597,39 @@ fn post_action_hist(
             } else {
                 cash[history][i]
             };
-            let mut winner = None;
-            for priority in &context.problem.contract.event_book.conflict_policy.priority {
-                let active = events.iter().any(|event| {
-                    if crate::resolve::exercise_priority(&event.kind).as_ref() != Some(priority) {
-                        return false;
-                    }
-                    match &event.kind {
-                        EventKind::IssuerCall { trigger, .. } => {
-                            if context.notice.is_some() {
-                                return false;
-                            }
-                            let Some(rule) = trigger else { return true };
-                            crate::resolve::clause_owner(context.problem.contract, event)
-                                .ok()
-                                .and_then(|owner| {
-                                    context
-                                        .legal
-                                        .triggers
-                                        .iter()
-                                        .find(|layer| layer.owner == owner)
-                                })
-                                .is_some_and(|layer| {
-                                    layer.active((history / layer.stride) % layer.space.state_count)
-                                        && rule.threshold.is_finite()
-                                })
-                        }
-                        EventKind::HolderPut { trigger, .. } => {
-                            if put_claim
-                                || context
-                                    .notice
-                                    .is_some_and(|_| !context.problem.clauses.puts_during_notice)
-                            {
-                                return false;
-                            }
-                            let Some(rule) = trigger else { return true };
-                            crate::resolve::clause_owner(context.problem.contract, event)
-                                .ok()
-                                .and_then(|owner| {
-                                    context
-                                        .legal
-                                        .triggers
-                                        .iter()
-                                        .find(|layer| layer.owner == owner)
-                                })
-                                .is_some_and(|layer| {
-                                    layer.active((history / layer.stride) % layer.space.state_count)
-                                        && rule.threshold.is_finite()
-                                })
-                        }
-                        EventKind::MandatoryConversion => mandatory,
-                        _ => false,
-                    }
-                });
-                if active {
-                    winner = Some(*priority);
-                    break;
-                }
-            }
-            let active_election = conversion.as_ref().filter(|_| {
-                voluntary
-                    || deadline && context.problem.clauses.conversion_at_call_deadline
-                    || winner == Some(crate::events::ExerciseConflictPriority::MandatoryConversion)
-            });
-            if winner == Some(crate::events::ExerciseConflictPriority::MandatoryConversion) {
+            let active_election = conversion.as_ref();
+            if mandatory {
                 if let Some((ev, ec)) = &conversion {
-                    value = ev[history][i];
-                    cash_value = ec[history][i];
+                    value = ev[i];
+                    cash_value = ec[i];
                 }
             } else {
-                for event in events {
-                    if crate::resolve::exercise_priority(&event.kind) != winner {
-                        continue;
+                for event in context.problem.contract.rollback_events(events) {
+                    let trigger = match event.kind {
+                        EventKind::IssuerCall { trigger, .. } if context.notice.is_none() => {
+                            trigger
+                        }
+                        EventKind::HolderPut { trigger, .. }
+                            if !put_claim
+                                && context.notice.is_none_or(|cl| {
+                                    cl.start < date && context.problem.clauses.puts_during_notice
+                                }) =>
+                        {
+                            trigger
+                        }
+                        _ => continue,
+                    };
+                    if trigger.is_some() {
+                        let owner = crate::resolve::clause_owner(context.problem.contract, event)?;
+                        let layer = context
+                            .legal
+                            .triggers
+                            .iter()
+                            .find(|t| t.owner == owner)
+                            .ok_or_else(|| invalid("missing VWAP exercise owner"))?;
+                        if !layer.active((history / layer.stride) % layer.space.state_count) {
+                            continue;
+                        }
                     }
                     match event.kind {
                         EventKind::IssuerCall { price, .. } => {
@@ -3122,18 +2639,16 @@ fn post_action_hist(
                                 } else if let Some((ev, ec)) = active_election {
                                     choose_pair_hard(
                                         eb,
-                                        jc(price),
-                                        jc(price),
-                                        ev[history][i],
-                                        ec[history][i],
+                                        branches,
+                                        (jc(price), jc(price)),
+                                        (ev[i], ec[i]),
                                         true,
                                     )
                                 } else {
                                     (jc(price), jc(price))
                                 };
-                            (value, cash_value) = choose_pair_hard(
-                                eb, value, cash_value, ceiling.0, ceiling.1, false,
-                            );
+                            (value, cash_value) =
+                                choose_pair_hard(eb, branches, (value, cash_value), ceiling, false);
                         }
                         EventKind::HolderPut { price, .. } => {
                             let put = notice_grids(context, &event.source_id)
@@ -3141,7 +2656,7 @@ fn post_action_hist(
                                     (nv[history][i], nb[history][i])
                                 });
                             (value, cash_value) =
-                                choose_pair_hard(eb, value, cash_value, put.0, put.1, true);
+                                choose_pair_hard(eb, branches, (value, cash_value), put, true);
                         }
                         _ => {}
                     }
@@ -3149,14 +2664,8 @@ fn post_action_hist(
                 // Holder conversion remains available after an issuer call
                 // or put unless mandatory conversion already won the conflict.
                 if let Some((ev, ec)) = active_election {
-                    (value, cash_value) = choose_pair_hard(
-                        eb,
-                        value,
-                        cash_value,
-                        ev[history][i],
-                        ec[history][i],
-                        true,
-                    );
+                    (value, cash_value) =
+                        choose_pair_hard(eb, branches, (value, cash_value), (ev[i], ec[i]), true);
                 }
             }
             let cashflow = common + if terminal { 0.0 } else { redemption };
@@ -3228,6 +2737,7 @@ fn terminal_grid(
     let _ = post_action_hist(
         eb,
         &mut context,
+        &mut diag.history,
         cache,
         maturity,
         strike,
@@ -3318,8 +2828,17 @@ fn evolve_hist(
                 .is_ok()
             && !context.notice.is_some_and(|claim| claim.start == date)
         {
-            out_strike =
-                post_action_hist(eb, context, cache, date, out_strike, values, cash, false)?;
+            out_strike = post_action_hist(
+                eb,
+                context,
+                &mut diag.history,
+                cache,
+                date,
+                out_strike,
+                values,
+                cash,
+                false,
+            )?;
             if skip_close_date != Some(date)
                 && context.notice.is_none_or(|claim| claim.start != date)
             {
@@ -3583,11 +3102,20 @@ fn pull_axis(
                     let j = i % n;
                     let spot = if state < 2 { eb.stock(j) } else { jc(0.0) };
                     let restated_spot = spot * rebase_alpha + jc(rebase_beta);
-                    let target = base + dv * (0.5 * restated_spot);
+                    let increment = dv * (0.5 * restated_spot);
+                    let target = base + increment;
+                    // The initial balance is observed. All other pulls translate
+                    // the entire grid, so its outer cells can extend beyond the
+                    // terminal envelope by exactly one half-slice increment.
+                    let extent = if initial.is_some() {
+                        pad
+                    } else {
+                        increment.val.abs()
+                    };
                     let sample = |line: &[VwapJet]| {
                         interpolate_axis(
                             grid,
-                            pad,
+                            extent,
                             projection,
                             eb.left.get(),
                             eb,
@@ -3811,7 +3339,7 @@ fn stream_fixing_grid(
         *key = key.saturating_add(1);
     }
     let mut app_at_floors: Vec<(HistGrid, HistGrid)> = Vec::new();
-    if t_effective > t_anchor && (pf.u_active || pf.l_active) {
+    if t_effective > t_anchor && (pf.numerator19.is_some() || pf.numerator1.is_some()) {
         for floor in &prepared.numerics.frozen_floor_nodes {
             let floor_jet = jc(*floor);
             let current = incoming_strike;
@@ -3872,12 +3400,19 @@ fn stream_fixing_grid(
     let mut reset_current = incoming_at_anchor;
     for uq in 0..nu {
         for lq in 0..nl {
-            let u = if pf.u_active { jc(u_grid[uq]) } else { hist_u };
-            let l = if pf.l_active { jc(l_grid[lq]) } else { hist_l };
+            let u = if pf.numerator19.is_some() {
+                jc(u_grid[uq])
+            } else {
+                hist_u
+            };
+            let l = if pf.numerator1.is_some() {
+                jc(l_grid[lq])
+            } else {
+                hist_l
+            };
             let floor = chart_floor(
                 ChartFloorContext {
                     fixing,
-                    prepared: pf,
                     request,
                     fixing_index,
                     eb,
@@ -3901,7 +3436,8 @@ fn stream_fixing_grid(
                 cash[uq][lq].clone_from_slice(&unreset_cash_for_blend);
                 continue;
             };
-            let (mut app, mut app_cash) = if t_effective > t_anchor && (pf.u_active || pf.l_active)
+            let (mut app, mut app_cash) = if t_effective > t_anchor
+                && (pf.numerator19.is_some() || pf.numerator1.is_some())
             {
                 let floor_nodes = &prepared.numerics.frozen_floor_nodes;
                 let app_values: Vec<_> = app_at_floors.iter().map(|x| x.0.clone()).collect();
@@ -3934,7 +3470,7 @@ fn stream_fixing_grid(
                     new_strike,
                 )?
             };
-            if t_effective > t_anchor && !(pf.u_active || pf.l_active) {
+            if t_effective > t_anchor && !(pf.numerator19.is_some() || pf.numerator1.is_some()) {
                 evolve_hist(
                     eb,
                     &mut app,
@@ -3975,15 +3511,27 @@ fn stream_fixing_grid(
                         0.0
                     };
                     let observed_h = if observe_anchor {
-                        history_destination(
+                        eb.observed_history(
                             problem.contract,
                             legal,
                             h,
                             anchor_date,
-                            spot,
-                            reset_current.val,
+                            [jc(spot); 2],
                             anchor_status,
-                            None,
+                            diag.history.side,
+                            |owner, rule| {
+                                let b = trigger_barrier(owner, rule, reset_current, request);
+                                if b.val == spot
+                                    && matches!(
+                                        anchor_status,
+                                        crate::state::ObservationStatus::Traded
+                                            | crate::state::ObservationStatus::LimitHit
+                                    )
+                                {
+                                    diag.history.mark(eb, b);
+                                }
+                                b
+                            },
                         )?
                     } else {
                         h
@@ -4031,6 +3579,9 @@ fn stream_fixing_grid(
         }
     }
     tensor_peak(&values, request.len(), diag);
+    // A volume slice can start exactly at valuation. Pull its opening
+    // balance back before comparing the known claims at that close.
+    context.projection_times = &projection_times[projection_times.partition_point(|t| *t <= 0.0)..];
     let mut current = t_anchor;
     // Roll back the last session first. Only the preceding 19 can have a
     // realized balance when their future volume begins.
@@ -4040,6 +3591,9 @@ fn stream_fixing_grid(
     ] {
         let Some(chart) = chart else { continue };
         let first = first_future_slice(fixing, sessions.clone());
+        // The known opening balance excludes the price shifts of later
+        // increments. The prepared terminal chart already includes them.
+        let mut future_shift = 0.0_f64;
         for session_index in sessions.rev() {
             let session = &fixing.sessions[session_index];
             for (m, slice) in session.future_volume.iter().enumerate().rev() {
@@ -4077,20 +3631,21 @@ fn stream_fixing_grid(
                         &values,
                         &cash,
                         grid,
-                        chart.pad,
+                        chart.pad + future_shift.abs(),
                         dv,
                         rebase_alpha,
                         rebase_beta,
                         seed,
                         diag,
                     )?;
+                    future_shift += dv.val * (0.5 * rebase_beta);
                     eb.affine.borrow_mut().clear();
                 }
                 current = slice.start_time;
             }
         }
     }
-    let _ = evolve_tensor(
+    let at_stop = evolve_tensor(
         eb,
         problem.contract,
         &mut values,
@@ -4105,6 +3660,19 @@ fn stream_fixing_grid(
         cache,
         Some(fixing_date(fixing.anchor)),
     )?;
+    if t_stop == 0.0 && t_anchor > 0.0 {
+        reset_current = post_action_hist(
+            eb,
+            &mut context,
+            &mut diag.history,
+            cache,
+            problem.contract.valuation_date,
+            at_stop,
+            &mut values[0][0],
+            &mut cash[0][0],
+            false,
+        )?;
+    }
     *incoming_strike_out = reset_current;
     Ok((values[0][0].clone(), cash[0][0].clone()))
 }
@@ -4113,13 +3681,12 @@ fn solve_vwap_pide(
     problem: &CbVwapRollingResetProblem<'_>,
     prepared: &PreparedCbVwapRollingReset,
     request: &[CbVwapRollingResetRiskParameter],
-    left_shadow: bool,
+    shadow: Option<bool>,
 ) -> Result<VwapResult, CbPricingError> {
-    validate_prepared_topology(problem, prepared)?;
     charge_pide_work(1, 0)?;
     let parts = make_eb_parts(problem, prepared, request)?;
     let eb = EbContext {
-        contract: problem.contract,
+        contract: Some(problem.contract),
         market: &parts.market,
         model: &parts.model,
         policy: &parts.pending,
@@ -4134,7 +3701,7 @@ fn solve_vwap_pide(
         rolling_law: Some(&parts.law),
         spots: prepared.spots.clone(),
         coordinates: prepared.spots.iter().map(|x| jc(*x)).collect(),
-        left: Cell::new(left_shadow),
+        left: Cell::new(shadow.unwrap_or_default()),
         exercise_ties: Cell::new([false; 32]),
         jumps: parts.law.tangent_bins.clone(),
         jump_rate: VwapJet {
@@ -4163,6 +3730,7 @@ fn solve_vwap_pide(
     )?;
     let horizon = (maturity - problem.contract.valuation_date) as f64 / 365.0;
     let mut diag = VwapDiagnostics::default();
+    diag.history.side = shadow.map(|left| (0, left));
     let mut key = 0usize;
     let mut basis_cache = BTreeMap::new();
     let strike_nodes = &prepared.numerics.strike_nodes;
@@ -4238,6 +3806,7 @@ fn solve_vwap_pide(
             let _ = post_action_hist(
                 &eb,
                 &mut notice_context,
+                &mut diag.history,
                 &mut notice_cache,
                 claim.end,
                 notice_strike,
@@ -4272,6 +3841,10 @@ fn solve_vwap_pide(
                 None,
             )?;
             key = key.saturating_add(1);
+            if claim.start == problem.contract.valuation_date && claim.start < claim.end {
+                rolling_delivery::ValuationQuote::new(&eb, problem.market.spot, 0)
+                    .project_grid(&mut notice_v, &mut notice_c)?;
+            }
             notice_values.insert(format!("{id}#{notice_index}"), (notice_v, notice_c));
         }
     }
@@ -4478,15 +4051,11 @@ fn solve_vwap_pide(
         price,
         cash,
         VwapDiagnostics {
-            peak_cells: diag.peak_cells,
-            transport_work: diag.transport_work,
-            pending_cohorts: diag.pending_cohorts,
-            mass_residual: diag.mass_residual,
-            accumulator_residual: diag.accumulator_residual,
             stock_residual: eb.martingale.get(),
             poisson_tail: eb.tail.get(),
             kinks: eb.kinks.get(),
             ties: eb.exercise_ties.get(),
+            ..diag
         },
     ))
 }
@@ -4496,32 +4065,51 @@ pub fn price_cb_vwap_rolling_reset_with_tangents(
     prepared: &PreparedCbVwapRollingReset,
     request: &CbVwapRollingResetTangentRequest<'_>,
 ) -> Result<CbVwapRollingResetReport, CbPricingError> {
-    validate_request(problem, prepared, request)?;
-    let (price, cash, diagnostics) = solve_vwap_pide(problem, prepared, request.parameters, false)?;
+    let floors = validate_request(problem, prepared, request)?;
+    let (mut price, mut cash, diagnostics) =
+        solve_vwap_pide(problem, prepared, request.parameters, None)?;
     let mut transport_work = diagnostics.transport_work.max(prepared.transport_work);
     let mut sensitivities = Vec::with_capacity(request.parameters.len());
     let mut unavailable = [false; 32];
     for (lane, parameter) in request.parameters.iter().enumerate() {
         if diagnostics.kinks[lane] || diagnostics.ties[lane] {
-            let (shadow_price, shadow_cash, shadow) =
-                solve_vwap_pide(problem, prepared, std::slice::from_ref(parameter), true)?;
-            transport_work = transport_work
-                .checked_add(shadow.transport_work.max(prepared.transport_work))
-                .ok_or_else(|| limit("VWAP shadow transport-work overflow"))?;
-            unavailable[lane] = (price.val - shadow_price.val).abs()
-                > 1e-10 * (1.0 + price.val.abs())
-                || (price.d[lane] - shadow_price.d[0]).abs()
-                    > 1e-10
-                        * (1.0
-                            + price.val.abs()
-                            + price.d[lane].abs().max(shadow_price.d[0].abs()))
-                || (cash.d[lane] - shadow_cash.d[0]).abs()
-                    > 1e-10
-                        * (1.0 + cash.val.abs() + cash.d[lane].abs().max(shadow_cash.d[0].abs()));
+            let mut replay = |left| {
+                let (v, b, shadow) = solve_vwap_pide(
+                    problem,
+                    prepared,
+                    std::slice::from_ref(parameter),
+                    Some(left),
+                )?;
+                transport_work = transport_work
+                    .checked_add(shadow.transport_work.max(prepared.transport_work))
+                    .ok_or_else(|| limit("VWAP shadow transport-work overflow"))?;
+                Ok::<_, CbPricingError>((v, b))
+            };
+            let (v, b) = replay(true)?;
+            if diagnostics.history.knots[lane] {
+                // Event ties and split cuts require both physical directions.
+                // Keep the contractual primal independent of request order.
+                let (right, floor) = replay(false)?;
+                let changed =
+                    |a: f64, b: f64| (a - b).abs() > 32.0 * f64::EPSILON * a.abs().max(b.abs());
+                unavailable[lane] = changed(price.val, v.val)
+                    || changed(price.val, right.val)
+                    || changed(cash.val, b.val)
+                    || changed(cash.val, floor.val);
+                price.d[lane] = right.d[0];
+                cash.d[lane] = floor.d[0];
+            }
+            let differs = |a: &VwapJet, b: &VwapJet| {
+                (a.d[lane] - b.d[0]).abs()
+                    > 1e-10 * (1.0 + a.val.abs() + a.d[lane].abs().max(b.d[0].abs()))
+            };
+            unavailable[lane] |= (price.val - v.val).abs() > 1e-10 * (1.0 + price.val.abs())
+                || differs(&price, &v)
+                || differs(&cash, &b);
         }
     }
     for (lane, &parameter) in request.parameters.iter().enumerate() {
-        let status = parameter_status(problem, prepared, parameter)?;
+        let status = parameter_status(problem, prepared, &floors, parameter)?;
         let status = if unavailable[lane] {
             if diagnostics.ties[lane] || matches!(status, DeliveryDerivativeStatus::ExerciseTie) {
                 DeliveryDerivativeStatus::ExerciseTie

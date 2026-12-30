@@ -4,12 +4,14 @@
 //!
 //! This module extends [`CrossAssetModel`] with:
 //! - Stochastic-volatility FX (`FxHestonComponent`) and Equity (`EqHestonComponent`) components
-//!   with exact domestic-`LGM1F` and foreign-quanto $\sqrt{v}$ Girsanov shifts on both log-spots
+//!   with domestic-`LGM1F` and foreign-quanto $\sqrt{v}$ Girsanov shifts on both log-spots
 //!   and CIR variances.
 //! - [`CrossAssetHestonPropagator`] coupling exact Gaussian `LGM1F` transitions with
 //!   positivity-preserving $C^2$-quintic-blended Andersen–QE CIR variance steps (predictor–corrector
 //!   $\sqrt{v}$ Girsanov drift) and Broadie–Kaya conditional orthogonal log-spot transitions with
-//!   martingale-preserving drift correction.
+//!   a conditional martingale correction. Nonlinear coupling between an FX spot and
+//!   another variance can leave a finite-step bias in converted payoffs. Check grid
+//!   convergence for strong cross-correlations and high volatility of variance.
 //! - Grzelak–Oosterlee (2011, 2012) affine-Riccati hybrid characteristic functions and certified
 //!   COS/Lewis engines ([`AnalyticCcLgmFxHestonEngine`], [`AnalyticCrossAssetLgmEqHestonEngine`]
 //!   across `Native`, `Composite`, and `Quanto` settlement modes), state-conditional implied smiles
@@ -32,52 +34,16 @@ use super::fx_eq_com::{
 use super::lgm1f::{
     IrLgm1fParametrization, eval_piecewise_at, normalize_piecewise_values, validate_knot_times,
 };
-use super::{CrossAssetError, CrossAssetModel, pivoted_cholesky_psd, validate_correlation_matrix};
+use super::{
+    CamResult, CrossAssetError, CrossAssetModel, cfin, cnneg, cpos, cwin, pivoted_cholesky_psd,
+    req, validate_correlation_matrix,
+};
 use crate::HestonParams;
+use crate::cos::passive_zero;
+use crate::heston::cir_feller_ratio;
+use crate::hybrid::grzelak_oosterlee_sqrt_v_params;
 use ql_ad::{Real, TapeScope};
 use ql_curves::YieldTermStructure;
-
-pub(crate) type CamResult<R> = Result<R, CrossAssetError>;
-
-#[inline]
-pub(crate) fn req(ok: bool, err: CrossAssetError) -> CamResult<()> {
-    if ok { Ok(()) } else { Err(err) }
-}
-
-#[inline]
-pub(crate) fn cfin<T: Real>(x: T, label: &'static str) -> CamResult<T> {
-    req(x.all_lanes_finite(), CrossAssetError::NonFiniteInput(label)).map(|()| x)
-}
-
-#[inline]
-pub(crate) fn cpos<T: Real>(x: T, label: &'static str) -> CamResult<T> {
-    req(
-        x.all_lanes_finite() && x.val() > 0.0,
-        CrossAssetError::NonFiniteInput(label),
-    )
-    .map(|()| x)
-}
-
-#[inline]
-pub(crate) fn cnneg<T: Real>(x: T, label: &'static str) -> CamResult<T> {
-    req(
-        x.all_lanes_finite() && x.val() >= 0.0,
-        CrossAssetError::NonFiniteInput(label),
-    )
-    .map(|()| x)
-}
-
-#[inline]
-pub(crate) fn cwin(t0: f64, t1: f64, strict: bool, msg: &'static str) -> CamResult<()> {
-    let ok =
-        t0.is_finite() && t1.is_finite() && t0 >= 0.0 && if strict { t1 > t0 } else { t1 >= t0 };
-    req(ok, CrossAssetError::InvalidTimeWindow(msg))
-}
-
-#[inline]
-pub(crate) fn passive_zero<T: Real>(x: T) -> bool {
-    x.val() == 0.0 && !x.has_nonzero_derivative_lanes()
-}
 
 #[inline]
 pub(crate) fn smooth_softplus<T: Real>(x: T, eps: f64) -> T {
@@ -105,12 +71,9 @@ pub(crate) fn smooth_quintic<T: Real>(x: T, lo: f64, hi: f64) -> T {
 
 #[inline]
 pub(crate) fn smooth_sqrt_pos<T: Real>(v: T) -> T {
-    const EPS_V: f64 = 1e-24;
-    if v.val() > 1e-12 {
-        v.sqrt()
-    } else {
-        (v.max_val(T::zero()) + EPS_V).sqrt()
-    }
+    // The zero-variance branch uses a zero subgradient. An additive
+    // floor would introduce a new volatility when the units change.
+    if v.val() <= 0. { T::zero() } else { v.sqrt() }
 }
 
 /// Cancellation-free $(1 - e^{-x})/x$ evaluated via direct Horner arithmetic in `T` for
@@ -198,152 +161,6 @@ pub(crate) fn bounded_quanto_lin_and_const<T: Real>(
     (quanto_lin, c0_rate)
 }
 
-/// Lanczos log-gamma $\ln\Gamma(z)$ valid for all $z > 0$ over generic `T: Real`.
-fn ln_gamma_pos<T: Real>(z: T) -> T {
-    const COEFF: [f64; 9] = [
-        0.9999999999998099,
-        676.5203681218851,
-        -1259.1392167224028,
-        771.3234287776531,
-        -176.6150291621406,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.984369578019572e-6,
-        1.5056327351493116e-7,
-    ];
-    let mut zz = z;
-    let mut shift_ln = T::zero();
-    while zz.val() < 1.0 {
-        shift_ln += zz.ln();
-        zz += T::one();
-    }
-    let mut x = T::from_f64(COEFF[0]);
-    for (i, &c) in COEFF.iter().enumerate().skip(1) {
-        x += T::from_f64(c) / (zz + T::from_f64((i - 1) as f64));
-    }
-    let t = zz + T::from_f64(6.5);
-    T::from_f64(0.5 * (2.0 * std::f64::consts::PI).ln()) + (zz - T::from_f64(0.5)) * t.ln() - t
-        + x.ln()
-        - shift_ln
-}
-
-/// Grzelak–Oosterlee $(a, b, c)$ square-root variance moment proxy
-/// $\mathbb{E}[\sqrt{v_{t_0 + \tau}}] \approx a + b e^{-c \tau}$,
-/// algebraically cancellation-free as $\sigma_v \to 0$ (retaining exact `Dual` and `Dual2`
-/// derivatives at $\sigma_v = 0$!).
-pub(crate) fn grzelak_oosterlee_sqrt_v_params<T: Real>(
-    v0: T,
-    kappa: T,
-    theta: T,
-    sigma_v: T,
-) -> (T, T, T) {
-    let v0 = v0.max_val(T::zero());
-    let theta = theta.max_val(T::zero());
-    let gamma2 = sigma_v * sigma_v;
-
-    if v0.val() == 0.0
-        && theta.val() == 0.0
-        && !v0.has_nonzero_derivative_lanes()
-        && !theta.has_nonzero_derivative_lanes()
-    {
-        return (T::zero(), T::zero(), T::one());
-    }
-
-    if kappa.val() <= 1e-8 {
-        // Near-zero mean reversion: E[v_t] ~ v0, Var(v_t) ~ sigma_v^2 * v0 * t.
-        let a = v0.sqrt();
-        return (a, T::zero(), T::one());
-    }
-
-    let eight_k_theta = kappa * theta * 8.0;
-    if gamma2.val() == 0.0 || eight_k_theta.val() > gamma2.val() {
-        // 8 * kappa * theta > sigma_v^2 (or sigma_v == 0): algebraically cancel sigma_v^2 so sigma_v = 0 is C^infty!
-        let a = (theta - gamma2 / (kappa * 8.0)).max_val(T::zero()).sqrt();
-        let sv0 = v0.sqrt();
-        let b = sv0 - a;
-
-        let exp_m_k = (-kappa).exp();
-        let one_m_e = -(-kappa).exp_m1();
-        let vbar_1 = v0 * exp_m_k + theta * one_m_e;
-        let var_1 = gamma2 * (decay_ratio_exact(kappa) * (v0 * exp_m_k + theta * (one_m_e * 0.5)));
-        let lam_sq = if vbar_1.val() > 1e-18 {
-            vbar_1 - var_1 / (vbar_1 * 4.0)
-        } else {
-            vbar_1
-        };
-        let lam_1 = lam_sq.max_val(T::zero()).sqrt();
-
-        // When b is tiny or ratio <= 0, fall back smoothly to kappa (or exact rationalized limit).
-        let c = if b.val().abs() <= 1e-10 {
-            kappa
-        } else {
-            let ratio = (lam_1 - a) / b;
-            if ratio.val() <= 1e-10 {
-                kappa
-            } else {
-                -ratio.ln()
-            }
-        };
-        (a, b, c)
-    } else {
-        // 8 * kappa * theta <= sigma_v^2 with sigma_v > 0: exact noncentral chi-square series at t2 = 1/kappa.
-        let d = kappa * theta * 4.0 / gamma2;
-        let half_d = d * 0.5;
-        let half_dp1 = (d + T::one()) * 0.5;
-        let r0 = (ln_gamma_pos(half_dp1) - ln_gamma_pos(half_d + T::one())).exp();
-        let ratio_gamma = half_d * r0;
-        let a = if theta.val() == 0.0 && !theta.has_nonzero_derivative_lanes() {
-            T::zero()
-        } else {
-            (gamma2 / (kappa * 2.0)).sqrt() * ratio_gamma
-        };
-
-        let e_m1 = (-1.0_f64).exp();
-        let one_m_em1 = 1.0 - e_m1;
-        let c_t2 = gamma2 * (one_m_em1 / 4.0) / kappa;
-        let lam_t2 = kappa * v0 * (4.0 * e_m1 / one_m_em1) / gamma2;
-        let half_lam = lam_t2 * 0.5;
-
-        let lambda_t2 = if half_lam.val() > 40.0 {
-            // Large noncentrality (lambda > 80): relative variance < 0.05, exact moment formula
-            // avoids Poisson series overflow while matching E[sqrt(v_{1/kappa})] to < 2e-4.
-            let vbar_t2 = v0 * e_m1 + theta * one_m_em1;
-            let var_t2 =
-                gamma2 * (T::from_f64(one_m_em1) / kappa) * (v0 * e_m1 + theta * (one_m_em1 * 0.5));
-            let lam_sq = if vbar_t2.val() > 1e-18 {
-                vbar_t2 - var_t2 / (vbar_t2 * 4.0)
-            } else {
-                vbar_t2
-            };
-            lam_sq.max_val(T::zero()).sqrt()
-        } else {
-            // Fold exp(-half_lam) into initial terms to keep all partial terms O(1) and overflow-free.
-            let w0 = (-half_lam).exp();
-            let mut sum = ratio_gamma * w0;
-            let mut s_term = r0 * half_lam * half_dp1 * w0;
-            for k in 1..1000 {
-                sum += s_term;
-                if s_term.val().abs() <= (f32::EPSILON as f64) * sum.val().abs().max(1.0)
-                    && (k as f64) > half_lam.val()
-                {
-                    break;
-                }
-                let kf = T::from_f64(k as f64);
-                s_term = s_term * half_lam * (half_dp1 + kf)
-                    / (T::from_f64((k + 1) as f64) * (half_d + kf));
-            }
-            sum * (c_t2 * 2.0).sqrt()
-        };
-        let b = v0.sqrt() - a;
-        let c = if b.val().abs() <= 1e-11 || ((lambda_t2 - a) / b).val() <= 1e-11 {
-            kappa
-        } else {
-            -kappa * ((lambda_t2 - a) / b).ln()
-        };
-        (a, b, c)
-    }
-}
-
 /// Evaluates $\bar{\Lambda}(\tau) = a + b e^{-c \tau} \ge 0$ for $\tau \ge 0$.
 #[inline]
 pub(crate) fn eval_go_sqrt_v<T: Real>(abc: (T, T, T), tau: f64) -> T {
@@ -352,8 +169,8 @@ pub(crate) fn eval_go_sqrt_v<T: Real>(abc: (T, T, T), tau: f64) -> T {
     raw.max_val(T::zero())
 }
 
-/// Evaluates $\mathbb{E}[\sqrt{v_{t_0 + \tau}}]$ directly via the exact time-$\tau$ Grzelak–Oosterlee
-/// moment formula $\sqrt{\bar{v}(\tau) - \mathrm{Var}(v(\tau))/(4\bar{v}(\tau))}$ whenever
+/// Evaluates $\mathbb{E}[\sqrt{v_{t_0 + \tau}}]$ via the time-$\tau$ Grzelak–Oosterlee
+/// delta-method estimate $\sqrt{\bar{v}(\tau) - \mathrm{Var}(v(\tau))/(4\bar{v}(\tau))}$ whenever
 /// $8\kappa\theta > \sigma_v^2$ or $\sigma_v = 0$ (smoothly exact at $\sigma_v = 0$ for all $\tau \ge 0$,
 /// retaining exact `Dual` and `Dual2` derivatives with zero exponential curve-fit discontinuity at $\sigma_v = 0$),
 /// using a smooth Padé $[1/1]$ variance-moment formula when $\kappa \le 10^{-8}$, and falling back
@@ -473,46 +290,6 @@ impl<T: Real> VolScaleSchedule<T> {
     fn instantaneous_vol(&self, t: f64, v: T) -> T {
         self.vol_scale(t) * smooth_sqrt_pos(v)
     }
-}
-
-#[inline]
-fn heston_feller_ratio<T: Real>(kappa: T, theta: T, sigma_v: T) -> T {
-    if sigma_v.val().abs() < 1e-14 {
-        T::from_f64(f64::INFINITY)
-    } else {
-        kappa * theta * 2.0 / (sigma_v * sigma_v)
-    }
-}
-
-#[inline]
-fn heston_feller_satisfied<T: Real>(kappa: T, theta: T, sigma_v: T) -> bool {
-    2.0 * kappa.val() * theta.val() >= sigma_v.val() * sigma_v.val()
-}
-
-pub(crate) fn avg_piecewise_sq<T: Real>(times: &[f64], vals: &[T], t0: f64, t1: f64) -> T {
-    let dt = t1 - t0;
-    if dt <= 0.0 {
-        let s = eval_piecewise_at(times, vals, t0.max(0.0));
-        return s * s;
-    }
-    let mut acc = T::zero();
-    let first = times.partition_point(|&t| t <= t0);
-    for m in first..=times.len() {
-        let a = t0.max(if m == 0 { 0.0 } else { times[m - 1] });
-        let b = t1.min(if m < times.len() {
-            times[m]
-        } else {
-            f64::INFINITY
-        });
-        if b > a {
-            let s = vals[m];
-            acc += s * s * ((b - a) / dt);
-        }
-        if b == t1 {
-            break;
-        }
-    }
-    acc
 }
 
 // =============================================================================
@@ -663,13 +440,13 @@ impl<T: Real> FxHestonComponent<T> {
     /// Feller ratio $2\kappa\theta / \sigma_v^2$.
     #[inline]
     pub fn feller_ratio(&self) -> T {
-        heston_feller_ratio(self.kappa, self.theta, self.sigma_v)
+        cir_feller_ratio(self.kappa, self.theta, self.sigma_v)
     }
 
     /// Returns `true` iff the Feller condition $2\kappa\theta \ge \sigma_v^2$ holds.
     #[inline]
     pub fn feller_satisfied(&self) -> bool {
-        heston_feller_satisfied(self.kappa, self.theta, self.sigma_v)
+        cir_feller_ratio(self.kappa.val(), self.theta.val(), self.sigma_v.val()) >= 1.
     }
 
     /// Reconstructs FX spot $X(t) = \exp(x_t)$.
@@ -923,13 +700,13 @@ impl<T: Real> EqHestonComponent<T> {
     /// Feller ratio $2\kappa\theta / \sigma_v^2$.
     #[inline]
     pub fn feller_ratio(&self) -> T {
-        heston_feller_ratio(self.kappa, self.theta, self.sigma_v)
+        cir_feller_ratio(self.kappa, self.theta, self.sigma_v)
     }
 
     /// Returns `true` iff $2\kappa\theta \ge \sigma_v^2$.
     #[inline]
     pub fn feller_satisfied(&self) -> bool {
-        heston_feller_satisfied(self.kappa, self.theta, self.sigma_v)
+        cir_feller_ratio(self.kappa.val(), self.theta.val(), self.sigma_v.val()) >= 1.
     }
 
     /// Reconstructs equity spot $S(t) = \exp(s_t)$.
@@ -1418,7 +1195,7 @@ impl<T: Real> CrossAssetHestonModel<T> {
             knots.extend_from_slice(comp.knot_times());
         }
         knots.sort_by(f64::total_cmp);
-        knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-13 * (1.0 + a.abs().max(b.abs())));
+        knots.dedup();
         knots
     }
 

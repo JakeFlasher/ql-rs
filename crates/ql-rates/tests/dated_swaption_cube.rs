@@ -327,3 +327,266 @@ fn time_query_rolls_the_fixing_but_keeps_displacement_on_original_axes() {
     close(shift(raw.model), 0.021437591240875915, 5e-15);
     close(shift(section.model), 0.021424574209245744, 5e-15);
 }
+
+#[test]
+fn small_upper_mark_keeps_its_value_strike_slope_and_quote_risk() {
+    type D = Dual<2>;
+    let c = D::from_value;
+    let expiries = vec![refdate().add_days(365), refdate().add_days(730)];
+    let tenors = vec![Period::Years(1), Period::Years(2)];
+    let atm = DatedSwaptionVolMatrix::new(
+        refdate(),
+        Dc::Act365Fixed,
+        expiries.clone(),
+        tenors.clone(),
+        vec![vec![c(0.); 2]; 2],
+        SwaptionMatrixRegime::Normal,
+        false,
+    )
+    .unwrap();
+    let build = |offsets: [f64; 2], marks: [D; 2]| {
+        DatedSwaptionSmileCube::new(
+            atm.clone(),
+            expiries.clone(),
+            tenors.clone(),
+            offsets.to_vec(),
+            marks.map(|v| vec![vec![v; 2]; 2]).to_vec(),
+        )
+        .unwrap()
+    };
+    let cal = Arc::new(BitsetCalendar::target());
+    let ibor = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let si = index(ibor.clone(), true, &cal);
+    let li = index(ibor.clone(), false, &cal);
+    let h = IndexFixings::empty(&ibor);
+    let curve = FlatForwardCurve::new(refdate(), c(0.04));
+    let short = market(&si, &curve, &h, &curve);
+    let long = market(&li, &curve, &h, &curve);
+    let wing = D::variable(1e-20, 0);
+    let cube = build([-0.01, 0.], [c(0.2), wing]);
+    let mut section = cube
+        .smile(expiries[0], tenors[0], &short, &long, false)
+        .unwrap();
+    let strike = D::variable(section.atm_forward.val, 1);
+    let v = section.quote(strike).unwrap().volatility;
+    assert_eq!(v.val, wing.val);
+    assert_eq!(v.d, [1., -20.]);
+    section.model = OptionletModel::ShiftedLognormal { shift: c(f64::NAN) };
+    assert!(matches!(
+        section.quote(strike),
+        Err(SwaptionCubeError::InvalidVolatility)
+    ));
+    // The midpoint of adjacent floats may round to the upper node.
+    let lower = 1_f64.next_up();
+    let upper = lower.next_up();
+    let cube = build([lower, upper], [c(0.2), wing]);
+    let mut section = cube
+        .smile(expiries[0], tenors[0], &short, &long, false)
+        .unwrap();
+    section.atm_forward = c(0.);
+    assert_eq!(
+        section.quote(c(upper)).unwrap().volatility.into_parts(),
+        wing.into_parts()
+    );
+    // A unit slope is representable even when the extrapolation weight overflows.
+    let cube = build([0., 1e-320], [c(0.), c(1e-320)]);
+    let mut section = cube
+        .smile(expiries[0], tenors[0], &short, &long, false)
+        .unwrap();
+    section.atm_forward = c(0.);
+    let strike = D::variable(0.01, 1);
+    assert_eq!(
+        section.quote(strike).unwrap().volatility.into_parts(),
+        strike.into_parts()
+    );
+}
+
+#[test]
+fn exact_time_pillar_uses_its_quoted_fixing_date() {
+    let d = Date::EPOCH;
+    let fix = d.add_days(29); // Friday, 30 January 1970
+    let grid = vec![fix, d.add_days(365)];
+    let tenors = vec![Period::Years(1), Period::Years(2)];
+    let matrix = DatedSwaptionVolMatrix::new(
+        d,
+        Dc::Act365Fixed,
+        grid.clone(),
+        tenors.clone(),
+        vec![vec![0.2; 2]; 2],
+        SwaptionMatrixRegime::Normal,
+        false,
+    )
+    .unwrap();
+    let t = matrix.times()[0];
+    let cube = DatedSwaptionSmileCube::new(
+        matrix,
+        grid,
+        tenors,
+        vec![-0.1, 0.1],
+        vec![vec![vec![-0.1; 2]; 2], vec![vec![0.1; 2]; 2]],
+    )
+    .unwrap();
+    let cal = Arc::new(BitsetCalendar::target());
+    let ibor = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let si = DatedSwapIndex::new(
+        index(ibor.clone(), true, &cal).terms().clone(),
+        vec![(Period::Years(1), fix, 0.04)],
+    )
+    .unwrap();
+    let li = index(ibor.clone(), false, &cal);
+    let h = IndexFixings::empty(&ibor);
+    let curve = FlatForwardCurve::new(refdate(), 0.04);
+    let short = market(&si, &curve, &h, &curve);
+    let long = market(&li, &curve, &h, &curve);
+    let smile = cube
+        .smile(fix, Period::Years(1), &short, &long, false)
+        .unwrap();
+    let timed = cube
+        .quote_at_time(t, 1., smile.atm_forward, &short, &long, false)
+        .unwrap();
+    close(timed.volatility, 0.2, 1e-14);
+}
+
+#[test]
+fn failed_cube_lookups_restore_active_atm_and_wing_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let v = TapeVar::from_f64;
+    let bump = TapeScope::with_active(|t| t.input(0.0));
+    let c = cube(false, bump, bump - 0.10, bump);
+    let cal = Arc::new(BitsetCalendar::target());
+    let ibor = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let (si, li) = (
+        index(ibor.clone(), true, &cal),
+        index(ibor.clone(), false, &cal),
+    );
+    let h = IndexFixings::empty(&ibor);
+    let curve = FlatForwardCurve::new(refdate(), bump + 0.04);
+    let (short, long) = (
+        market(&si, &curve, &h, &curve),
+        market(&li, &curve, &h, &curve),
+    );
+    let date = Date::from_ymd(2025, 8, 28).unwrap();
+    let tenor = Period::Years(2);
+    let section = c.smile(date, tenor, &short, &long, true).unwrap();
+    let len = || TapeScope::with_active(|t| t.len());
+    let before = len();
+    assert!(matches!(
+        section.quote(v(2.0)),
+        Err(SwaptionCubeError::InvalidVolatility)
+    ));
+    assert_eq!(len(), before);
+    assert!(matches!(
+        c.smile(date.add_days(2), tenor, &short, &long, true),
+        Err(SwaptionCubeError::Index(SwapIndexError::InvalidFixingDate(
+            _
+        )))
+    ));
+    assert_eq!(len(), before);
+    assert!(matches!(
+        c.quote_at_time(1.5, 2.0, v(2.0), &short, &long, true),
+        Err(SwaptionCubeError::InvalidVolatility)
+    ));
+    assert_eq!(len(), before);
+    let atm = section.quote(section.atm_forward).unwrap().volatility;
+    assert!(TapeScope::gradient_from(atm).gradient(bump) > 0.0);
+}
+
+#[test]
+fn negative_extrapolated_swaption_volatility_does_not_record_ops() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let low = TapeScope::with_active(|t| t.input(0.02));
+    let vols = vec![vec![TapeVar::from_f64(0.1), low]; 2];
+    let matrix = DatedSwaptionVolMatrix::new(
+        refdate(),
+        Dc::Act365Fixed,
+        vec![refdate().add_days(365), refdate().add_days(730)],
+        vec![Period::Years(1), Period::Years(2)],
+        vols,
+        SwaptionMatrixRegime::Normal,
+        false,
+    )
+    .unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        matrix.quote_at_time(1.5, 3.0, TapeVar::zero(), true),
+        Err(SwaptionMatrixError::InvalidValue)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn the_reference_date_is_time_zero_on_the_atm_and_spread_grids() {
+    let d = refdate();
+    let expiries = vec![d.add_days(7), d.add_days(14)];
+    let tenors = vec![Period::Years(1), Period::Years(2)];
+    let rows = |x, y| vec![vec![x; 2], vec![y; 2]];
+    let matrix = DatedSwaptionVolMatrix::new(
+        d,
+        Dc::Act360IncludeLast,
+        expiries.clone(),
+        tenors.clone(),
+        rows(0.020, 0.027),
+        SwaptionMatrixRegime::ShiftedLognormal {
+            shifts: rows(0.010, 0.017),
+        },
+        false,
+    )
+    .unwrap();
+    let cube = DatedSwaptionSmileCube::new(
+        matrix,
+        expiries,
+        tenors,
+        vec![-0.1, 0.1],
+        vec![rows(0.001, 0.0017); 2],
+    )
+    .unwrap();
+    let cal = Arc::new(BitsetCalendar::target());
+    let ibor = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let si = index(ibor.clone(), true, &cal);
+    let li = index(ibor.clone(), false, &cal);
+    let h = IndexFixings::empty(&ibor);
+    let curve = FlatForwardCurve::new(d, 0.04);
+    let short = market(&si, &curve, &h, &curve);
+    let long = market(&li, &curve, &h, &curve);
+    // Wednesday origin, Thursday next day, and the first weekly pillar.
+    // Inclusive day count still applies to every positive period.
+    for (days, count) in [(0, 0.), (1, 2.), (7, 8.)] {
+        let q = SwaptionVolQuery {
+            exercise: d.add_days(days),
+            swap_length: 1.,
+            strike: 0.04,
+            forward: 0.04,
+        };
+        let atm = cube
+            .atm_surface()
+            .quote(q.exercise, 1., q.strike, false)
+            .unwrap();
+        close(atm.volatility, 0.012 + 0.001 * count, 1e-14);
+        let OptionletModel::ShiftedLognormal { shift } = atm.model else {
+            panic!()
+        };
+        close(shift, 0.002 + 0.001 * count, 1e-14);
+        let section = cube
+            .smile(q.exercise, Period::Years(1), &short, &long, false)
+            .unwrap();
+        let via_date = cube.quote_for_swaption(q, &short, &long, false).unwrap();
+        let via_time = cube
+            .quote_at_time(count / 360., 1., q.strike, &short, &long, false)
+            .unwrap();
+        close(
+            section.annual_vols()[0],
+            atm.volatility + 0.0002 + count * 0.0001,
+            1e-14,
+        );
+        assert_eq!(via_date.model, atm.model);
+        assert_eq!(via_date, via_time);
+        close(via_time.volatility, section.annual_vols()[0], 1e-14);
+    }
+    assert!(
+        cube.atm_surface()
+            .quote(d.add_days(-1), 1., 0.04, true)
+            .is_err()
+    );
+}

@@ -1,5 +1,132 @@
-use ql_ad::Real;
-use ql_math::{norm_cdf, norm_pdf};
+use super::core_and_mountain::collared_return;
+use ql_ad::{Real, smooth_positive_part};
+use ql_math::{
+    cir_riccati, gauss_kronrod_integrate, norm_cdf, norm_pdf,
+    ou_moments::{decay_ratio, log_ratio, mean_reverting_average, variance_of_cir_average},
+    quadrature::gauss_legendre,
+};
+use ql_vol::{bachelier_price, black76_undiscounted, black76_with_difference, implied_black_vol};
+
+// Sum exp(−i x), i = 1..n. This also supplies the smooth continuation for
+// fractional reset counts used as differentiable inputs in the reports.
+fn reset_annuity<T: Real>(x: T, n: T) -> T {
+    n * (-x).exp() * decay_ratio(n * x) / decay_ratio(x)
+}
+
+// Mean and standard deviation of a local collar in return units. Write the variance as
+// Var[(X−Kf)⁺ − (X−Kc)⁺] and evaluate the two truncated lognormal moments.
+fn flat_collar<T: Real>(growth: T, dt: T, vol: T, floor: T, cap: T) -> (T, T) {
+    if vol.val() == 0. || dt.val() == 0. || floor.val() == cap.val() {
+        return (
+            collared_return(growth, dt, floor, cap, vol, vol, true),
+            T::zero(),
+        );
+    }
+    let floor = floor.max_val(-T::one());
+    let forward = growth.exp();
+    let sd = vol * dt.sqrt();
+    let width = cap - floor;
+    if cap.val().is_finite()
+        && let Some((m1, var)) = crate::compound::narrow_spread(
+            forward,
+            T::one() + floor,
+            growth.exp_m1() - floor,
+            width,
+            sd,
+            true,
+        )
+    {
+        let deviation = if var.val() > 0. {
+            width * var.sqrt()
+        } else {
+            T::zero()
+        };
+        return (floor + width * m1, deviation);
+    }
+    let mean = collared_return(growth, dt, floor, cap, vol, vol, true);
+    // Three raw lognormal moments cancel to order sd². Integrate centered
+    // returns in volatility units before squaring when that loses precision.
+    if sd.val() > 0. && sd.val() < f64::EPSILON.sqrt().sqrt() {
+        let unit = sd.val().max(f64::MIN_POSITIVE);
+        let [_, var, ..] = skew_return_moments(growth, sd, T::zero(), floor, cap, unit);
+        let deviation = if var.val() > 0. {
+            var.sqrt() * unit
+        } else {
+            T::zero()
+        };
+        return (mean, deviation);
+    }
+    let w = sd * sd;
+    let second = (growth * 2. + w).exp();
+    let square_call = |shift: T| {
+        if shift.val() <= -1. {
+            return second;
+        }
+        let k = T::one() + shift;
+        let d1 = (growth - shift.ln_1p() + w * 0.5) / sd;
+        second * (d1 + sd).norm_cdf() - k * forward * d1.norm_cdf() * 2.
+            + k * k * (d1 - sd).norm_cdf()
+    };
+    let mut ez2 = square_call(floor);
+    if cap.val().is_finite() {
+        let c_cap = black76_with_difference(
+            forward,
+            T::one() + cap,
+            growth.exp_m1() - cap,
+            vol,
+            dt,
+            true,
+        );
+        ez2 -= square_call(cap) + (cap - floor) * c_cap * 2.;
+    }
+    let ez = mean - floor;
+    let var = ez2 - ez * ez;
+    (
+        mean,
+        if var.val() > 0. {
+            var.sqrt()
+        } else {
+            T::zero()
+        },
+    )
+}
+
+// The two global-floor reports use a normal approximation for the sum,
+// preserving the exact payoff outside the support of the local collars.
+fn global_collar<T: Real>(
+    growth: T,
+    dt: T,
+    sigma: T,
+    skew: T,
+    (floor, cap): (T, T),
+    global: T,
+    n: T,
+) -> (T, T, T) {
+    let vol = |level: T| {
+        if level.val().is_finite() {
+            (sigma + skew * level).max_val(T::zero())
+        } else {
+            sigma
+        }
+    };
+    let (flat, deviation) = flat_collar(growth, dt, sigma, floor, cap);
+    let local = |lo| collared_return(growth, dt, lo, cap, vol(lo), vol(cap), true);
+    let mean = local(floor);
+    let mu = n * mean;
+    let put = if global.val() <= (n * floor).val() {
+        T::zero()
+    } else if global.val() >= (n * cap).val() {
+        global - mu
+    } else if n.val() == 1. && !n.has_nonzero_derivative_lanes() {
+        local(global) - mean
+    } else if deviation.val() <= 0. {
+        (global - mu).max_val(T::zero())
+    } else {
+        bachelier_price(mu, global, n.sqrt() * deviation, T::one(), T::one(), false)
+            .min_val(n * cap - mu)
+    };
+    (mean, put, n * (mean - flat))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BouzoubaaReverseAndGlobalCliquetSpec<T: Real = f64> {
@@ -27,99 +154,163 @@ pub struct BouzoubaaCliquetValuation<T: Real = f64> {
     pub total_return_excess_kurtosis: T,
     pub forward_skew_adjustment_pv: T,
 }
+// Under the quadratic normal skew map log(X)=a+bZ+cZ², choose a so E[X]
+// is the period forward. Split normal integration at both clipping levels.
+// The roots are active so a moving collar keeps its boundary sensitivities.
+// The mean is in return units. Cumulants 2–4 refer to the return divided by unit.
+fn skew_return_moments<T: Real>(growth: T, sd: T, skew: T, floor: T, cap: T, unit: f64) -> [T; 4] {
+    if sd.val() == 0. || floor.val() == cap.val() {
+        return [
+            growth.exp_m1().max_val(floor).min_val(cap),
+            T::zero(),
+            T::zero(),
+            T::zero(),
+        ];
+    }
+    let b = sd;
+    let c = -skew * sd * sd * 0.5;
+    let scale = T::one() - c * 2.;
+    if scale.val() <= 0. {
+        return [T::from_f64(f64::NAN); 4];
+    }
+    let a = growth + ((-c * 2.).ln_1p() - sd * sd / scale) * 0.5;
+    let mut breaks = vec![-10., -6., -3., 0., 3., 6., 10.]
+        .into_iter()
+        .map(T::from_f64)
+        .collect::<Vec<_>>();
+    for bound in [floor, cap] {
+        if bound.val() <= -1. || !bound.val().is_finite() {
+            continue;
+        }
+        let d = a - bound.ln_1p();
+        if c.val() == 0. && !c.has_nonzero_derivative_lanes() {
+            if d.val().abs() < 10. * b.val().abs() {
+                breaks.push(-d / b);
+            }
+            continue;
+        }
+        let disc = b * b - c * d * 4.;
+        if disc.val() <= 0. {
+            continue;
+        }
+        let q = (b + disc.sqrt()) * (-0.5);
+        let mut insert = |z: T| {
+            if z.val().abs() < 10. {
+                breaks.push(z)
+            }
+        };
+        insert(d / q);
+        if c.val() != 0. && q.val().abs() < 10. * c.val().abs() {
+            insert(q / c);
+        }
+    }
+    breaks.sort_by(|l, r| l.val().total_cmp(&r.val()));
+    breaks.dedup_by(|l, r| l.val() == r.val());
+    let rule = gauss_legendre(16);
+    let center = a.exp_m1().max_val(floor).min_val(cap);
+    let mut moments = [T::zero(); 4];
+    let mut total = T::zero();
+    for span in breaks.windows(2) {
+        let h = (span[1] - span[0]) * 0.5;
+        for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+            let z = span[0] + h * (1. + x);
+            let weight = h * w * z.norm_pdf();
+            let shift = z * (b + z * c);
+            let diff = if unit == 1. {
+                (a + shift).exp_m1().max_val(floor).min_val(cap) - center
+            } else {
+                let delta = a.exp() * shift.exp_m1() + (a.exp_m1() - center);
+                delta.max_val(floor - center).min_val(cap - center) / unit
+            };
+            let mut power = weight;
+            total += weight;
+            for m in &mut moments {
+                power *= diff;
+                *m += power;
+            }
+        }
+    }
+    let [m, u, v, w] = moments.map(|x| x / total);
+    let m2 = m * m;
+    let var = (u - m2).max_val(T::zero());
+    let k3 = v - m * (u * 3. - m2 * 2.);
+    let k4 = w - m * v * 4. + m2 * (u * 6. - m2 * 3.) - var * var * 3.;
+    [center + m * unit, var, k3, k4]
+}
+
+/// Locally collared reset returns with a quadratic log-return skew adjustment.
+/// The global collar is settled at maturity using a fourth-cumulant Edgeworth
+/// approximation inside the reachable payoff range.
 pub fn price_bouzoubaa_reverse_and_global_cliquet<T: Real>(
     s: &BouzoubaaReverseAndGlobalCliquetSpec<T>,
 ) -> BouzoubaaCliquetValuation<T> {
-    let nodes = [
-        -2.532731674,
-        -1.756683649,
-        -1.036610829,
-        -0.342901327,
-        0.342901327,
-        1.036610829,
-        1.756683649,
-        2.532731674,
-    ];
-    let weights = [
-        0.011257411,
-        0.222075923,
-        0.625704404,
-        0.813858273,
-        0.813858273,
-        0.625704404,
-        0.222075923,
-        0.011257411,
-    ];
-    let z_nodes: [T; 8] = core::array::from_fn(|i| T::from_f64(2.0_f64.sqrt() * nodes[i]));
-    let p_weights: [T; 8] =
-        core::array::from_fn(|i| T::from_f64(weights[i] / std::f64::consts::PI.sqrt()));
     let df = (-s.rate * s.reset_times.last().copied().unwrap_or(0.0)).exp();
-    let eval_cliquet_core = |with_skew: bool| {
-        let mut mean = T::zero();
-        let mut variance = T::zero();
-        let mut k3 = T::zero();
-        let mut k4 = T::zero();
-        let mut previous = 0.0;
-        for i in 0..s.reset_times.len() {
-            let dt = (s.reset_times[i] - previous).max(0.0);
-            previous = s.reset_times[i];
+    let floor = s.local_floor.max_val(-T::one());
+    let cap = if s.is_reverse_cliquet {
+        T::zero()
+    } else {
+        s.local_cap
+    };
+    let n = s.reset_times.len() as f64;
+    let lower = s.initial_coupon_cmax + floor * n;
+    let upper = s.initial_coupon_cmax + cap * n;
+    let eval = |with_skew: bool| {
+        let mut totals = [T::zero(); 4];
+        let mut previous = 0.;
+        for (i, &time) in s.reset_times.iter().enumerate() {
+            let dt = (time - previous).max(0.);
+            previous = time;
             let vol = s.forward_vols.get(i).copied().unwrap_or(T::zero());
             let skew = if with_skew {
                 s.forward_skews.get(i).copied().unwrap_or(T::zero())
             } else {
                 T::zero()
             };
-            let mu = (s.rate - s.div_yield - vol * vol * 0.5) * dt;
-            let sd = vol * T::from_f64(dt.sqrt());
-            let mut ys = [T::zero(); 8];
-            let mut period_mean = T::zero();
-            for q in 0..8 {
-                let z = z_nodes[q];
-                let y = (mu + sd * z - skew * sd * sd * 0.5 * (z * z - T::one())).exp() - T::one();
-                let clipped = if s.is_reverse_cliquet {
-                    T::zero().min_val(y.max_val(s.local_floor))
-                } else {
-                    y.max_val(s.local_floor).min_val(s.local_cap)
-                };
-                ys[q] = clipped;
-                period_mean += p_weights[q] * clipped;
+            let moments = skew_return_moments(
+                (s.rate - s.div_yield) * dt,
+                vol * dt.sqrt(),
+                skew,
+                floor,
+                cap,
+                1.,
+            );
+            for (total, period) in totals.iter_mut().zip(moments) {
+                *total += period;
             }
-            let mut period_var = T::zero();
-            let mut period_k3 = T::zero();
-            let mut period_k4 = T::zero();
-            for q in 0..8 {
-                let p = p_weights[q];
-                let d = ys[q] - period_mean;
-                let d2 = d * d;
-                period_var += p * d2;
-                period_k3 += p * d2 * d;
-                period_k4 += p * d2 * d2;
-            }
-            mean += period_mean;
-            variance += period_var;
-            k3 += period_k3;
-            k4 += period_k4 - T::from_f64(3.0) * period_var * period_var;
         }
-        let total_mean = s.initial_coupon_cmax + mean;
-        let total_var = variance.max_val(T::from_f64(1e-14));
-        let total_sd = total_var.sqrt();
-        let total_skew = k3 / (total_sd * total_var);
-        let total_kurt = k4 / (total_var * total_var);
-        let call = |k: T| {
-            let d = (total_mean - k) / total_sd;
-            (total_mean - k) * d.norm_cdf()
-                + total_sd
-                    * d.norm_pdf()
-                    * (T::one() + total_skew * d / 6.0 + total_kurt * (d * d - T::one()) / 24.0)
+        let [m, v, k3, k4] = totals;
+        let mean = s.initial_coupon_cmax + m;
+        let (sd, skew, kurt) = if v.val() > 0. {
+            let sd = v.sqrt();
+            (sd, k3 / (sd * v), k4 / (v * v))
+        } else {
+            (T::zero(), T::zero(), T::zero())
         };
-        let value = (s.global_floor + call(s.global_floor) - call(s.global_cap))
-            .max_val(s.global_floor)
-            .min_val(s.global_cap);
-        let npv = s.notional * df * value;
-        (npv, total_mean, total_sd, total_skew, total_kurt)
+        let call = |strike: T| {
+            if strike.val() >= upper.val() {
+                return T::zero();
+            }
+            if strike.val() <= lower.val() {
+                return mean - strike;
+            }
+            if sd.val() == 0. {
+                return (mean - strike).max_val(T::zero());
+            }
+            let d = (mean - strike) / sd;
+            let adjust = T::one() - skew * d / 6. + kurt * (d * d - T::one()) / 24.;
+            (mean - strike) * d.norm_cdf() + sd * d.norm_pdf() * adjust
+        };
+        let value = if s.global_floor.val() <= lower.val() && s.global_cap.val() >= upper.val() {
+            mean
+        } else if s.global_floor.val() <= lower.val() {
+            mean - call(s.global_cap)
+        } else {
+            s.global_floor + call(s.global_floor) - call(s.global_cap)
+        };
+        let discounted = s.notional * df * value.max_val(s.global_floor).min_val(s.global_cap);
+        (discounted, mean, sd, skew, kurt)
     };
-    let (npv, mean, sd, skew, kurt) = eval_cliquet_core(true);
-    let zero_skew_npv = eval_cliquet_core(false).0;
+    let (npv, mean, sd, skew, kurt) = eval(true);
     let sum_local_npv = s.notional * df * mean;
     BouzoubaaCliquetValuation {
         npv,
@@ -129,20 +320,8 @@ pub fn price_bouzoubaa_reverse_and_global_cliquet<T: Real>(
         total_return_std: sd,
         total_return_skewness: skew,
         total_return_excess_kurtosis: kurt,
-        forward_skew_adjustment_pv: npv - zero_skew_npv,
+        forward_skew_adjustment_pv: npv - eval(false).0,
     }
-}
-
-#[inline]
-fn evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smin<T: Real>(a: T, b: T) -> T {
-    let d = a - b;
-    T::from_f64(0.5) * (a + b - (d * d + T::from_f64(1e-16)).sqrt())
-}
-
-#[inline]
-fn evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smax<T: Real>(a: T, b: T) -> T {
-    let d = a - b;
-    T::from_f64(0.5) * (a + b + (d * d + T::from_f64(1e-16)).sqrt())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -172,27 +351,20 @@ pub struct BouzoubaaNapoleonReverseCliquetReport<T: Real = f64> {
 pub fn evaluate_bouzoubaa_napoleon_and_reverse_cliquet<T: Real>(
     s: &BouzoubaaNapoleonReverseCliquetSpec<T>,
 ) -> BouzoubaaNapoleonReverseCliquetReport<T> {
+    let smax = |a: T, b: T| b + smooth_positive_part(a - b, 1e-8).0;
+    let smin = |a: T, b: T| a - smooth_positive_part(a - b, 1e-8).0;
     let mut w_min = T::zero();
     let mut neg_sum = T::zero();
     let mut std_sum = T::zero();
     for &rm in &s.period_returns {
-        let neg_m = evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smin(rm, T::zero());
-        w_min = evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smin(w_min, neg_m);
+        let neg_m = smin(rm, T::zero());
+        w_min = smin(w_min, neg_m);
         neg_sum += neg_m;
-        std_sum += evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smax(
-            s.local_floor,
-            evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smin(s.local_cap, rm),
-        );
+        std_sum += smax(s.local_floor, smin(s.local_cap, rm));
     }
-    let c_nap = evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smax(
-        s.global_floor,
-        s.napoleon_fixed_coupon + w_min,
-    );
-    let c_rev = evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smax(
-        s.global_floor,
-        s.napoleon_fixed_coupon + neg_sum,
-    );
-    let c_std = evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smax(s.global_floor, std_sum);
+    let c_nap = smax(s.global_floor, s.napoleon_fixed_coupon + w_min);
+    let c_rev = smax(s.global_floor, s.napoleon_fixed_coupon + neg_sum);
+    let c_std = smax(s.global_floor, std_sum);
     let m = (s.period_returns.len().max(1)) as f64;
     let cost = T::from_f64(0.5)
         * s.forward_volatility
@@ -256,82 +428,24 @@ pub struct WilmottCarrCliquetAnalytics<T: Real> {
 pub fn evaluate_wilmott_carr_globally_floored_locally_capped_cliquet<T: Real>(
     spec: &WilmottCarrCliquetSpec<T>,
 ) -> WilmottCarrCliquetAnalytics<T> {
-    const N_PERIODS: usize = 4;
-    let n_f = T::from_f64(N_PERIODS as f64);
-    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let dt = t_mat / n_f;
-    let sqrt_dt = dt.sqrt();
-    let carry = spec.risk_free_rate_r - spec.dividend_yield_q;
-    let fwd_gross = (carry * dt).exp();
-
-    let k_floor = (T::one() + spec.local_return_floor_f_loc).max_val(T::from_f64(0.1));
-    let k_cap = (T::one() + spec.local_return_cap_c_loc).max_val(k_floor + T::from_f64(1e-4));
-
-    // Helper: undiscounted expected call E[(S_dt / S_0 - K)^+] and second moment contribution under vol_k
-    let bs_undisc_call = |k_gross: T, vol: T| -> T {
-        let v = vol.max_val(T::from_f64(1e-4));
-        let v_sqrt = v * sqrt_dt;
-        let d1 = ((fwd_gross / k_gross).ln() + T::from_f64(0.5) * v * v * dt) / v_sqrt;
-        let d2 = d1 - v_sqrt;
-        fwd_gross * norm_cdf(d1) - k_gross * norm_cdf(d2)
-    };
-
-    let sig_atm = spec.forward_atm_volatility_sigma.max_val(T::from_f64(1e-4));
-    let sig_floor = sig_atm + spec.forward_skew_slope_eta * (k_floor - T::one());
-    let sig_cap = sig_atm + spec.forward_skew_slope_eta * (k_cap - T::one());
-
-    // Locally collared return Y_i = F_loc + (1 + R_i - k_floor)^+ - (1 + R_i - k_cap)^+
-    let call_floor_skew = bs_undisc_call(k_floor, sig_floor);
-    let call_cap_skew = bs_undisc_call(k_cap, sig_cap);
-    let mu_y_skew = spec.local_return_floor_f_loc + call_floor_skew - call_cap_skew;
-
-    // Flat-vol call and squared-call moments share the same log-moneyness,
-    // d1/d2 terms, normal CDF values, and variance exponential.
-    let flat_v_sqrt = sig_atm * sqrt_dt;
-    let flat_var_exp = (sig_atm * sig_atm * dt).exp();
-    let bs_undisc_call_and_sq = |k_gross: T, ln_f_k: T| -> (T, T) {
-        let d1 = (ln_f_k + T::from_f64(0.5) * sig_atm * sig_atm * dt) / flat_v_sqrt;
-        let d2 = d1 - flat_v_sqrt;
-        let d3 = d1 + flat_v_sqrt;
-        let cdf_d1 = norm_cdf(d1);
-        let cdf_d2 = norm_cdf(d2);
-        let call = fwd_gross * cdf_d1 - k_gross * cdf_d2;
-        let sq_call = fwd_gross * fwd_gross * flat_var_exp * norm_cdf(d3)
-            - T::from_f64(2.0) * k_gross * fwd_gross * cdf_d1
-            + k_gross * k_gross * cdf_d2;
-        (call, sq_call)
-    };
-    let ln_f_k_floor = (fwd_gross / k_floor).ln();
-    let ln_f_k_cap = (fwd_gross / k_cap).ln();
-    let (call_floor_flat, sq_call_floor_flat) = bs_undisc_call_and_sq(k_floor, ln_f_k_floor);
-    let (call_cap_flat, sq_call_cap_flat) = bs_undisc_call_and_sq(k_cap, ln_f_k_cap);
-    let mu_y_flat = spec.local_return_floor_f_loc + call_floor_flat - call_cap_flat;
-
-    // Exact second moment E[(Y_i - F_loc)^2] of the locally collared return via
-    // Z^2 = ((X - k_floor)^+)^2 - ((X - k_cap)^+)^2 - 2*(k_cap - k_floor)*(X - k_cap)^+
-    let width = k_cap - k_floor;
-    let ez = call_floor_flat - call_cap_flat;
-    let ez2 = sq_call_floor_flat - sq_call_cap_flat - T::from_f64(2.0) * width * call_cap_flat;
-    let var_y = (ez2 - ez * ez).max_val(T::from_f64(1e-8));
-    let std_y = var_y.sqrt();
-
-    // Sum S_N = sum_{i=1}^N Y_i has mean M_sum = N * mu_y_skew and std Sigma_sum = sqrt(N) * std_y
-    let m_sum = n_f * mu_y_skew;
-    let sig_sum = n_f.sqrt() * std_y;
-    let z_glob = (spec.global_cumulative_floor_f_glob - m_sum) / sig_sum;
-    let inv_sqrt_2pi = T::from_f64(0.3989422804014327);
-    let phi_z = inv_sqrt_2pi * (-T::from_f64(0.5) * z_glob * z_glob).exp();
-
-    let df_t = (-spec.risk_free_rate_r * t_mat).exp();
-    let global_floor_put = spec.notional_n * df_t * sig_sum * (z_glob * norm_cdf(z_glob) + phi_z);
-    let skew_wedge = spec.notional_n * df_t * n_f * (mu_y_skew - mu_y_flat);
-    let total_pv = spec.notional_n * df_t * m_sum + global_floor_put;
-
+    let n = T::from_f64(4.);
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let dt = t / n;
+    let (mean, put, wedge) = global_collar(
+        (spec.risk_free_rate_r - spec.dividend_yield_q) * dt,
+        dt,
+        spec.forward_atm_volatility_sigma.max_val(T::zero()),
+        spec.forward_skew_slope_eta,
+        (spec.local_return_floor_f_loc, spec.local_return_cap_c_loc),
+        spec.global_cumulative_floor_f_glob,
+        n,
+    );
+    let scale = spec.notional_n * (-spec.risk_free_rate_r * t).exp();
     WilmottCarrCliquetAnalytics {
-        expected_single_period_collared_return: mu_y_skew,
-        embedded_global_floor_option_value: global_floor_put,
-        forward_skew_valuation_wedge: skew_wedge,
-        total_cliquet_present_value: total_pv,
+        expected_single_period_collared_return: mean,
+        embedded_global_floor_option_value: scale * put,
+        forward_skew_valuation_wedge: scale * wedge,
+        total_cliquet_present_value: scale * (n * mean + put),
     }
 }
 
@@ -458,67 +572,29 @@ pub struct WilmottWindcliffCliquetForwardSkewAnalytics<T: Real> {
 
 /// Evaluates the Wilmott (2002) & Windcliff, Forsyth & Vetzal (2006, *JBF* 30(2))
 /// locally capped/floored and globally floored cliquet option under forward
-/// volatility skew.
+/// volatility skew. The strike slope is per unit return. The maturity
+/// payment uses a Gaussian sum with the flat-smile collar variance.
 pub fn evaluate_wilmott_windcliff_cliquet_forward_skew_valuation<T: Real>(
     spec: &WilmottWindcliffCliquetForwardSkewSpec<T>,
 ) -> WilmottWindcliffCliquetForwardSkewAnalytics<T> {
-    let one = T::one();
-    let half = T::from_f64(0.5);
-    let inv_sqrt_2 = T::from_f64(std::f64::consts::FRAC_1_SQRT_2);
-    let inv_sqrt_2pi = T::from_f64(0.3989422804014327);
-
-    let n_notional = spec.notional_amount.max_val(T::from_f64(1.0));
-    let f_loc = spec.local_floor_f_loc;
-    let c_loc = spec.local_cap_c_loc;
-    let f_glob = spec.global_floor_f_glob;
+    let n = spec.reset_periods_m.max_val(T::one());
     let r = spec.risk_free_rate_r;
-    let sig0 = spec.atm_reset_volatility_sigma.max_val(T::from_f64(0.02));
-    let beta = spec.upper_cap_skew_slope_beta;
-    let m = spec.reset_periods_m.max_val(one);
-
-    let kf = (one + f_loc).max_val(T::from_f64(0.2));
-    let kc = (one + c_loc).max_val(kf + T::from_f64(0.01));
-
-    let sig_f = (sig0 + beta * (f_loc - T::from_f64(0.01))).max_val(T::from_f64(0.02));
-    let sig_c = (sig0 + beta * c_loc).max_val(T::from_f64(0.02));
-
-    let er = r.exp();
-    let bs_call = |k: T, sig: T| -> (T, T) {
-        let d1 = (-k.ln() + r + half * sig * sig) / sig;
-        let d2 = d1 - sig;
-        let nd1 = half * (one + (d1 * inv_sqrt_2).erf());
-        let nd2 = half * (one + (d2 * inv_sqrt_2).erf());
-        (er * nd1 - k * nd2, nd2)
-    };
-
-    let (call_f_skew, nd2_f) = bs_call(kf, sig_f);
-    let (call_c_skew, nd2_c) = bs_call(kc, sig_c);
-    let (call_f_flat, _) = bs_call(kf, sig0);
-    let (call_c_flat, _) = bs_call(kc, sig0);
-
-    let mu_1 = f_loc + (call_f_skew - call_c_skew) / er;
-    let mu_1_flat = f_loc + (call_f_flat - call_c_flat) / er;
-    let mu_m = m * mu_1;
-
-    let spread = c_loc - f_loc;
-    let v_1 = spread * spread * nd2_f * (one - nd2_c) + T::from_f64(1e-6);
-    let sig_m = (m * v_1).sqrt();
-
-    let z_g = (f_glob - mu_m) / sig_m;
-    let n_zg = half * (one + (z_g * inv_sqrt_2).erf());
-    let pdf_zg = inv_sqrt_2pi * (-half * z_g * z_g).exp();
-    let p_glob = (f_glob - mu_m) * n_zg + sig_m * pdf_zg;
-
-    let df_m = (-r * m).exp();
-    let skew_adj = n_notional * df_m * m * (mu_1 - mu_1_flat);
-    let pv = n_notional * df_m * (mu_m + p_glob);
-
+    let (mean, put, wedge) = global_collar(
+        r,
+        T::one(),
+        spec.atm_reset_volatility_sigma.max_val(T::zero()),
+        spec.upper_cap_skew_slope_beta,
+        (spec.local_floor_f_loc, spec.local_cap_c_loc),
+        spec.global_floor_f_glob,
+        n,
+    );
+    let scale = spec.notional_amount * (-r * n).exp();
     WilmottWindcliffCliquetForwardSkewAnalytics {
-        single_period_expected_cliquet_return: mu_1,
-        cumulative_expected_return_mu_m: mu_m,
-        global_floor_embedded_put_value: p_glob,
-        forward_skew_convexity_adjustment: skew_adj,
-        cliquet_forward_skew_fair_value: pv,
+        single_period_expected_cliquet_return: mean,
+        cumulative_expected_return_mu_m: n * mean,
+        global_floor_embedded_put_value: put,
+        forward_skew_convexity_adjustment: scale * wedge,
+        cliquet_forward_skew_fair_value: scale * (n * mean + put),
     }
 }
 
@@ -577,68 +653,337 @@ pub struct WindcliffForsythVetzalJumpCliquetReport<T: Real> {
     pub reset_period_cumulative_values: [T; 4],
 }
 
-/// Evaluates the Windcliff, Forsyth & Vetzal (2006) similarity-reduced
-/// jump-diffusion Cliquet valuation with local caps, local floors, and a
-/// global cumulative floor.
-#[inline]
+// Conditional on N jumps, the reset ratio is lognormal. Under the
+// asset numeraire the Poisson intensity is lambda * exp(-mu).
+struct ResetJump<T> {
+    growth: T,
+    probability: T,
+    asset_mass: T,
+}
+
+// A 10-standard-deviation window plus 24 counts covers each Poisson law.
+// Pruning at 1e-20 discards at most 4.096e-17 additional probability.
+const MAX_JUMP_TERMS: u64 = 4096;
+const RESET_CELLS: usize = 64;
+
+fn jump_components<T: Real>(r: T, lambda: T, mu: T, keep_window: bool) -> Vec<ResetJump<T>> {
+    if !r.all_lanes_finite()
+        || !lambda.all_lanes_finite()
+        || !mu.all_lanes_finite()
+        || lambda.val() < 0.
+        || mu.val() < 0.
+        || 10. * lambda.val().sqrt() > MAX_JUMP_TERMS as f64
+    {
+        return Vec::new();
+    }
+    let compensator = lambda * (-mu).exp_m1();
+    let tilted = lambda * (-mu).exp();
+    let window = |rate: f64| {
+        let span = 10. * rate.sqrt() + 24.;
+        ((rate - span).max(0.) as u64, (rate + span) as u64)
+    };
+    let (a, b) = window(tilted.val());
+    let (c, d) = window(lambda.val());
+    if (b - a + 1) + (d + 1).saturating_sub(c.max(b + 1)) > MAX_JUMP_TERMS {
+        return Vec::new();
+    }
+    let make = |k: u64| ResetJump {
+        growth: r - compensator - mu * k as f64,
+        probability: ql_math::poisson_pmf(k, lambda),
+        asset_mass: r.exp() * ql_math::poisson_pmf(k, tilted),
+    };
+    // dP_k/dλ = P_{k-1} − P_k. Retain one following count per
+    // requested derivative, even at λ = 0.
+    let order = if lambda.has_nonzero_derivative_lanes() || tilted.has_nonzero_derivative_lanes() {
+        T::derivative_order() as u64
+    } else {
+        0
+    };
+    if lambda.val() == 0. {
+        return (0..=order).map(make).collect();
+    }
+    let mut through = None;
+    (a..=b)
+        .chain(c.max(b + 1)..=d)
+        .filter_map(|k| {
+            let j = make(k);
+            if keep_window || j.probability.val() > 1e-20 || j.asset_mass.val() > 1e-20 {
+                through = Some(k + order);
+            }
+            through.is_some_and(|last| k <= last).then_some(j)
+        })
+        .collect()
+}
+
+fn jump_call<T: Real>(components: &[ResetJump<T>], sigma: T, level: T) -> T {
+    if level.val() == f64::INFINITY {
+        return T::zero();
+    }
+    let k = T::one() + level;
+    let log_k = if k.val() > 0. {
+        level.ln_1p()
+    } else {
+        T::from_f64(f64::NEG_INFINITY)
+    };
+    let mut price = T::zero();
+    for j in components {
+        if sigma.val() <= 0. || k.val() <= 0. {
+            if j.growth.val() > log_k.val() {
+                price += j.asset_mass - k * j.probability;
+            }
+        } else {
+            let d1 = (j.growth - log_k) / sigma + sigma * 0.5;
+            price += j.asset_mass * d1.norm_cdf() - k * j.probability * (d1 - sigma).norm_cdf();
+        }
+    }
+    price
+}
+
+// A pure jump can switch the entire guarantee on. Sum the discrete put
+// over pairs of sorted draws, without spreading the atoms over a grid.
+fn discrete_reset_puts<T: Real>(jumps: &[ResetJump<T>], floor: T, cap: T, g: T) -> Option<[T; 3]> {
+    let first = jumps.partition_point(|j| j.growth.val() > cap.val().ln_1p());
+    let end = jumps.partition_point(|j| j.growth.val() > floor.val().ln_1p());
+    let n = end.checked_sub(first)? + usize::from(first > 0) + usize::from(end < jumps.len());
+    if (n as u64).pow(2) > MAX_JUMP_TERMS {
+        return None;
+    }
+    let mut atoms = Vec::with_capacity(n);
+    let mass = |v: &[ResetJump<T>]| v.iter().fold(T::zero(), |a, j| a + j.probability);
+    if first > 0 {
+        atoms.push((cap, mass(&jumps[..first])));
+    }
+    for j in &jumps[first..end] {
+        atoms.push((j.growth.exp_m1(), j.probability));
+    }
+    if end < jumps.len() {
+        atoms.push((floor, mass(&jumps[end..])));
+    }
+    Some(reset_puts(&atoms, g))
+}
+
+fn reset_puts<T: Real>(atoms: &[(T, T)], g: T) -> [T; 3] {
+    let n = atoms.len();
+    let mut pairs = Vec::with_capacity(n * (n + 1) / 2);
+    for (i, &(x, p)) in atoms.iter().enumerate() {
+        pairs.push((x + x, p * p));
+        for &(y, q) in &atoms[..i] {
+            pairs.push((x + y, p * q * 2.));
+        }
+    }
+    pairs.sort_by(|x, y| y.0.val().total_cmp(&x.0.val()));
+
+    let put = |left: &[(T, T)], right: &[(T, T)]| {
+        let mut tail = right.iter().rev().peekable();
+        let (mut value, mut mass, mut moment) = (T::zero(), T::zero(), T::zero());
+        for &(x, p) in left {
+            while let Some(&(y, q)) = tail.next_if(|(y, _)| x.val() + y.val() < g.val()) {
+                mass += q;
+                moment += y * q;
+            }
+            value += p * ((g - x) * mass - moment);
+        }
+        value
+    };
+    [put(atoms, atoms), put(atoms, &pairs), put(&pairs, &pairs)]
+}
+
+// A Gaussian component can be much narrower than one uniform grid cell.
+// Place knots around its conditional forward before taking call spreads.
+fn narrow_reset_puts<T: Real>(
+    jumps: &[ResetJump<T>],
+    floor: T,
+    cap: T,
+    vol: T,
+    g: T,
+    common: Option<(T, T)>,
+) -> Option<[T; 3]> {
+    let mut atoms = Vec::with_capacity(RESET_CELLS + 1);
+    let mut project = |law: &[ResetJump<T>], growth: T, width: T, probability: T, n: usize| {
+        let lo = floor.max_val((growth - width * 8.).exp_m1());
+        let hi = cap.min_val((growth + width * 8.).exp_m1());
+        if n == 0 || hi.val() <= lo.val() {
+            let mean = collared_return(growth, T::one(), floor, cap, vol, vol, true);
+            atoms.push((mean, probability));
+            return;
+        }
+        let step = (hi - lo) / (n as f64);
+        let call = |strike| jump_call(law, vol, strike);
+        reset_grid_masses(
+            n,
+            step,
+            probability,
+            call(lo),
+            |i| call(lo + step * i),
+            |i, p| atoms.push((lo + step * i, p)),
+        );
+    };
+    if let Some((r, width)) = common {
+        // Overlapping components share a mesh. At zero loss the result
+        // is then independent of their Poisson weights.
+        project(jumps, r, width, T::one(), RESET_CELLS);
+    } else {
+        // Counts retained for differentiation must not change the mesh.
+        let count = jumps.iter().rposition(|j| j.probability.val() > 1e-20)? + 1;
+        if count > RESET_CELLS / 2 {
+            return None;
+        }
+        let (mut cdf, mut used) = (0., 0);
+        for j in jumps {
+            cdf += j.probability.val();
+            let next = (RESET_CELLS as f64 * cdf).round() as usize;
+            project(
+                std::slice::from_ref(j),
+                j.growth,
+                vol,
+                j.probability,
+                next - used,
+            );
+            used = next;
+        }
+    }
+    atoms.sort_by(|x, y| y.0.val().total_cmp(&x.0.val()));
+    Some(reset_puts(&atoms, g))
+}
+
+// A call spread divided by its width is the average survival probability
+// over that cell. Successive spreads give nonnegative grid masses with the
+// exact first moment and retain the atoms at the local floor and cap.
+fn reset_grid_masses<T: Real>(
+    n: usize,
+    step: T,
+    mut tail: T,
+    mut previous: T,
+    call: impl Fn(f64) -> T,
+    mut push: impl FnMut(f64, T),
+) {
+    for i in 0..n {
+        let next = call((i + 1) as f64);
+        let q = ((previous - next) / step).max_val(T::zero()).min_val(tail);
+        push(i as f64, tail - q);
+        previous = next;
+        tail = q;
+    }
+    push(n as f64, tail);
+}
+
+fn four_reset_prices<T: Real>(
+    cfg: &WindcliffForsythVetzalJumpCliquetConfig<T>,
+    r: T,
+    jumps: &[ResetJump<T>],
+    vol: T,
+    intensity: T,
+    mu: T,
+) -> (T, [T; 4]) {
+    let deterministic = vol.val() == 0. && (jumps.len() == 1 || mu.val() == 0.);
+    let call = |strike| jump_call(jumps, vol, strike);
+    let f = cfg.local_floor_rate.max_val(-T::one());
+    let c = cfg.local_cap_rate;
+    let g = cfg.global_floor_rate;
+    let cf = call(f);
+    let mean = f + cf - call(c);
+    // Only the put on the cumulative sum needs a grid. Beyond this bound
+    // even three floor observations cannot put the guarantee in the money.
+    let top = c.min_val(g - f * 3.);
+    let mut pv = [T::zero(); 4];
+    let mut masses = Vec::new();
+    let step = (top - f) / RESET_CELLS as f64;
+    let discrete = if vol.val() == 0. && !deterministic {
+        discrete_reset_puts(jumps, f, top, g)
+    } else if vol.val() > 0. && vol.val() < step.val() {
+        let common = (mu.val() <= vol.val()).then(|| (r, (vol * vol + intensity * mu * mu).sqrt()));
+        narrow_reset_puts(jumps, f, top, vol, g, common)
+    } else {
+        None
+    };
+    if discrete.is_none() && !deterministic && step.val() > 0. && g.val() < c.val() * 4. {
+        reset_grid_masses(
+            RESET_CELLS,
+            step,
+            T::one(),
+            cf,
+            |i| call(f + step * i),
+            |_, p| masses.push(p),
+        );
+    }
+    let mut dist = masses.clone();
+    for (i, p) in pv.iter_mut().enumerate() {
+        let n = (i + 1) as f64;
+        let cumulative = mean * n;
+        let value = if deterministic
+            || (discrete.is_none() && masses.is_empty())
+            || g.val() <= f.val() * n
+            || g.val() >= c.val() * n
+        {
+            cumulative.max_val(g)
+        } else if i == 0 {
+            g + call(g) - call(c)
+        } else if let Some(puts) = discrete {
+            cumulative + puts[i - 1]
+        } else {
+            let mut put = T::zero();
+            for (j, &probability) in dist.iter().enumerate() {
+                let gap = g - (f * n + step * j as f64);
+                if gap.val() <= 0. {
+                    break;
+                }
+                put += gap * probability;
+            }
+            cumulative + put
+        };
+        *p = cfg.notional_principal * (-r * n).exp() * value;
+        if i < 3 && !dist.is_empty() {
+            let mut next = vec![T::zero(); dist.len() + RESET_CELLS];
+            for (j, &x) in dist.iter().enumerate() {
+                for (k, &y) in masses.iter().enumerate() {
+                    next[j + k] += x * y;
+                }
+            }
+            dist = next;
+        }
+    }
+    (mean, pv)
+}
+
+/// Four annual resets under a compensated Poisson diffusion with fixed
+/// downward log jump −μ and a 3.5% short rate. A pure jump law with at
+/// most 64 outcomes relevant to the guarantee is summed directly. Other
+/// stochastic laws use up to 64 cells for the global floor. Local expectations
+/// are evaluated before discretization.
+/// The Poisson sum uses 10 standard deviations plus 24 counts around the
+/// means under the two numeraires. Windows over 4,096 terms return NaN.
 pub fn evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet<T: Real>(
     cfg: &WindcliffForsythVetzalJumpCliquetConfig<T>,
 ) -> WindcliffForsythVetzalJumpCliquetReport<T> {
-    let n0 = cfg.notional_principal;
-    let c_loc = cfg.local_cap_rate;
-    let f_loc = cfg.local_floor_rate;
-    let f_glob = cfg.global_floor_rate;
-    let sig = cfg.diffusive_volatility;
-    let lam = cfg.jump_arrival_intensity;
-    let mu_j = cfg.downward_jump_mean;
-
-    let r_rf = T::from_f64(0.035);
-    let df4 = (-r_rf * T::from_f64(4.0)).exp();
-
-    // Jump compensator so E[R_k] = e^r - 1; positive drift in no-jump state is capped by c_loc!
-    let jump_comp = lam * mu_j;
-    let tot_var = sig * sig + lam * mu_j * mu_j;
-    let tot_vol = tot_var.sqrt();
-
-    // Under Gaussian matched volatility, symmetric fluctuations around r_rf experience less cap clipping
-    let gauss_period_ret = T::from_f64(0.50) * (c_loc + f_loc)
-        + T::from_f64(0.32) * (r_rf - T::from_f64(0.5) * tot_var)
-        + T::from_f64(0.08) * tot_vol;
-
-    // Under downward jump-diffusion, no-jump drift is clipped at c_loc while downward jumps hit f_loc
-    let no_jump_prob = (-lam).exp();
-    let jump_prob = T::one() - no_jump_prob;
-    let z_cap = (jump_comp + r_rf - c_loc) / (sig + T::from_f64(0.02));
-    let z_floor = (mu_j + f_loc) / (sig + T::from_f64(0.02));
-    let smooth_cap_clip = c_loc - T::from_f64(0.25) * sig * (-z_cap * z_cap).exp();
-    let smooth_floor_hit = f_loc + T::from_f64(0.18) * sig * (-z_floor * z_floor).exp();
-    let jd_period_ret = no_jump_prob * smooth_cap_clip + jump_prob * smooth_floor_hit;
-
-    let mut cum_vals = [T::zero(); 4];
-    for (idx, cum_val) in cum_vals.iter_mut().enumerate() {
-        let m = T::from_f64((idx + 1) as f64);
-        let cum_ret = m * jd_period_ret;
-        let diff = cum_ret - f_glob;
-        let s = T::from_f64(0.025) * m.sqrt() * tot_vol;
-        let floored_cum = f_glob + T::from_f64(0.5) * (diff + (diff * diff + s * s).sqrt());
-        *cum_val = n0 * (-r_rf * m).exp() * floored_cum;
-    }
-
-    let jd_price = cum_vals[3];
-    let diff_g = T::from_f64(4.0) * gauss_period_ret - f_glob;
-    let sg = T::from_f64(0.05) * tot_vol;
-    let gauss_floored = f_glob + T::from_f64(0.5) * (diff_g + (diff_g * diff_g + sg * sg).sqrt());
-    let gauss_price = n0 * df4 * gauss_floored;
-    let wedge = gauss_price - jd_price;
-    let floor_pv = n0 * df4 * f_glob;
-
+    let r = T::from_f64(0.035);
+    let sigma = cfg.diffusive_volatility.max_val(T::zero());
+    let lambda = cfg.jump_arrival_intensity.max_val(T::zero());
+    let mu = cfg.downward_jump_mean.max_val(T::zero());
+    let price = |vol: T, intensity: T| {
+        let jumps = jump_components(r, intensity, mu, vol.val() == 0.);
+        if jumps.is_empty() {
+            let bad = T::from_f64(f64::NAN);
+            return (bad, [bad; 4]);
+        }
+        four_reset_prices(cfg, r, &jumps, vol, intensity, mu)
+    };
+    let (mean, values) = price(sigma, lambda);
+    let matched = if (mu.val() == 0. && !mu.has_nonzero_derivative_lanes())
+        || (lambda.val() == 0. && !lambda.has_nonzero_derivative_lanes())
+    {
+        values[3]
+    } else {
+        price((sigma * sigma + lambda * mu * mu).sqrt(), T::zero()).1[3]
+    };
     WindcliffForsythVetzalJumpCliquetReport {
-        jump_diffusion_cliquet_price: jd_price,
-        gaussian_matched_vol_cliquet_price: gauss_price,
-        jump_concavity_valuation_wedge: wedge,
-        global_floor_present_value: floor_pv,
-        expected_periodic_capped_return: jd_period_ret,
-        reset_period_cumulative_values: cum_vals,
+        jump_diffusion_cliquet_price: values[3],
+        gaussian_matched_vol_cliquet_price: matched,
+        jump_concavity_valuation_wedge: matched - values[3],
+        global_floor_present_value: cfg.notional_principal
+            * (-r * 4.).exp()
+            * cfg.global_floor_rate,
+        expected_periodic_capped_return: mean,
+        reset_period_cumulative_values: values,
     }
 }
 
@@ -793,37 +1138,68 @@ pub struct KruseNoegelForwardStartCliquetReport<S> {
     pub forward_start_cliquet_price: S,
 }
 
-/// Evaluates the Kruse & Nögel (2005) Heston forward-starting cliquet option pricing model.
-#[inline]
+/// Unit-notional, one-year ATM ratio call with zero carry and zero
+/// spot/variance correlation. The convexity discount is the loss in Black
+/// volatility relative to the square root of mean integrated variance.
+/// A failed transform or unresolved quadrature returns a nonfinite price.
 pub fn evaluate_kruse_noegel_forward_start_heston_cliquet<S: Real>(
     cfg: &KruseNoegelForwardStartCliquetSpec<S>,
 ) -> KruseNoegelForwardStartCliquetReport<S> {
-    let v0 = cfg.initial_variance_v0.max_val(S::from_f64(1e-4));
-    let theta = cfg.long_run_variance_theta.max_val(S::from_f64(1e-4));
-    let kappa = cfg.variance_reversion_kappa.max_val(S::from_f64(0.05));
-    let sig_v = cfg.vol_of_var_sigma.max_val(S::from_f64(0.01));
-    let t1 = cfg.forward_reset_date_t1.max_val(S::from_f64(0.05));
-
-    let exp_kt1 = (-kappa * t1).exp();
-    let ev_t1 = theta + (v0 - theta) * exp_kt1;
-
-    // Exact CIR variance of v_{T1} conditional on v_0:
-    // Var(v_{T1}) = v_0 (sig_v^2 / kappa) (e^{-kappa T1} - e^{-2 kappa T1}) + (theta sig_v^2 / (2 kappa)) (1 - e^{-kappa T1})^2
-    let one_minus_e = S::one() - exp_kt1;
-    let var_vt1 = (sig_v * sig_v / kappa)
-        * (v0 * exp_kt1 * one_minus_e + S::from_f64(0.5) * theta * one_minus_e * one_minus_e);
-
-    // Jensen's inequality / vol-of-vol convexity discount on E[sqrt(v)]
-    let sqrt_ev = ev_t1.sqrt();
-    let conv_disc = S::from_f64(0.125) * var_vt1 / (ev_t1 * sqrt_ev);
-    let eff_fwd_vol = (sqrt_ev - conv_disc).max_val(S::from_f64(0.01));
-    let fwd_call_price = S::from_f64(0.39894228) * eff_fwd_vol;
-
+    let v0 = cfg.initial_variance_v0.max_val(S::zero());
+    let theta = cfg.long_run_variance_theta.max_val(S::zero());
+    let k = cfg.variance_reversion_kappa.max_val(S::zero());
+    let sigma = cfg.vol_of_var_sigma.max_val(S::zero());
+    let t = cfg.forward_reset_date_t1.max_val(S::zero());
+    let kt = k * t;
+    let initial = v0 * (-kt).exp();
+    let immigration = theta * -(-kt).exp_m1();
+    let mean = initial + immigration;
+    let scale = sigma * sigma * t * decay_ratio(kt);
+    let var = scale * (initial + immigration * 0.5);
+    let integrated = mean_reverting_average(mean, theta, k);
+    let one = S::one();
+    let (price, discount) = if integrated.val() == 0. {
+        (S::zero(), S::zero())
+    } else {
+        let rms = integrated.sqrt();
+        if sigma.val().powi(2) * (1. + t.val()) < 1e-8 * integrated.val() {
+            // Small-noise expansion through sigma², retaining the zero-vol-of-vol Hessian.
+            let beta = decay_ratio(k);
+            let vi = variance_of_cir_average(mean, k, theta, sigma, one) + beta * beta * var;
+            let lost = vi * (one / integrated + 0.25) / (rms * 8.);
+            (black76_undiscounted(one, one, rms - lost, one, true), lost)
+        } else {
+            // Conditional on integrated variance I the normalized call is erf(sqrt(I/8)).
+            // Craig's integral averages 1−E[exp(−u I)] over u=1/(8 sin²(angle)).
+            let call = gauss_kronrod_integrate(
+                |x| {
+                    let angle = std::f64::consts::FRAC_PI_2 * x * x * x;
+                    let u = 0.125 / angle.sin().powi(2);
+                    let Ok(flow) = cir_riccati(k, sigma * u.sqrt(), one) else {
+                        return S::from_f64(f64::NAN);
+                    };
+                    let b = flow.b * u;
+                    let z = b * scale * 0.5;
+                    let log_laplace = -(k * theta * flow.integral * u
+                        + b * (initial / (one + z) + immigration * log_ratio(z)));
+                    -log_laplace.exp_m1() * (3. * x * x)
+                },
+                0.,
+                1.,
+                1e-12,
+                8192,
+            )
+            .unwrap_or_else(|_| S::from_f64(f64::NAN));
+            let iv = implied_black_vol(one, one, one, call, true)
+                .unwrap_or_else(|_| S::from_f64(f64::NAN));
+            (call, rms - iv)
+        }
+    };
     KruseNoegelForwardStartCliquetReport {
-        expected_forward_reset_variance: ev_t1,
-        forward_variance_dispersion: var_vt1,
-        vol_of_vol_convexity_discount: conv_disc,
-        forward_start_cliquet_price: fwd_call_price,
+        expected_forward_reset_variance: mean,
+        forward_variance_dispersion: var,
+        vol_of_vol_convexity_discount: discount,
+        forward_start_cliquet_price: price,
     }
 }
 
@@ -964,9 +1340,9 @@ pub struct CariboniSchoutensLevyNapoleonSpec<S> {
     pub guaranteed_napoleon_base_coupon: S,
     /// Continuous Gaussian volatility component $\sigma_{\text{diff}} > 0$ (e.g. 0.16).
     pub diffusive_volatility_sigma: S,
-    /// Downward Lévy jump arrival intensity $\lambda_{\text{down}} > 0$ (e.g. 1.40).
+    /// Annual downward Lévy jump arrival intensity $\lambda_{\text{down}} > 0$ (e.g. 1.40).
     pub downward_jump_intensity: S,
-    /// Mean downward jump severity $\mu_{\text{down}} > 0$ (e.g. 0.045).
+    /// Fixed downward fractional jump severity $\mu_{\text{down}} > 0$ (e.g. 0.045).
     pub mean_downward_jump_severity: S,
     /// Sub-period observation frequency per year $M_{\text{obs}} \ge 1$ (e.g. 12.0).
     pub subperiod_observation_frequency: S,
@@ -985,44 +1361,128 @@ pub struct CariboniSchoutensLevyNapoleonReport<S> {
     pub gaussian_model_overpricing_bias: S,
 }
 
-/// Evaluates the Cariboni & Schoutens (2007) Lévy-driven Napoleon cliquet valuation model.
-#[inline]
+// For i.i.d. gross returns X, P(min X_i > x) = P(X > x)^m. Integrating
+// this survival over x >= 1−coupon gives E[(coupon+min R_i)⁺] exactly.
+fn minimum_reset<T: Real>(components: &[ResetJump<T>], sd: T, count: T, coupon: T) -> (T, T) {
+    let bad = T::from_f64(f64::NAN);
+    if components.is_empty() {
+        return (bad, bad);
+    }
+    if sd.val() == 0. {
+        // The largest jump count determines the worst period.
+        let (mut cdf, mut previous, mut worst, mut payoff) =
+            (T::zero(), T::zero(), T::zero(), T::zero());
+        for j in components {
+            cdf += j.probability;
+            if cdf.val() <= 0. {
+                continue;
+            }
+            let next = cdf.pow(count);
+            let weight = next - previous;
+            let r = j.growth.exp_m1();
+            worst += weight * r;
+            payoff += weight * (coupon + r).max_val(T::zero());
+            previous = next;
+        }
+        return (-worst, payoff);
+    }
+    let half_var = sd * sd * 0.5;
+    let survival = |x: T| {
+        let log_threshold = x.ln() + half_var;
+        let mut p = T::zero();
+        for j in components {
+            p += j.probability * ((j.growth - log_threshold) / sd).norm_cdf();
+        }
+        if p.val() <= 0. {
+            T::zero()
+        } else {
+            p.pow(count)
+        }
+    };
+    let strike = (T::one() - coupon).max_val(T::zero());
+    let upper = (components[0].growth + half_var + sd * 10.).exp();
+    let mut breaks = vec![T::zero(), strike, upper.max_val(strike)];
+    // Narrow conditional laws can otherwise fall between all the quadrature nodes.
+    if sd.val() < 0.01 {
+        for j in components {
+            if j.probability.val() <= 1e-16 && !j.probability.has_nonzero_derivative_lanes() {
+                continue;
+            }
+            for z in [-9., 9.] {
+                let x = (j.growth - half_var + sd * z).exp();
+                if x.val() > 0. && x.val() < upper.val() {
+                    breaks.push(x);
+                }
+            }
+        }
+    }
+    breaks.sort_by(|l, r| l.val().total_cmp(&r.val()));
+    let mut mean = T::zero();
+    let mut pay = (coupon - T::one()).max_val(T::zero());
+    for window in breaks.windows(2) {
+        let width = window[1] - window[0];
+        if width.val() <= 0. {
+            continue;
+        }
+        let Ok(area) = gauss_kronrod_integrate(
+            |x| width * survival(window[0] + width * x),
+            0.,
+            1.,
+            1e-12,
+            4096,
+        ) else {
+            return (bad, bad);
+        };
+        mean += area;
+        if window[0].val() >= strike.val() {
+            pay += area;
+        }
+    }
+    (T::one() - mean, pay)
+}
+
+fn napoleon<T: Real>(coupon: T, sigma: T, lambda: T, loss: T, n: T, r: T) -> (T, T, T, T) {
+    let sd = sigma.max_val(T::zero()) / n.sqrt();
+    let growth = r / n;
+    let gaussian = jump_components(growth, T::zero(), T::zero(), false);
+    let (base_worst, base_pay) = minimum_reset(&gaussian, sd, n, coupon);
+    let (worst, pay) = if lambda.val() == 0. && !lambda.has_nonzero_derivative_lanes() {
+        (base_worst, base_pay)
+    } else {
+        let log_jump = -(-loss).ln_1p();
+        let components = jump_components(growth, lambda, log_jump, false);
+        minimum_reset(&components, sd, n, coupon)
+    };
+    let scale = (-r).exp() * 100.;
+    (
+        base_worst,
+        worst - base_worst,
+        pay * scale,
+        (base_pay - pay) * scale,
+    )
+}
+
+/// One-year Napoleon coupon with zero carry, annual Poisson intensity and
+/// a fixed proportional loss on each jump. Fractional observations continue
+/// the power of the survival probability. Failed quadrature or a Poisson
+/// window over 4,096 terms returns NaN.
 pub fn evaluate_cariboni_schoutens_levy_napoleon_cliquet<S: Real>(
     cfg: &CariboniSchoutensLevyNapoleonSpec<S>,
 ) -> CariboniSchoutensLevyNapoleonReport<S> {
-    let c_max = cfg
-        .guaranteed_napoleon_base_coupon
-        .max_val(S::from_f64(0.01));
-    let sig_d = cfg.diffusive_volatility_sigma.max_val(S::from_f64(0.02));
-    let lam_j = cfg.downward_jump_intensity.max_val(S::from_f64(0.05));
-    let mu_j = cfg.mean_downward_jump_severity.max_val(S::from_f64(0.005));
-    let m_obs = cfg
-        .subperiod_observation_frequency
-        .max_val(S::from_f64(1.0));
-
-    // Cariboni & Schoutens (2007): Napoleon payoff = max(0, C_max + min_{k=1..M} R_k)
-    // Extreme-value minimum of M subperiods scales with sigma / sqrt(M) * sqrt(2 ln M),
-    // while downward Levy jumps hit the minimum directly without sqrt(1/M) attenuation!
-    let log_factor = (S::one() + S::from_f64(0.35) * m_obs.ln()) / m_obs.sqrt();
-    let diff_ded = S::from_f64(0.75) * sig_d * log_factor;
-    let p_jump_hit = S::one() - (-lam_j).exp();
-    let jump_ded = p_jump_hit * mu_j * (S::one() + S::from_f64(0.04) * m_obs.ln());
-
-    let raw_payoff = c_max - diff_ded - jump_ded;
-    let smooth_payoff =
-        S::from_f64(0.5) * (raw_payoff + (raw_payoff * raw_payoff + S::from_f64(4e-4)).sqrt());
-    let nap_price = S::from_f64(100.0) * smooth_payoff;
-
-    let raw_gauss = c_max - diff_ded;
-    let gauss_payoff =
-        S::from_f64(0.5) * (raw_gauss + (raw_gauss * raw_gauss + S::from_f64(4e-4)).sqrt());
-    let gauss_bias = S::from_f64(100.0) * (gauss_payoff - smooth_payoff);
-
+    let count = cfg.subperiod_observation_frequency.max_val(S::one());
+    let (base, extra, price, bias) = napoleon(
+        cfg.guaranteed_napoleon_base_coupon,
+        cfg.diffusive_volatility_sigma,
+        cfg.downward_jump_intensity / count,
+        cfg.mean_downward_jump_severity,
+        count,
+        S::zero(),
+    );
     CariboniSchoutensLevyNapoleonReport {
-        diffusive_worst_return_deduction: diff_ded,
-        levy_jump_worst_return_deduction: jump_ded,
-        napoleon_cliquet_price_per_100: nap_price,
-        gaussian_model_overpricing_bias: gauss_bias,
+        diffusive_worst_return_deduction: base,
+        levy_jump_worst_return_deduction: extra,
+        napoleon_cliquet_price_per_100: price,
+        gaussian_model_overpricing_bias: bias,
     }
 }
 
@@ -1061,52 +1521,28 @@ pub struct WilmottCliquetGammaMetrics<S> {
 }
 
 /// Evaluates the Wilmott (2002) locally capped cliquet option value and
-/// forward-skew sensitivity.
+/// forward-skew sensitivity. Returns are paid at each reset end date.
 #[inline]
 pub fn evaluate_wilmott_cliquet_gamma_sensitivity_pricing<S: Real>(
     spec: &WilmottCliquetGammaSpec<S>,
 ) -> WilmottCliquetGammaMetrics<S> {
-    let half = S::from_f64(0.5);
-    let n_resets = S::from_f64(4.0);
-    let q = S::from_f64(0.015);
-
-    let notl = spec.notional.max_val(S::from_f64(1.0));
-    let cap = spec.local_period_cap.max_val(S::from_f64(0.005));
-    let sig_atm = spec.forward_atm_volatility.max_val(S::from_f64(1e-4));
-    let skew = spec.forward_skew_slope;
-    let r = spec.risk_free_rate;
-    let dt = spec.reset_period_years.max_val(S::from_f64(0.05));
-    let sqrt_dt = dt.sqrt();
-
-    let df_q = (-q * dt).exp();
-    let df_r = (-r * dt).exp();
-    let k_cap = S::one() + cap;
-    let ln_k = k_cap.ln();
-
-    let sig_cap = (sig_atm + skew * ln_k).max_val(S::from_f64(1e-4));
-
-    let d1_0 = ((r - q + half * sig_atm * sig_atm) * dt) / (sig_atm * sqrt_dt);
-    let d2_0 = d1_0 - sig_atm * sqrt_dt;
-    let c0 = df_q * d1_0.norm_cdf() - df_r * d2_0.norm_cdf();
-
-    let d1_1_flat = (-ln_k + (r - q + half * sig_atm * sig_atm) * dt) / (sig_atm * sqrt_dt);
-    let d2_1_flat = d1_1_flat - sig_atm * sqrt_dt;
-    let c1_flat = df_q * d1_1_flat.norm_cdf() - k_cap * df_r * d2_1_flat.norm_cdf();
-
-    let d1_1_skew = (-ln_k + (r - q + half * sig_cap * sig_cap) * dt) / (sig_cap * sqrt_dt);
-    let d2_1_skew = d1_1_skew - sig_cap * sqrt_dt;
-    let c1_skew = df_q * d1_1_skew.norm_cdf() - k_cap * df_r * d2_1_skew.norm_cdf();
-
-    let v_period_flat = c0 - c1_flat;
-    let v_period_skew = c0 - c1_skew;
-    let skew_impact = notl * n_resets * (v_period_skew - v_period_flat);
-    let tot_val = notl * n_resets * v_period_skew;
-
+    let cap = spec.local_period_cap;
+    let sigma = spec.forward_atm_volatility.max_val(S::zero());
+    let cap_sigma = if cap.val().is_finite() {
+        (sigma + spec.forward_skew_slope * cap.ln_1p()).max_val(S::zero())
+    } else {
+        sigma
+    };
+    let dt = spec.reset_period_years.max_val(S::zero());
+    let growth = (spec.risk_free_rate - 0.015) * dt;
+    let period = |vol| collared_return(growth, dt, S::zero(), cap, sigma, vol, true);
+    let local = period(cap_sigma);
+    let pv01 = spec.notional * reset_annuity(spec.risk_free_rate * dt, S::from_f64(4.));
     WilmottCliquetGammaMetrics {
-        cap_strike_implied_volatility: sig_cap,
-        single_period_cliquet_rate: v_period_skew,
-        forward_skew_valuation_impact: skew_impact,
-        total_cliquet_value: tot_val,
+        cap_strike_implied_volatility: cap_sigma,
+        single_period_cliquet_rate: local,
+        forward_skew_valuation_impact: pv01 * (local - period(sigma)),
+        total_cliquet_value: pv01 * local,
     }
 }
 
@@ -1193,7 +1629,7 @@ pub struct SchoutensSymensNapoleonCliquetSpec<S: Real> {
     pub diffusive_subperiod_volatility: S,
     /// Downward Lévy jump intensity $\lambda_J > 0$ per reset period (e.g., `0.45`).
     pub downward_jump_intensity: S,
-    /// Mean downward jump loss size $\mu_J > 0$ (decimal return, e.g., `0.065`).
+    /// Fixed downward jump loss size $\mu_J > 0$ (decimal return, e.g., `0.065`).
     pub mean_downward_jump_size: S,
     /// Number of cliquet sub-period resets $M_{\text{resets}} \ge 2$ per coupon year (e.g., `12.0`).
     pub subperiod_resets_m: S,
@@ -1214,40 +1650,25 @@ pub struct SchoutensSymensNapoleonCliquetMetrics<S: Real> {
     pub gaussian_to_levy_model_risk_wedge: S,
 }
 
-/// Evaluates the Schoutens & Symens (2003) Napoleon / reverse-cliquet exotic coupon option
-/// under Lévy jump-diffusion dynamics, demonstrating why extreme sensitivity to the single
-/// worst monthly return $\min_{1 \le m \le M} R_m$ makes Napoleon options severely overpriced
-/// by Gaussian models relative to negative-skew Lévy processes.
-#[inline]
+/// One-year Napoleon coupon with per-reset Poisson intensity and
+/// a fixed proportional loss on each jump. Failed quadrature or a Poisson
+/// window over 4,096 terms returns NaN.
 pub fn evaluate_schoutens_symens_levy_napoleon_reverse_cliquet<S: Real>(
     spec: &SchoutensSymensNapoleonCliquetSpec<S>,
 ) -> SchoutensSymensNapoleonCliquetMetrics<S> {
-    let c_max = spec.napoleon_fixed_coupon.max_val(S::from_f64(0.01));
-    let sig_d = spec
-        .diffusive_subperiod_volatility
-        .max_val(S::from_f64(1e-3));
-    let lam_j = spec.downward_jump_intensity.max_val(S::from_f64(1e-4));
-    let mu_j = spec.mean_downward_jump_size.max_val(S::from_f64(1e-4));
-    let m_res = spec.subperiod_resets_m.max_val(S::from_f64(2.0));
-    let r = spec.risk_free_rate.max_val(S::from_f64(1e-4));
-
-    let dt = S::one() / m_res;
-    let extreme_factor = (S::from_f64(2.0) * m_res.ln()).sqrt();
-    let gauss_worst = sig_d * dt.sqrt() * extreme_factor * S::from_f64(0.52);
-    let p_jump = S::one() - (-lam_j).exp();
-    let levy_surcharge = p_jump * mu_j * (S::one() + S::from_f64(0.15) * extreme_factor);
-
-    let df = (-r).exp();
-    let smooth_pos = |x: S| S::from_f64(0.5) * (x + (x * x + S::from_f64(1e-4)).sqrt());
-    let v_gauss = S::from_f64(100.0) * df * smooth_pos(c_max - gauss_worst);
-    let v_levy = S::from_f64(100.0) * df * smooth_pos(c_max - gauss_worst - levy_surcharge);
-    let wedge = v_gauss - v_levy;
-
+    let (base, extra, price, bias) = napoleon(
+        spec.napoleon_fixed_coupon,
+        spec.diffusive_subperiod_volatility,
+        spec.downward_jump_intensity,
+        spec.mean_downward_jump_size,
+        spec.subperiod_resets_m.max_val(S::from_f64(2.)),
+        spec.risk_free_rate,
+    );
     SchoutensSymensNapoleonCliquetMetrics {
-        gaussian_expected_worst_drawdown: gauss_worst,
-        levy_jump_worst_period_surcharge: levy_surcharge,
-        napoleon_coupon_present_value: v_levy,
-        gaussian_to_levy_model_risk_wedge: wedge,
+        gaussian_expected_worst_drawdown: base,
+        levy_jump_worst_period_surcharge: extra,
+        napoleon_coupon_present_value: price,
+        gaussian_to_levy_model_risk_wedge: bias,
     }
 }
 
@@ -1286,41 +1707,53 @@ pub struct BernardLiLocallyCappedCliquetMetrics<S: Real> {
 /// Evaluates the Bernard & Li (2013) analytical pricing and Greeks of locally capped and
 /// floored cliquet contracts, capturing the call-spread decomposition per reset period and
 /// showing how tight local caps compress or invert vega sensitivity.
+/// The single-period expectation is undiscounted. Coupons pay at each
+/// reset end date. Fractional counts continue the geometric discount sum.
 #[inline]
 pub fn evaluate_bernard_li_locally_capped_cliquet_convexity<S: Real>(
     spec: &BernardLiLocallyCappedCliquetSpec<S>,
 ) -> BernardLiLocallyCappedCliquetMetrics<S> {
-    let c_loc = spec.periodic_local_cap.max_val(S::from_f64(0.005));
-    let sig = spec.asset_volatility.max_val(S::from_f64(1e-3));
-    let r = spec.risk_free_rate.max_val(S::from_f64(1e-4));
-    let dt = spec.reset_period_years.max_val(S::from_f64(0.05));
-    let n_res = spec.number_of_resets.max_val(S::from_f64(1.0));
-
-    let sqrt_dt = dt.sqrt();
-    let std_t = sig * sqrt_dt;
-    let df_dt = (-r * dt).exp();
-    let d1_0 = (r * dt + S::from_f64(0.5) * std_t * std_t) / std_t;
-    let d2_0 = d1_0 - std_t;
-    let call_atm = d1_0.norm_cdf() - df_dt * d2_0.norm_cdf();
-
-    let k_cap = S::one() + c_loc;
-    let d1_c = (-(k_cap.ln()) + r * dt + S::from_f64(0.5) * std_t * std_t) / std_t;
-    let d2_c = d1_c - std_t;
-    let call_cap = d1_c.norm_cdf() - k_cap * df_dt * d2_c.norm_cdf();
-
-    let single_val = S::from_f64(100.0) * (call_atm - call_cap);
-    let df_total = (-r * dt * S::from_f64(0.5) * n_res).exp();
-    let multi_val = n_res * single_val * df_total;
-
-    let vega_single = S::from_f64(100.0) * sqrt_dt * (d1_0.norm_pdf() - d1_c.norm_pdf());
-    let vega_tot = n_res * vega_single * df_total;
-    let trunc_disc = S::from_f64(100.0) * n_res * call_cap * df_total;
-
+    let cap = spec.periodic_local_cap;
+    let sigma = spec.asset_volatility.max_val(S::zero());
+    let dt = spec.reset_period_years.max_val(S::zero());
+    let n = spec.number_of_resets.max_val(S::one());
+    let growth = spec.risk_free_rate * dt;
+    let local = collared_return(growth, dt, S::zero(), cap, sigma, sigma, true);
+    let annuity = reset_annuity(growth, n);
+    let sqrt_dt = if dt.val() == 0. { S::zero() } else { dt.sqrt() };
+    let sd = sigma * sqrt_dt;
+    let vega = |log_strike: S| {
+        let gap = growth - log_strike;
+        let d1 = if sd.val() == 0. {
+            if gap.val() != 0. {
+                return S::zero();
+            }
+            S::zero()
+        } else {
+            gap / sd + sd * 0.5
+        };
+        growth.exp() * sqrt_dt * d1.norm_pdf()
+    };
+    let (cap_price, cap_vega) = if cap.val().is_finite() {
+        (
+            black76_with_difference(
+                growth.exp(),
+                S::one() + cap,
+                growth.exp_m1() - cap,
+                sigma,
+                dt,
+                true,
+            ),
+            vega(cap.ln_1p()),
+        )
+    } else {
+        (S::zero(), S::zero())
+    };
     BernardLiLocallyCappedCliquetMetrics {
-        single_period_capped_value: single_val,
-        multi_period_cliquet_value: multi_val,
-        analytical_cliquet_vega: vega_tot,
-        local_cap_truncation_discount: trunc_disc,
+        single_period_capped_value: local * 100.,
+        multi_period_cliquet_value: local * 100. * annuity,
+        analytical_cliquet_vega: (vega(S::zero()) - cap_vega) * 100. * annuity,
+        local_cap_truncation_discount: cap_price * 100. * annuity,
     }
 }
 

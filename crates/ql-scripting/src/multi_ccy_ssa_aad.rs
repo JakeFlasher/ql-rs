@@ -4,21 +4,17 @@
 
 use crate::domain_passes::{
     AmcTargetKind, CompiledMultiAssetScript, ScriptDomainError, ScriptLoweringConfig,
-    lower_to_compiled_multi_asset, simd_smooth_barrier,
+    lower_to_compiled_multi_asset, scaled_divisor_adjoint, simd_smooth_barrier,
 };
-use crate::parser::{DslStmt, ScriptDslProgram};
+use crate::parser::{DslStmt, ScriptDslProgram, normalize_zero};
 use crate::ssa_soa_amc::{
-    AmcAadMode, ScriptingCompileError, SsaOpcode, checked_simd_reduction, fit_ridge, ridge_beta_vjp,
+    Adjoints, AmcAadMode, RidgeFit, RidgeSeed, ScriptingCompileError, SsaOpcode,
+    checked_simd_reduction, fit_ridge,
 };
 use core::simd::Select;
 use core::simd::prelude::{SimdFloat, SimdPartialEq, SimdPartialOrd};
 use ql_ad::F64x8;
 use std::collections::HashSet;
-
-#[inline]
-fn normalize_zero(x: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x }
-}
 
 /// Deterministic discount curve attached to a single currency during multi-currency SSA lowering.
 #[derive(Clone, Debug, PartialEq)]
@@ -96,15 +92,32 @@ impl CurrencyDiscountCurve {
                     if time == times[m - 1] {
                         dfs[m - 1]
                     } else if m == 1 {
-                        if times[0] == 0.0 {
+                        if times[0] == 0.0 || dfs[0] == 1.0 {
                             1.0
                         } else {
                             (dfs[0].ln() * (time / times[0])).exp()
                         }
                     } else {
-                        let slope =
-                            (dfs[m - 1].ln() - dfs[m - 2].ln()) / (times[m - 1] - times[m - 2]);
-                        (dfs[m - 1].ln() + slope * (time - times[m - 1])).exp()
+                        let (a, b) = (dfs[m - 2], dfs[m - 1]);
+                        if a == b {
+                            return Ok(b);
+                        }
+                        let last = b.ln();
+                        // The last forward can magnify a lost ulp across many periods.
+                        let diff = if (b - a).abs() <= 0.5 * a {
+                            ((b - a) / a).ln_1p()
+                        } else {
+                            last - a.ln()
+                        };
+                        let dt = times[m - 1] - times[m - 2];
+                        let extra = time - times[m - 1];
+                        let slope = diff / dt;
+                        let change = if slope.is_normal() {
+                            slope * extra
+                        } else {
+                            diff * (extra / dt)
+                        };
+                        (last + change).exp()
                     }
                 } else {
                     let hi = times.partition_point(|&tk| tk < time);
@@ -372,8 +385,7 @@ impl MultiCurrencySlotLayout {
                         *out += if ratio.is_normal() {
                             g * ratio
                         } else {
-                            let inv = ql_ad::ScaledJetCoeff::from_f64(1.0 / s.default_fx);
-                            ql_ad::sum_products(&[(inv, [fx_val, g])])
+                            (ql_ad::ScaledJetCoeff::from_f64(fx_val) * g / s.default_fx).to_f64()
                         };
                     }
                 }
@@ -587,22 +599,39 @@ fn load_lane_chunk(slice: &[f64], base: usize, lane_count: usize) -> F64x8 {
 }
 
 #[inline]
-fn simd_smooth_barrier_grad(x: F64x8, threshold: F64x8, half_width: f64) -> F64x8 {
+fn simd_exercise_pair(diff: F64x8, half_width: f64) -> (F64x8, F64x8) {
+    let zero = F64x8::splat(0.);
+    let w = simd_smooth_barrier(diff, zero, half_width);
+    let no = F64x8::splat(1.) - w;
+    if half_width == 0. {
+        return (w, no);
+    }
+    let tail = diff.simd_gt(F64x8::splat(0.5 * half_width));
+    (
+        w,
+        tail.select(simd_smooth_barrier(zero, diff, half_width), no),
+    )
+}
+
+#[inline]
+fn simd_smooth_barrier_vjp(diff: F64x8, half_width: f64, seed: F64x8) -> F64x8 {
     let zero = F64x8::splat(0.0);
-    if half_width <= 0.0 {
+    if half_width == 0.0 {
         return zero;
     }
     let hw = F64x8::splat(half_width);
-    let one = F64x8::splat(1.0);
-    let neg_one = F64x8::splat(-1.0);
-    let u = (x - threshold) / hw;
-    let in_band = u.simd_gt(neg_one) & u.simd_lt(one);
-    let uc = u.simd_clamp(neg_one, one);
-    let one_minus_u2 = one - uc * uc;
-    in_band.select(
-        F64x8::splat(15.0 / 16.0) * one_minus_u2 * one_minus_u2 / hw,
-        zero,
-    )
+    let in_band = diff.abs().simd_lt(hw);
+    let g = ql_ad::smooth_c2_simd(diff, half_width).1 / hw;
+    let mut result = in_band.select(g * seed, zero);
+    let retry = in_band & !g.is_normal();
+    if retry.any() {
+        for (i, active) in retry.to_array().into_iter().enumerate() {
+            if active {
+                result[i] = crate::ssa_soa_amc::smooth_barrier_vjp(diff[i], half_width, seed[i]);
+            }
+        }
+    }
+    result
 }
 
 impl CompiledMultiAssetScript {
@@ -934,10 +963,9 @@ impl CompiledMultiAssetScript {
         lane_count: usize,
         regs: &mut [F64x8],
         amc_betas: Option<&[Option<Vec<f64>>]>,
-        force_zero_regs: Option<&[bool]>,
+        exercise_mask: Option<&[bool]>,
     ) -> Result<F64x8, ScriptingCompileError> {
         let zero = F64x8::splat(0.0);
-        let one = F64x8::splat(1.0);
         for (pc, op) in self.ssa.instructions.iter().enumerate() {
             match *op {
                 SsaOpcode::Const(v) => regs[pc] = F64x8::splat(v),
@@ -979,15 +1007,39 @@ impl CompiledMultiAssetScript {
                             acc += regs[b_reg as usize] * F64x8::splat(coef);
                         }
                         regs[dst as usize] = acc;
+                    } else if matches!(node.target_kind, AmcTargetKind::DirectReg(_)) {
+                        // This pass only needs the target and basis of the next fit.
+                        // Consumers of an unfitted expectation may not be defined at zero.
+                        break;
                     } else {
                         regs[dst as usize] = zero;
                     }
                 }
                 SsaOpcode::Add { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize] + regs[b as usize];
+                    regs[dst as usize] = if exercise_mask.is_some_and(|fz| fz[dst as usize]) {
+                        zero
+                    } else {
+                        regs[a as usize] + regs[b as usize]
+                    };
                 }
                 SsaOpcode::Sub { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize] - regs[b as usize];
+                    regs[dst as usize] = if exercise_mask.is_some_and(|mask| mask[dst as usize]) {
+                        // Disable exercise for training by forcing the margin
+                        // below the band for both the payment and survival.
+                        F64x8::splat(-f64::MAX)
+                    } else {
+                        let diff = regs[a as usize] - regs[b as usize];
+                        if !diff.is_finite().all()
+                            && self.amc_nodes.iter().any(|node| {
+                                self.exercise_registers(node.target_kind)
+                                    .is_some_and(|(m, _)| m == dst as usize)
+                            })
+                        {
+                            diff.simd_clamp(F64x8::splat(-f64::MAX), F64x8::splat(f64::MAX))
+                        } else {
+                            diff
+                        }
+                    };
                 }
                 SsaOpcode::Mul { dst, a, b } => {
                     regs[dst as usize] = regs[a as usize] * regs[b as usize];
@@ -1022,15 +1074,8 @@ impl CompiledMultiAssetScript {
                     threshold,
                     half_width,
                 } => {
-                    if force_zero_regs.is_some_and(|fz| fz[dst as usize]) {
-                        regs[dst as usize] = zero;
-                    } else {
-                        regs[dst as usize] = simd_smooth_barrier(
-                            regs[x as usize],
-                            F64x8::splat(threshold),
-                            half_width,
-                        );
-                    }
+                    regs[dst as usize] =
+                        simd_smooth_barrier(regs[x as usize], F64x8::splat(threshold), half_width);
                 }
                 SsaOpcode::SmoothStep {
                     dst,
@@ -1049,8 +1094,8 @@ impl CompiledMultiAssetScript {
                 } => {
                     let iv = regs[intrinsic as usize];
                     let cv = regs[continuation as usize];
-                    let w = simd_smooth_barrier(iv - cv, zero, half_width);
-                    regs[dst as usize] = w * iv + (one - w) * cv;
+                    let (w, survive) = simd_exercise_pair(iv - cv, half_width);
+                    regs[dst as usize] = w * iv + survive * cv;
                 }
             }
         }
@@ -1070,12 +1115,12 @@ impl CompiledMultiAssetScript {
     fn reverse_simd_chunk_amc(
         &self,
         regs: &[F64x8],
-        bar_regs: &mut [F64x8],
+        bar_regs: &mut Adjoints<F64x8>,
         bar_slots: &mut [F64x8],
         lane_count: usize,
         amc_betas: Option<&[Option<Vec<f64>>]>,
-        skip_barrier_regs: Option<&[bool]>,
-        mut bar_betas: Option<&mut [Vec<f64>]>,
+        exercise_mask: Option<&[bool]>,
+        mut caches: Option<&mut [Option<CachedAmcNodeFit>]>,
     ) {
         let zero = F64x8::splat(0.0);
         let one = F64x8::splat(1.0);
@@ -1086,7 +1131,7 @@ impl CompiledMultiAssetScript {
             match *op {
                 SsaOpcode::Const(_) | SsaOpcode::Var(_) => {}
                 SsaOpcode::Continuation { dst, continuation } => {
-                    let bar = bar_regs[dst as usize];
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
                     if !active.any() {
                         continue;
@@ -1099,140 +1144,144 @@ impl CompiledMultiAssetScript {
                         for (j, (&b_reg, &coef)) in
                             node.basis_regs.iter().zip(beta.iter()).enumerate()
                         {
-                            bar_regs[b_reg as usize] = active.select(
-                                bar_regs[b_reg as usize] + bar * F64x8::splat(coef),
-                                bar_regs[b_reg as usize],
+                            bar_regs.add(
+                                b_reg as usize,
+                                active.select(bar * F64x8::splat(coef), zero),
                             );
-                            if let Some(ref mut bb) = bar_betas {
+                            if let Some(ref mut caches) = caches {
+                                let cache = caches[id].as_mut().unwrap();
                                 let phi_arr = regs[b_reg as usize].to_array();
                                 let mut acc = 0.0;
                                 for lane in 0..lane_count {
-                                    acc += bar_arr[lane] * phi_arr[lane];
+                                    acc += cache.regression.coefficient_seed(
+                                        j,
+                                        bar_arr[lane],
+                                        phi_arr[lane],
+                                    );
                                 }
-                                bb[id][j] += acc;
+                                cache.bar_beta[j] += acc;
                             }
                         }
                     }
                 }
-                SsaOpcode::Asset(i) => bar_slots[i] += bar_regs[pc],
+                SsaOpcode::Asset(i) => bar_slots[i] += bar_regs.value(pc),
                 SsaOpcode::Fixing { asset, fixing } => {
-                    bar_slots[self.slot_index(fixing, asset)] += bar_regs[pc];
+                    bar_slots[self.slot_index(fixing, asset)] += bar_regs.value(pc);
                 }
                 SsaOpcode::Add { dst, a, b } => {
-                    let bar = bar_regs[dst as usize];
+                    if exercise_mask.is_some_and(|fz| fz[dst as usize]) {
+                        continue;
+                    }
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
                     if !active.any() {
                         continue;
                     }
-                    bar_regs[a as usize] += bar;
-                    bar_regs[b as usize] += bar;
+                    bar_regs.add(a as usize, bar);
+                    bar_regs.add(b as usize, bar);
                 }
                 SsaOpcode::Sub { dst, a, b } => {
-                    let bar = bar_regs[dst as usize];
+                    if a == b || exercise_mask.is_some_and(|fz| fz[dst as usize]) {
+                        continue;
+                    }
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
                     if !active.any() {
                         continue;
                     }
-                    bar_regs[a as usize] += bar;
-                    bar_regs[b as usize] -= bar;
+                    bar_regs.add(a as usize, bar);
+                    bar_regs.add(b as usize, -bar);
                 }
                 SsaOpcode::Mul { dst, a, b } => {
-                    let bar = bar_regs[dst as usize];
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
                     if !active.any() {
                         continue;
                     }
                     let ra = regs[a as usize];
                     let rb = regs[b as usize];
-                    bar_regs[a as usize] =
-                        active.select(bar_regs[a as usize] + bar * rb, bar_regs[a as usize]);
-                    bar_regs[b as usize] =
-                        active.select(bar_regs[b as usize] + bar * ra, bar_regs[b as usize]);
+                    bar_regs.add(a as usize, active.select(bar * rb, zero));
+                    bar_regs.add(b as usize, active.select(bar * ra, zero));
                 }
                 SsaOpcode::Div { dst, a, b } => {
-                    let bar = bar_regs[dst as usize];
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
-                    if !active.any() {
+                    if a == b || !active.any() {
                         continue;
                     }
                     let ra = regs[a as usize];
                     let rb = regs[b as usize];
-                    bar_regs[a as usize] =
-                        active.select(bar_regs[a as usize] + bar / rb, bar_regs[a as usize]);
-                    let safe_zero = ra.simd_eq(zero) & rb.simd_ne(zero) & rb.is_finite();
+                    bar_regs.add(a as usize, active.select(bar / rb, zero));
+                    let active_b = active & ra.simd_ne(zero);
                     let rb2 = rb * rb;
-                    let wb = safe_zero.select(
-                        zero,
-                        (rb2.simd_ne(zero) & rb2.is_finite()).select(-ra / rb2, -(ra / rb) / rb),
-                    );
-                    let active_b = active & wb.simd_ne(zero);
-                    bar_regs[b as usize] =
-                        active_b.select(bar_regs[b as usize] + bar * wb, bar_regs[b as usize]);
+                    let wb = -ra / rb2;
+                    let mut update = bar * wb;
+                    let retry = active_b & !(rb2.is_normal() & wb.is_normal());
+                    if retry.any() {
+                        for (lane, retry) in retry.to_array().into_iter().enumerate() {
+                            if retry {
+                                update[lane] =
+                                    scaled_divisor_adjoint(bar[lane], ra[lane], rb[lane]);
+                            }
+                        }
+                    }
+                    bar_regs.add(b as usize, active_b.select(update, zero));
                 }
                 SsaOpcode::Max { dst, a, b } => {
-                    let bar = bar_regs[dst as usize];
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
                     if !active.any() {
                         continue;
                     }
                     let take_a = regs[a as usize].simd_ge(regs[b as usize]);
-                    bar_regs[a as usize] += take_a.select(bar, zero);
-                    bar_regs[b as usize] += take_a.select(zero, bar);
+                    bar_regs.add(a as usize, take_a.select(bar, zero));
+                    bar_regs.add(b as usize, take_a.select(zero, bar));
                 }
                 SsaOpcode::Min { dst, a, b } => {
-                    let bar = bar_regs[dst as usize];
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
                     if !active.any() {
                         continue;
                     }
                     let take_a = regs[a as usize].simd_le(regs[b as usize]);
-                    bar_regs[a as usize] += take_a.select(bar, zero);
-                    bar_regs[b as usize] += take_a.select(zero, bar);
+                    bar_regs.add(a as usize, take_a.select(bar, zero));
+                    bar_regs.add(b as usize, take_a.select(zero, bar));
                 }
                 SsaOpcode::Ln { dst, x } => {
-                    let bar = bar_regs[dst as usize];
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
                     if !active.any() {
                         continue;
                     }
-                    bar_regs[x as usize] = active.select(
-                        bar_regs[x as usize] + bar / regs[x as usize],
-                        bar_regs[x as usize],
-                    );
+                    bar_regs.add(x as usize, active.select(bar / regs[x as usize], zero));
                 }
                 SsaOpcode::Exp { dst, x } => {
-                    let bar = bar_regs[dst as usize];
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
                     if !active.any() {
                         continue;
                     }
-                    bar_regs[x as usize] = active.select(
-                        bar_regs[x as usize] + bar * regs[dst as usize],
-                        bar_regs[x as usize],
-                    );
+                    bar_regs.add(x as usize, active.select(bar * regs[dst as usize], zero));
                 }
                 SsaOpcode::Sqrt { dst, x } => {
-                    let bar = bar_regs[dst as usize];
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
                     if !active.any() {
                         continue;
                     }
-                    let inv = half / regs[dst as usize];
-                    bar_regs[x as usize] =
-                        active.select(bar_regs[x as usize] + bar * inv, bar_regs[x as usize]);
+                    let root = regs[dst as usize];
+                    let inv = root.simd_eq(zero).select(zero, half / root);
+                    bar_regs.add(x as usize, active.select(bar * inv, zero));
                 }
                 SsaOpcode::Abs { dst, x } => {
-                    let bar = bar_regs[dst as usize];
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
                     if !active.any() {
                         continue;
                     }
                     let rx = regs[x as usize];
-                    let sgn = rx
-                        .simd_gt(zero)
-                        .select(one, rx.simd_lt(zero).select(neg_one, zero));
-                    bar_regs[x as usize] =
-                        active.select(bar_regs[x as usize] + bar * sgn, bar_regs[x as usize]);
+                    let sgn = rx.simd_ge(zero).select(one, neg_one);
+                    bar_regs.add(x as usize, active.select(bar * sgn, zero));
                 }
                 SsaOpcode::SmoothBarrier {
                     dst,
@@ -1240,21 +1289,14 @@ impl CompiledMultiAssetScript {
                     threshold,
                     half_width,
                 } => {
-                    if skip_barrier_regs.is_some_and(|sb| sb[dst as usize]) {
-                        continue;
-                    }
-                    let bar = bar_regs[dst as usize];
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
                     if half_width == 0.0 || !active.any() {
                         continue;
                     }
-                    let g = simd_smooth_barrier_grad(
-                        regs[x as usize],
-                        F64x8::splat(threshold),
-                        half_width,
-                    );
-                    bar_regs[x as usize] =
-                        active.select(bar_regs[x as usize] + bar * g, bar_regs[x as usize]);
+                    let diff = regs[x as usize] - F64x8::splat(threshold);
+                    let bg = simd_smooth_barrier_vjp(diff, half_width, bar);
+                    bar_regs.add(x as usize, active.select(bg, zero));
                 }
                 SsaOpcode::SmoothStep {
                     dst,
@@ -1262,23 +1304,15 @@ impl CompiledMultiAssetScript {
                     threshold,
                     half_width,
                 } => {
-                    let bar = bar_regs[dst as usize];
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
-                    if half_width == 0.0 || !active.any() {
+                    if x == threshold || half_width == 0.0 || !active.any() {
                         continue;
                     }
-                    let g = simd_smooth_barrier_grad(
-                        regs[x as usize],
-                        regs[threshold as usize],
-                        half_width,
-                    );
-                    let bg = bar * g;
-                    bar_regs[x as usize] =
-                        active.select(bar_regs[x as usize] + bg, bar_regs[x as usize]);
-                    bar_regs[threshold as usize] = active.select(
-                        bar_regs[threshold as usize] - bg,
-                        bar_regs[threshold as usize],
-                    );
+                    let diff = regs[x as usize] - regs[threshold as usize];
+                    let bg = simd_smooth_barrier_vjp(diff, half_width, bar);
+                    bar_regs.add(x as usize, active.select(bg, zero));
+                    bar_regs.add(threshold as usize, active.select(-bg, zero));
                 }
                 SsaOpcode::Exercise {
                     dst,
@@ -1286,21 +1320,18 @@ impl CompiledMultiAssetScript {
                     continuation,
                     half_width,
                 } => {
-                    let bar = bar_regs[dst as usize];
+                    let bar = bar_regs.value(dst as usize);
                     let active = bar.simd_ne(zero);
                     if !active.any() {
                         continue;
                     }
                     let diff = regs[intrinsic as usize] - regs[continuation as usize];
-                    let w = simd_smooth_barrier(diff, zero, half_width);
-                    let dw_diff = simd_smooth_barrier_grad(diff, zero, half_width) * diff;
-                    bar_regs[intrinsic as usize] = active.select(
-                        bar_regs[intrinsic as usize] + bar * (w + dw_diff),
-                        bar_regs[intrinsic as usize],
-                    );
-                    bar_regs[continuation as usize] = active.select(
-                        bar_regs[continuation as usize] + bar * ((one - w) - dw_diff),
-                        bar_regs[continuation as usize],
+                    let (w, survive) = simd_exercise_pair(diff, half_width);
+                    let dw_diff = simd_smooth_barrier_vjp(diff, half_width, diff);
+                    bar_regs.add(intrinsic as usize, active.select(bar * (w + dw_diff), zero));
+                    bar_regs.add(
+                        continuation as usize,
+                        active.select(bar * (survive - dw_diff), zero),
                     );
                 }
             }
@@ -1330,7 +1361,7 @@ impl CompiledMultiAssetScript {
         let mut pvs = vec![0.0; n_paths];
         let mut grads_by_slot = vec![vec![0.0; n_paths]; slots];
         let mut regs = vec![zero; self.ssa.registers];
-        let mut bar_regs = vec![zero; self.ssa.registers];
+        let mut bar_regs = Adjoints::<F64x8>::new(self);
         let mut bar_slots = vec![zero; slots];
 
         let mut base = 0usize;
@@ -1341,12 +1372,15 @@ impl CompiledMultiAssetScript {
                 .to_array();
             pvs[base..base + lane_count].copy_from_slice(&out_arr[..lane_count]);
 
-            bar_regs.fill(zero);
+            bar_regs.clear();
             bar_slots.fill(zero);
-            bar_regs[out_reg] = match upstream_adjoints {
-                Some(adj) => load_lane_chunk(adj, base, lane_count),
-                None => one,
-            };
+            bar_regs.add(
+                out_reg,
+                match upstream_adjoints {
+                    Some(adj) => load_lane_chunk(adj, base, lane_count),
+                    None => one,
+                },
+            );
 
             self.reverse_simd_chunk_amc(
                 &regs,
@@ -1388,19 +1422,57 @@ pub struct AmcCgAadResult {
 struct CachedAmcNodeFit {
     phi_train: Vec<f64>,
     y_train: Vec<f64>,
-    lower: Vec<f64>,
+    regression: RidgeFit<f64>,
+    bar_beta: Vec<f64>,
     alive_train: Vec<f64>,
-    force_zero_regs: Vec<bool>,
-    active_betas_snapshot: Vec<Option<Vec<f64>>>,
 }
 
 type FittedAmcCache = (Vec<Option<Vec<f64>>>, Vec<Option<CachedAmcNodeFit>>);
 
 impl CompiledMultiAssetScript {
+    // Conditional expectations follow expression order. Exercise dates roll backward.
+    fn amc_fit_order(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        let ids = 0..self.amc_nodes.len();
+        let direct =
+            |&i: &usize| matches!(self.amc_nodes[i].target_kind, AmcTargetKind::DirectReg(_));
+        ids.clone()
+            .filter(direct)
+            .chain(ids.rev().filter(move |i| !direct(i)))
+    }
+
+    // valid_amc_target verifies the exercise barrier and its dedicated
+    // payoff-minus-continuation subtraction before any training or replay.
+    fn exercise_registers(&self, target: AmcTargetKind) -> Option<(usize, usize)> {
+        let AmcTargetKind::ExerciseFuture {
+            pv_before_reg,
+            weight_reg,
+            ..
+        } = target
+        else {
+            return None;
+        };
+        let SsaOpcode::SmoothBarrier { x, .. } = self.ssa.instructions[weight_reg as usize] else {
+            unreachable!("validated exercise weight");
+        };
+        Some((x as usize, pv_before_reg as usize))
+    }
+
+    fn exercise_mask(&self, reset_prior_cash: bool) -> Vec<bool> {
+        let mut mask = vec![false; self.ssa.registers];
+        for node in &self.amc_nodes {
+            if let Some((margin, cash)) = self.exercise_registers(node.target_kind) {
+                mask[margin] = true;
+                mask[cash] = reset_prior_cash;
+            }
+        }
+        mask
+    }
+
     fn fit_amc_cg_cached(
         &self,
         train_slices: &[&[f64]],
         ridge: f64,
+        cache_vjp: bool,
     ) -> Result<FittedAmcCache, ScriptingCompileError> {
         let (_, n_train) = self.validate_soa(train_slices)?;
         if !ridge.is_finite() || ridge < 0.0 {
@@ -1409,149 +1481,76 @@ impl CompiledMultiAssetScript {
             ));
         }
         let n_nodes = self.amc_nodes.len();
-        let mut betas: Vec<Option<Vec<f64>>> = vec![None; n_nodes];
-        let mut caches: Vec<Option<CachedAmcNodeFit>> = (0..n_nodes).map(|_| None).collect();
+        let mut betas = vec![None; n_nodes];
+        let mut caches: Vec<_> = (0..n_nodes).map(|_| None).collect();
         if n_nodes == 0 {
             return Ok((betas, caches));
         }
 
-        let mut direct_ids = Vec::new();
-        let mut exercise_ids = Vec::new();
-        for node in &self.amc_nodes {
-            match node.target_kind {
-                AmcTargetKind::DirectReg(_) => direct_ids.push(node.id as usize),
-                AmcTargetKind::ExerciseFuture { .. } => exercise_ids.push(node.id as usize),
-            }
-        }
-        let all_exercise_forced: Vec<bool> = {
-            let mut fz = vec![false; self.ssa.registers];
-            for &id in &exercise_ids {
-                if let AmcTargetKind::ExerciseFuture { weight_reg, .. } =
-                    self.amc_nodes[id].target_kind
-                {
-                    fz[weight_reg as usize] = true;
-                }
-            }
-            fz
-        };
-
-        let zero = F64x8::splat(0.0);
-        let mut regs = vec![zero; self.ssa.registers];
-
-        // 1. Fit `CondExp` (`DirectReg`) nodes in ascending topological order.
-        for &id in &direct_ids {
+        let mut mask = self.exercise_mask(true);
+        let mut regs = vec![F64x8::splat(0.0); self.ssa.registers];
+        for id in self.amc_fit_order() {
             let node = &self.amc_nodes[id];
-            let AmcTargetKind::DirectReg(target_reg) = node.target_kind else {
-                unreachable!();
-            };
             let k = node.basis_regs.len();
-            let mut phi = vec![0.0; n_train * k];
+            let len = n_train.checked_mul(k).ok_or_else(|| {
+                ScriptingCompileError::InvalidInput("AMC design matrix too large".into())
+            })?;
+            let mut phi = Vec::new();
+            phi.try_reserve_exact(len).map_err(|_| {
+                ScriptingCompileError::InvalidInput("AMC design matrix too large".into())
+            })?;
+            phi.resize(len, 0.);
             let mut y = vec![0.0; n_train];
-            let snapshot = betas.clone();
-
-            let mut base = 0usize;
-            while base < n_train {
-                let lane_count = (n_train - base).min(8);
-                let _ = self.forward_simd_registers_amc(
+            let mut alive_train = Vec::new();
+            for base in (0..n_train).step_by(8) {
+                let lanes = (n_train - base).min(8);
+                let total = self.forward_simd_registers_amc(
                     train_slices,
                     base,
-                    lane_count,
+                    lanes,
                     &mut regs,
-                    Some(&snapshot),
-                    Some(&all_exercise_forced),
+                    Some(&betas),
+                    Some(&mask),
                 )?;
-                let y_arr = regs[target_reg as usize].to_array();
-                y[base..base + lane_count].copy_from_slice(&y_arr[..lane_count]);
+                // Regress surviving cash on the survival-weighted basis, without dividing
+                // by survival on knocked-out or nearly knocked-out paths.
+                let (target, alive) = match node.target_kind {
+                    AmcTargetKind::DirectReg(target) => (regs[target as usize], F64x8::splat(1.)),
+                    AmcTargetKind::ExerciseFuture {
+                        alive_before_reg, ..
+                    } => {
+                        let alive = regs[alive_before_reg as usize];
+                        if cache_vjp {
+                            alive_train.extend_from_slice(&alive.as_array()[..lanes]);
+                        }
+                        (total, alive)
+                    }
+                };
+                y[base..base + lanes].copy_from_slice(&target.as_array()[..lanes]);
                 for (j, &b_reg) in node.basis_regs.iter().enumerate() {
-                    let b_arr = regs[b_reg as usize].to_array();
-                    for lane in 0..lane_count {
-                        phi[(base + lane) * k + j] = b_arr[lane];
+                    let feature = alive * regs[b_reg as usize];
+                    for lane in 0..lanes {
+                        phi[(base + lane) * k + j] = feature[lane];
                     }
                 }
-                base += lane_count;
             }
-            let (beta, lower) = fit_ridge(&phi, &y, n_train, k, ridge)?;
+            let fit = fit_ridge(&phi, &y, n_train, k, ridge)?;
+            let beta = fit.coefficients()?;
+            if cache_vjp {
+                caches[id] = Some(CachedAmcNodeFit {
+                    phi_train: phi,
+                    y_train: y,
+                    regression: fit,
+                    bar_beta: vec![0.; k],
+                    alive_train,
+                });
+            }
             betas[id] = Some(beta);
-            caches[id] = Some(CachedAmcNodeFit {
-                phi_train: phi,
-                y_train: y,
-                lower,
-                alive_train: Vec::new(),
-                force_zero_regs: all_exercise_forced.clone(),
-                active_betas_snapshot: snapshot,
-            });
-        }
-
-        // 2. Fit `Exercise` (`ExerciseFuture`) nodes in descending (backward-induction) order.
-        for (pos, &id) in exercise_ids.iter().enumerate().rev() {
-            let node = &self.amc_nodes[id];
-            let AmcTargetKind::ExerciseFuture {
-                pv_before_reg,
-                alive_before_reg,
-                ..
-            } = node.target_kind
-            else {
-                unreachable!();
-            };
-            // Force continuation at this exercise date and all earlier exercise dates (`<= pos`),
-            // while later exercise dates (`> pos`) use their already-fitted continuation betas.
-            let mut force_zero = vec![false; self.ssa.registers];
-            for &earlier_id in &exercise_ids[..=pos] {
-                if let AmcTargetKind::ExerciseFuture { weight_reg, .. } =
-                    self.amc_nodes[earlier_id].target_kind
-                {
-                    force_zero[weight_reg as usize] = true;
-                }
+            if let Some((margin, cash)) = self.exercise_registers(node.target_kind) {
+                mask[margin] = false;
+                mask[cash] = false;
             }
-            let snapshot = betas.clone();
-            let k = node.basis_regs.len();
-            let mut phi = vec![0.0; n_train * k];
-            let mut y = vec![0.0; n_train];
-            let mut alive_vec = vec![0.0; n_train];
-
-            let mut base = 0usize;
-            while base < n_train {
-                let lane_count = (n_train - base).min(8);
-                let total_pv_arr = self
-                    .forward_simd_registers_amc(
-                        train_slices,
-                        base,
-                        lane_count,
-                        &mut regs,
-                        Some(&snapshot),
-                        Some(&force_zero),
-                    )?
-                    .to_array();
-                let pv_before_arr = regs[pv_before_reg as usize].to_array();
-                let alive_arr = regs[alive_before_reg as usize].to_array();
-                // Survival-weighted LSMC rows: regress `y_p = total_pv - pv_before = a_p * C_p`
-                // on `phi_{p,j} = a_p * b_{p,j}` so dead paths (`a_p == 0`) contribute zero and
-                // fuzzy autocall boundary paths (`0 < a_p << 1`) avoid `1 / a_p` blow-up.
-                for lane in 0..lane_count {
-                    let p = base + lane;
-                    alive_vec[p] = alive_arr[lane];
-                    y[p] = total_pv_arr[lane] - pv_before_arr[lane];
-                }
-                for (j, &b_reg) in node.basis_regs.iter().enumerate() {
-                    let b_arr = regs[b_reg as usize].to_array();
-                    for lane in 0..lane_count {
-                        phi[(base + lane) * k + j] = alive_arr[lane] * b_arr[lane];
-                    }
-                }
-                base += lane_count;
-            }
-            let (beta, lower) = fit_ridge(&phi, &y, n_train, k, ridge)?;
-            betas[id] = Some(beta);
-            caches[id] = Some(CachedAmcNodeFit {
-                phi_train: phi,
-                y_train: y,
-                lower,
-                alive_train: alive_vec,
-                force_zero_regs: force_zero,
-                active_betas_snapshot: snapshot,
-            });
         }
-
         Ok((betas, caches))
     }
 
@@ -1562,7 +1561,7 @@ impl CompiledMultiAssetScript {
         train_slices: &[&[f64]],
         ridge: f64,
     ) -> Result<Vec<Vec<f64>>, ScriptingCompileError> {
-        let (betas, _) = self.fit_amc_cg_cached(train_slices, ridge)?;
+        let (betas, _) = self.fit_amc_cg_cached(train_slices, ridge, false)?;
         Ok(betas.into_iter().map(|b| b.unwrap_or_default()).collect())
     }
 
@@ -1625,36 +1624,21 @@ impl CompiledMultiAssetScript {
             ));
         }
 
-        let (betas, caches) = self.fit_amc_cg_cached(train_slices, ridge)?;
+        let (mut betas, mut caches) =
+            self.fit_amc_cg_cached(train_slices, ridge, mode == AmcAadMode::FullRegressionVjp)?;
         let n_nodes = self.amc_nodes.len();
         let zero = F64x8::splat(0.0);
         let out_reg = self.ssa.outputs[0] as usize;
         let inv_n_eval = 1.0 / (n_eval as f64);
 
-        let freeze_exercise_barriers: Option<Vec<bool>> = match mode {
-            AmcAadMode::FrozenPolicyDanskin => {
-                let mut fb = vec![false; self.ssa.registers];
-                for node in &self.amc_nodes {
-                    if let AmcTargetKind::ExerciseFuture { weight_reg, .. } = node.target_kind {
-                        fb[weight_reg as usize] = true;
-                    }
-                }
-                Some(fb)
-            }
-            AmcAadMode::FullRegressionVjp => None,
-        };
-
-        let mut bar_betas: Vec<Vec<f64>> = self
-            .amc_nodes
-            .iter()
-            .map(|n| vec![0.0; n.basis_regs.len()])
-            .collect();
+        let freeze_exercise_barriers =
+            (mode == AmcAadMode::FrozenPolicyDanskin).then(|| self.exercise_mask(false));
 
         // Pass 2: out-of-sample forward + reverse 8-lane SIMD sweep on eval_slices.
         let mut eval_pvs = vec![0.0; n_eval];
         let mut d_eval_slots = vec![vec![0.0; n_eval]; slots];
         let mut regs = vec![zero; self.ssa.registers];
-        let mut bar_regs = vec![zero; self.ssa.registers];
+        let mut bar_regs = Adjoints::<F64x8>::new(self);
         let mut bar_slots = vec![zero; slots];
 
         let mut base = 0usize;
@@ -1672,9 +1656,9 @@ impl CompiledMultiAssetScript {
                 .to_array();
             eval_pvs[base..base + lane_count].copy_from_slice(&out_arr[..lane_count]);
 
-            bar_regs.fill(zero);
+            bar_regs.clear();
             bar_slots.fill(zero);
-            bar_regs[out_reg] = F64x8::splat(inv_n_eval);
+            bar_regs.add(out_reg, F64x8::splat(inv_n_eval));
 
             self.reverse_simd_chunk_amc(
                 &regs,
@@ -1683,7 +1667,7 @@ impl CompiledMultiAssetScript {
                 lane_count,
                 Some(&betas),
                 freeze_exercise_barriers.as_deref(),
-                (mode == AmcAadMode::FullRegressionVjp).then_some(&mut bar_betas[..]),
+                (mode == AmcAadMode::FullRegressionVjp).then_some(&mut caches[..]),
             );
 
             for slot in 0..slots {
@@ -1696,39 +1680,28 @@ impl CompiledMultiAssetScript {
             base += lane_count;
         }
 
-        // Backpropagate `bar_betas` through the training ridge regressions when in FullRegressionVjp.
         let mut d_train_slots = vec![vec![0.0; n_train]; slots];
-        if mode == AmcAadMode::FullRegressionVjp && n_nodes > 0 {
-            let mut exercise_ids = Vec::new();
-            let mut direct_ids = Vec::new();
-            for node in &self.amc_nodes {
-                match node.target_kind {
-                    AmcTargetKind::ExerciseFuture { .. } => exercise_ids.push(node.id as usize),
-                    AmcTargetKind::DirectReg(_) => direct_ids.push(node.id as usize),
+        let regression_betas = if mode == AmcAadMode::FullRegressionVjp && n_nodes > 0 {
+            // Undo each fit in reverse order. This recreates its active coefficients
+            // and exercise mask without saving a full snapshot per node.
+            let mut result = vec![Vec::new(); n_nodes];
+            let mut mask = vec![false; self.ssa.registers];
+            for id in self.amc_fit_order().rev() {
+                result[id] = betas[id].take().unwrap();
+                let node = &self.amc_nodes[id];
+                if let Some((margin, cash)) = self.exercise_registers(node.target_kind) {
+                    mask[margin] = true;
+                    mask[cash] = true;
                 }
-            }
-            // Reverse order of Pass 1: exercises ascending, then direct CondExp descending.
-            let mut rev_order = Vec::with_capacity(n_nodes);
-            rev_order.extend(exercise_ids.iter().copied());
-            rev_order.extend(direct_ids.iter().rev().copied());
-
-            for id in rev_order {
-                let bb = bar_betas[id].clone();
-                if bb.iter().all(|&v| v == 0.0) {
+                let fit = caches[id].take().unwrap();
+                if fit.bar_beta.iter().all(|&v| v == 0.0) {
                     continue;
                 }
-                let node = &self.amc_nodes[id];
-                let beta = betas[id].as_deref().unwrap_or(&[]);
-                let fit = caches[id].as_ref().unwrap();
                 let k = node.basis_regs.len();
-                let (bar_phi, bar_y) = ridge_beta_vjp(
+                let (bar_phi, bar_y) = fit.regression.pullback(
                     &fit.phi_train,
                     &fit.y_train,
-                    beta,
-                    &fit.lower,
-                    &bb,
-                    n_train,
-                    k,
+                    RidgeSeed::ScaledCoefficients(&fit.bar_beta),
                 )?;
 
                 let mut base = 0usize;
@@ -1739,11 +1712,11 @@ impl CompiledMultiAssetScript {
                         base,
                         lane_count,
                         &mut regs,
-                        Some(&fit.active_betas_snapshot),
-                        Some(&fit.force_zero_regs),
+                        Some(&betas),
+                        Some(&mask),
                     )?;
 
-                    bar_regs.fill(zero);
+                    bar_regs.clear();
                     bar_slots.fill(zero);
 
                     match node.target_kind {
@@ -1753,19 +1726,16 @@ impl CompiledMultiAssetScript {
                                 for lane in 0..lane_count {
                                     buf[lane] = bar_phi[(base + lane) * k + j];
                                 }
-                                bar_regs[b_reg as usize] += F64x8::from_array(buf);
+                                bar_regs.add(b_reg as usize, F64x8::from_array(buf));
                             }
                             let mut buf = [0.0; 8];
                             buf[..lane_count].copy_from_slice(&bar_y[base..base + lane_count]);
-                            bar_regs[target_reg as usize] += F64x8::from_array(buf);
+                            bar_regs.add(target_reg as usize, F64x8::from_array(buf));
                         }
                         AmcTargetKind::ExerciseFuture {
-                            pv_before_reg,
-                            alive_before_reg,
-                            ..
+                            alive_before_reg, ..
                         } => {
                             let mut b_tot = [0.0; 8];
-                            let mut b_bef = [0.0; 8];
                             let mut b_alive = [0.0; 8];
                             for (j, &b_reg) in node.basis_regs.iter().enumerate() {
                                 let b_arr = regs[b_reg as usize].to_array();
@@ -1776,16 +1746,11 @@ impl CompiledMultiAssetScript {
                                     buf[lane] = fit.alive_train[p] * bp;
                                     b_alive[lane] += bp * b_arr[lane];
                                 }
-                                bar_regs[b_reg as usize] += F64x8::from_array(buf);
+                                bar_regs.add(b_reg as usize, F64x8::from_array(buf));
                             }
-                            for lane in 0..lane_count {
-                                let g = bar_y[base + lane];
-                                b_tot[lane] = g;
-                                b_bef[lane] = -g;
-                            }
-                            bar_regs[out_reg] += F64x8::from_array(b_tot);
-                            bar_regs[pv_before_reg as usize] += F64x8::from_array(b_bef);
-                            bar_regs[alive_before_reg as usize] += F64x8::from_array(b_alive);
+                            b_tot[..lane_count].copy_from_slice(&bar_y[base..base + lane_count]);
+                            bar_regs.add(out_reg, F64x8::from_array(b_tot));
+                            bar_regs.add(alive_before_reg as usize, F64x8::from_array(b_alive));
                         }
                     }
 
@@ -1794,9 +1759,9 @@ impl CompiledMultiAssetScript {
                         &mut bar_regs,
                         &mut bar_slots,
                         lane_count,
-                        Some(&fit.active_betas_snapshot),
-                        Some(&fit.force_zero_regs),
-                        Some(&mut bar_betas[..]),
+                        Some(&betas),
+                        Some(&mask),
+                        Some(&mut caches[..]),
                     );
 
                     for slot in 0..slots {
@@ -1811,18 +1776,19 @@ impl CompiledMultiAssetScript {
                     base += lane_count;
                 }
             }
-        }
+            result
+        } else {
+            betas.into_iter().map(|b| b.unwrap_or_default()).collect()
+        };
 
         let mean_pv = checked_simd_reduction(&eval_pvs, |sum| sum * inv_n_eval)?;
-        let var_sum = eval_pvs
-            .iter()
-            .map(|&v| {
-                let d = v - mean_pv;
-                d * d
-            })
-            .sum::<f64>();
         let std_err = if n_eval > 1 {
-            (var_sum / ((n_eval as f64) * ((n_eval - 1) as f64))).sqrt()
+            let mut moments = ql_mc::MonteCarloMoments::default();
+            let err = |_| ScriptingCompileError::NonFinite("AMC sampling error");
+            for &pv in &eval_pvs {
+                moments.push(pv).map_err(err)?;
+            }
+            moments.estimate().map_err(err)?.1
         } else {
             0.0
         };
@@ -1839,7 +1805,7 @@ impl CompiledMultiAssetScript {
             eval_pvs,
             mean_pv,
             std_err,
-            regression_betas: betas.into_iter().map(|b| b.unwrap_or_default()).collect(),
+            regression_betas,
             d_eval_slots,
             d_train_slots,
             d_eval_slots_total,

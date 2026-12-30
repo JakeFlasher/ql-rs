@@ -1,7 +1,10 @@
 //! A-H dual-listed parity, HKEX Chapter 28, QFII/RQFII and Swap Connect TRS hedging, and offshore cross-currency SBLC analytics.
 
+use super::super::CbAnalyticsContext;
 use super::super::common::all_finite;
-use super::super::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use super::listing_bridge;
+use super::signed_sum;
+use ql_math::scaled_math::mul_ratio;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -35,8 +38,7 @@ impl CbAhCrossMarketRelativeValueSpec {
         offshore_bond_floor_100_hkd: f64,
         cross_border_borrow_and_friction_cost_100: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let spec = Self {
             a_share_spot_cny: ctx.market.spot,
             h_share_spot_hkd,
@@ -107,15 +109,24 @@ pub fn evaluate_cb_ah_cross_market_relative_value(
     }
 
     let h_share_spot_cny_equivalent = spec.h_share_spot_hkd * spec.hkd_to_cny_spot_fx;
-    let ah_equity_premium_ratio = spec.a_share_spot_cny / h_share_spot_cny_equivalent - 1.0;
-    let onshore_conversion_parity_100 =
-        100.0 * spec.a_share_spot_cny / spec.onshore_conversion_price_cny;
-    let offshore_conversion_parity_100 =
-        100.0 * spec.h_share_spot_hkd / spec.offshore_conversion_price_hkd;
-    let onshore_conversion_premium_ratio =
-        spec.onshore_cb_clean_price_100_cny / onshore_conversion_parity_100 - 1.0;
-    let offshore_conversion_premium_ratio =
-        spec.offshore_cb_clean_price_100_hkd / offshore_conversion_parity_100 - 1.0;
+    let ah_equity_premium_ratio =
+        (spec.a_share_spot_cny - h_share_spot_cny_equivalent) / h_share_spot_cny_equivalent;
+    let onshore_conversion_parity_100 = mul_ratio(
+        100.,
+        spec.a_share_spot_cny,
+        spec.onshore_conversion_price_cny,
+    );
+    let offshore_conversion_parity_100 = mul_ratio(
+        100.,
+        spec.h_share_spot_hkd,
+        spec.offshore_conversion_price_hkd,
+    );
+    let onshore_conversion_premium_ratio = (spec.onshore_cb_clean_price_100_cny
+        - onshore_conversion_parity_100)
+        / onshore_conversion_parity_100;
+    let offshore_conversion_premium_ratio = (spec.offshore_cb_clean_price_100_hkd
+        - offshore_conversion_parity_100)
+        / offshore_conversion_parity_100;
     let onshore_embedded_option_value_100 =
         (spec.onshore_cb_clean_price_100_cny - spec.onshore_bond_floor_100_cny).max(0.0);
     let offshore_embedded_option_value_100 =
@@ -231,13 +242,19 @@ pub fn evaluate_cb_cross_market_ah_relative_value_and_carry_edge(
     }
 
     let h_share_price_in_rmb = spec.h_share_price_hkd * spec.hkd_to_rmb_spot_rate;
-    let ah_premium_index_100 = 100.0 * spec.a_share_price_rmb / h_share_price_in_rmb;
-    let onshore_cb_parity_100 =
-        100.0 * spec.a_share_price_rmb / spec.onshore_cb_conversion_price_rmb;
+    let ah_premium_index_100 = mul_ratio(100., spec.a_share_price_rmb, h_share_price_in_rmb);
+    let onshore_cb_parity_100 = mul_ratio(
+        100.,
+        spec.a_share_price_rmb,
+        spec.onshore_cb_conversion_price_rmb,
+    );
     let onshore_cb_conversion_premium_ratio =
         (spec.onshore_cb_price_per_100 - onshore_cb_parity_100) / onshore_cb_parity_100;
-    let offshore_cb_parity_100 =
-        100.0 * spec.h_share_price_hkd / spec.offshore_cb_conversion_price_hkd;
+    let offshore_cb_parity_100 = mul_ratio(
+        100.,
+        spec.h_share_price_hkd,
+        spec.offshore_cb_conversion_price_hkd,
+    );
     let offshore_cb_conversion_premium_ratio =
         (spec.offshore_cb_price_per_100 - offshore_cb_parity_100) / offshore_cb_parity_100;
     let offshore_vs_onshore_conversion_premium_discount =
@@ -309,6 +326,7 @@ impl CbHkexChapter28CrossBorderConvertibleSpec {
         general_mandate_available_ratio: f64,
         total_cb_issue_size_million_usd: f64,
     ) -> Result<Self, crate::errors::CcbError> {
+        ctx.validate()?;
         let spec = Self {
             note_par_usd: ctx.contract.spec.spec.face_per_unit,
             contractual_fixed_fx_hkd_per_usd,
@@ -326,8 +344,8 @@ impl CbHkexChapter28CrossBorderConvertibleSpec {
     }
 }
 
-/// Fixed-FX parity, share-capacity, and mandatory cash-settlement outputs for
-/// an HKEX cross-border convertible bond.
+/// Fixed-FX parity and share capacity under an assumed contractual cash
+/// settlement of shares above the supplied mandate.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbHkexChapter28CrossBorderConvertibleReport {
     pub fixed_fx_conversion_ratio_shares_per_note: f64,
@@ -372,33 +390,53 @@ fn validate_cb_hkex_chapter28_cross_border_convertible_spec(
     Ok(())
 }
 
-/// Evaluate fixed-FX conversion parity and the HKEX general-mandate cash
-/// election for excess conversion shares.
+// Both rates are quoted in local currency per USD. Keep their difference
+// before translating, even when both rounded parity levels are identical.
+fn fixed_fx_parity(spot: f64, conversion: f64, fixed: f64, current: f64) -> (f64, f64, f64) {
+    let base = ql_ad::ScaledJetCoeff::from_f64(100.) * spot / conversion;
+    (
+        base.to_f64(),
+        (base * fixed / current).to_f64(),
+        (base * (fixed - current) / current).to_f64(),
+    )
+}
+
+/// Evaluate the fixed-FX cash settlement scenario. HKEX mandate approval
+/// and any right to settle in cash must be established separately.
 pub fn evaluate_cb_hkex_chapter28_cross_border_convertible(
     spec: &CbHkexChapter28CrossBorderConvertibleSpec,
 ) -> Result<CbHkexChapter28CrossBorderConvertibleReport, crate::errors::CcbError> {
     validate_cb_hkex_chapter28_cross_border_convertible_spec(spec)?;
-    let fixed_fx_conversion_ratio_shares_per_note =
-        spec.note_par_usd * spec.contractual_fixed_fx_hkd_per_usd / spec.conversion_price_hkd;
-    let unadjusted_fixed_fx_parity_per_100_usd =
-        100.0 * spec.h_share_spot_price_hkd / spec.conversion_price_hkd;
-    let spot_fx_translated_parity_per_100_usd = unadjusted_fixed_fx_parity_per_100_usd
-        * spec.contractual_fixed_fx_hkd_per_usd
-        / spec.current_spot_fx_hkd_per_usd;
-    let fx_translation_basis_per_100_usd =
-        spot_fx_translated_parity_per_100_usd - unadjusted_fixed_fx_parity_per_100_usd;
-    let full_conversion_required_shares_million = spec.total_cb_issue_size_million_usd
-        * spec.contractual_fixed_fx_hkd_per_usd
-        / spec.conversion_price_hkd;
+    let shares = |par| {
+        mul_ratio(
+            par,
+            spec.contractual_fixed_fx_hkd_per_usd,
+            spec.conversion_price_hkd,
+        )
+    };
+    let fixed_fx_conversion_ratio_shares_per_note = shares(spec.note_par_usd);
+    let (
+        unadjusted_fixed_fx_parity_per_100_usd,
+        spot_fx_translated_parity_per_100_usd,
+        fx_translation_basis_per_100_usd,
+    ) = fixed_fx_parity(
+        spec.h_share_spot_price_hkd,
+        spec.conversion_price_hkd,
+        spec.contractual_fixed_fx_hkd_per_usd,
+        spec.current_spot_fx_hkd_per_usd,
+    );
+    let full_conversion_required_shares_million = shares(spec.total_cb_issue_size_million_usd);
     let general_mandate_share_cap_million =
         spec.general_mandate_available_ratio * spec.existing_issued_shares_million;
     let excess_shares_above_general_mandate_million =
         (full_conversion_required_shares_million - general_mandate_share_cap_million).max(0.0);
     let mandatory_cash_settlement_share_fraction =
         excess_shares_above_general_mandate_million / full_conversion_required_shares_million;
-    let issuer_cash_settlement_liability_million_usd = excess_shares_above_general_mandate_million
-        * spec.h_share_spot_price_hkd
-        / spec.current_spot_fx_hkd_per_usd;
+    let issuer_cash_settlement_liability_million_usd = mul_ratio(
+        excess_shares_above_general_mandate_million,
+        spec.h_share_spot_price_hkd,
+        spec.current_spot_fx_hkd_per_usd,
+    );
     let report = CbHkexChapter28CrossBorderConvertibleReport {
         fixed_fx_conversion_ratio_shares_per_note,
         spot_fx_translated_parity_per_100_usd,
@@ -459,8 +497,7 @@ impl CbCrossBorderQfiiConnectArbitrageSpec {
         is_qfii_bond_tax_exempt_window_active: bool,
         expected_annual_gamma_scalping_yield: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let spec = Self {
             cb_dirty_price_per_100: bridge.effective_dirty_price_per_100,
             cb_coupon_rate_annual,
@@ -529,8 +566,7 @@ pub fn evaluate_cb_cross_border_qfii_connect_arbitrage(
     }
     let implied_cny_swapped_funding_rate =
         spec.offshore_usd_funding_rate + spec.usd_cnh_fx_swap_points_annual_rate;
-    let fx_swap_funding_advantage_bps =
-        (spec.offshore_usd_funding_rate - implied_cny_swapped_funding_rate) * 10_000.0;
+    let fx_swap_funding_advantage_bps = -spec.usd_cnh_fx_swap_points_annual_rate * 10_000.0;
     let effective_coupon_tax_rate = if spec.is_qfii_bond_tax_exempt_window_active {
         0.0
     } else {
@@ -541,9 +577,12 @@ pub fn evaluate_cb_cross_border_qfii_connect_arbitrage(
             / spec.cb_dirty_price_per_100;
     let short_trs_dividend_and_borrow_drag_rate = spec.equity_delta_ratio
         * (spec.offshore_trs_short_borrow_spread_rate + spec.underlying_stock_dividend_yield);
-    let net_hedged_carry_before_gamma_rate = after_tax_cb_coupon_carry_rate
-        - implied_cny_swapped_funding_rate
-        - short_trs_dividend_and_borrow_drag_rate;
+    let net_hedged_carry_before_gamma_rate = signed_sum([
+        after_tax_cb_coupon_carry_rate,
+        -spec.offshore_usd_funding_rate,
+        -spec.usd_cnh_fx_swap_points_annual_rate,
+        -short_trs_dividend_and_borrow_drag_rate,
+    ]);
     let total_expected_arbitrage_return_rate =
         net_hedged_carry_before_gamma_rate + spec.expected_annual_gamma_scalping_yield;
     let report = CbCrossBorderQfiiConnectArbitrageReport {
@@ -604,8 +643,7 @@ impl CbCrossMarketDualListedAhConversionParitySpec {
         ah_convergence_speed_half_life_years: f64,
         evaluation_horizon_years: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let conversion_price_yuan = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date);
@@ -783,8 +821,7 @@ impl CbAhDualListedPremiumParityAndSouthboundHedgeSpec {
         expected_ah_premium_compression_pct: f64,
         ah_cross_market_hedge_beta: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let candidate = Self {
             a_share_spot_price_cny: ctx.market.spot,
             h_share_spot_price_hkd,
@@ -961,7 +998,7 @@ impl CbQFIIAndSwapConnectCrossBorderTotalReturnSwapHedgingSpec {
         trs_initial_margin_ratio: f64,
         trs_usd_margin_interest_rebate_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let _bridge = listing_bridge(ctx)?;
         let cb_notional_million_yuan =
             (ctx.contract.state.outstanding_principal * 0.15).clamp(5.0, 5_000.0);
         let annual_cb_coupon_yield_rate = ctx
@@ -1321,9 +1358,11 @@ pub fn evaluate_cb_qfii_rqfii_total_return_swap_cross_border_margin_and_withhold
 
     let qfii_coupon_tax_drag =
         spec.annual_cb_coupon_yield_rate * spec.qfii_effective_coupon_tax_rate;
-    let qfii_net_annual_return_on_notional_rate = spec.expected_annual_cb_total_return_rate
-        - qfii_coupon_tax_drag
-        - spec.qfii_custody_and_fx_hedge_drag_rate;
+    let qfii_net_annual_return_on_notional_rate = signed_sum([
+        spec.expected_annual_cb_total_return_rate,
+        -qfii_coupon_tax_drag,
+        -spec.qfii_custody_and_fx_hedge_drag_rate,
+    ]);
     let qfii_net_annual_profit_million_yuan =
         spec.target_cb_notional_million_yuan * qfii_net_annual_return_on_notional_rate;
     let trs_posted_margin_collateral_million_yuan =
@@ -1337,12 +1376,15 @@ pub fn evaluate_cb_qfii_rqfii_total_return_swap_cross_border_margin_and_withhold
         spec.expected_annual_cb_total_return_rate - trs_total_all_in_drag_rate_on_notional;
     let trs_net_annual_profit_million_yuan =
         spec.target_cb_notional_million_yuan * trs_net_rate_on_notional;
-    let trs_return_on_posted_margin_rate =
-        trs_net_annual_profit_million_yuan / trs_posted_margin_collateral_million_yuan;
-    let trs_vs_qfii_notional_basis_advantage_bps =
-        10_000.0 * (trs_net_rate_on_notional - qfii_net_annual_return_on_notional_rate);
+    let trs_return_on_posted_margin_rate = trs_net_rate_on_notional / spec.trs_initial_margin_ratio;
+    let cost_saving = signed_sum([
+        qfii_coupon_tax_drag,
+        spec.qfii_custody_and_fx_hedge_drag_rate,
+        -trs_total_all_in_drag_rate_on_notional,
+    ]);
+    let trs_vs_qfii_notional_basis_advantage_bps = 10_000.0 * cost_saving;
     let trs_capital_efficiency_roe_uplift =
-        trs_return_on_posted_margin_rate - qfii_net_annual_return_on_notional_rate;
+        trs_financed_fraction.mul_add(trs_return_on_posted_margin_rate, cost_saving);
 
     let report = CbQfiiRqfiiTotalReturnSwapCrossBorderMarginAndWithholdingBasisReport {
         qfii_net_annual_return_on_notional_rate,
@@ -1383,6 +1425,7 @@ pub struct CbCrossCurrencyOffshoreUsdCnhConvertibleFixedFxParityAndSblcSpec {
     pub remaining_years: f64,
     pub standalone_unenhanced_bond_floor_100_usd: f64,
     pub sblc_bank_enhanced_bond_floor_100_usd: f64,
+    /// Annual default intensity in the exponential survival model.
     pub sblc_bank_default_probability_annual: f64,
     pub fx_forward_hedge_cost_annual_rate: f64,
 }
@@ -1398,8 +1441,7 @@ impl CbCrossCurrencyOffshoreUsdCnhConvertibleFixedFxParityAndSblcSpec {
         sblc_bank_default_probability_annual: f64,
         fx_forward_hedge_cost_annual_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = listing_bridge(ctx)?;
         let spec = Self {
             offshore_cb_price_100_usd: bridge.effective_dirty_price_per_100,
             underlying_share_spot_local_ccy: ctx.market.spot,
@@ -1473,25 +1515,33 @@ pub fn evaluate_cb_cross_currency_offshore_usd_cnh_convertible_fixed_fx_parity_a
         return Err(invalid());
     }
 
-    let fixed_fx_conversion_ratio_per_100_usd =
-        (100.0 * spec.contractual_fixed_fx_local_per_usd) / spec.conversion_price_local_ccy;
-    let unadjusted_fixed_fx_parity_100_usd =
-        (100.0 * spec.underlying_share_spot_local_ccy) / spec.conversion_price_local_ccy;
-    let spot_fx_mark_to_market_parity_100_usd = unadjusted_fixed_fx_parity_100_usd
-        * (spec.contractual_fixed_fx_local_per_usd / spec.current_spot_fx_local_per_usd);
-    let fixed_vs_spot_fx_quanto_basis_100_usd =
-        spot_fx_mark_to_market_parity_100_usd - unadjusted_fixed_fx_parity_100_usd;
+    let fixed_fx_conversion_ratio_per_100_usd = mul_ratio(
+        100.,
+        spec.contractual_fixed_fx_local_per_usd,
+        spec.conversion_price_local_ccy,
+    );
+    let (
+        unadjusted_fixed_fx_parity_100_usd,
+        spot_fx_mark_to_market_parity_100_usd,
+        fixed_vs_spot_fx_quanto_basis_100_usd,
+    ) = fixed_fx_parity(
+        spec.underlying_share_spot_local_ccy,
+        spec.conversion_price_local_ccy,
+        spec.contractual_fixed_fx_local_per_usd,
+        spec.current_spot_fx_local_per_usd,
+    );
     let bank_survival_prob =
         (-spec.sblc_bank_default_probability_annual * spec.remaining_years).exp();
-    let survival_weighted_sblc_bond_floor_100_usd = bank_survival_prob
-        * spec.sblc_bank_enhanced_bond_floor_100_usd
-        + (1.0 - bank_survival_prob) * spec.standalone_unenhanced_bond_floor_100_usd;
-    let sblc_credit_enhancement_uplift_100_usd =
-        survival_weighted_sblc_bond_floor_100_usd - spec.standalone_unenhanced_bond_floor_100_usd;
+    let sblc_credit_enhancement_uplift_100_usd = bank_survival_prob
+        * (spec.sblc_bank_enhanced_bond_floor_100_usd
+            - spec.standalone_unenhanced_bond_floor_100_usd);
+    let survival_weighted_sblc_bond_floor_100_usd =
+        spec.standalone_unenhanced_bond_floor_100_usd + sblc_credit_enhancement_uplift_100_usd;
     let fx_hedged_effective_conversion_parity_100_usd = spot_fx_mark_to_market_parity_100_usd
         * (-spec.fx_forward_hedge_cost_annual_rate * spec.remaining_years).exp();
-    let cross_currency_conversion_premium_rate =
-        spec.offshore_cb_price_100_usd / spot_fx_mark_to_market_parity_100_usd - 1.0;
+    let cross_currency_conversion_premium_rate = (spec.offshore_cb_price_100_usd
+        - spot_fx_mark_to_market_parity_100_usd)
+        / spot_fx_mark_to_market_parity_100_usd;
     let net_offshore_parity_arbitrage_edge_100_usd = fx_hedged_effective_conversion_parity_100_usd
         .max(survival_weighted_sblc_bond_floor_100_usd)
         - spec.offshore_cb_price_100_usd;

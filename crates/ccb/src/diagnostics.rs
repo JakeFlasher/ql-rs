@@ -132,6 +132,28 @@ pub struct ModelDiagnostics {
 }
 
 impl ModelDiagnostics {
+    /// Rolled, fully settled claims retain the exercise ledger for replay.
+    pub(crate) fn settled(contract: &crate::resolve::ResolvedConvertibleBond) -> Self {
+        let mut report = Self::for_contract(contract);
+        report.capability.mode = "settled".into();
+        report.boundaries.policy = "no remaining claim".into();
+        report
+    }
+
+    pub(crate) fn for_contract(contract: &crate::resolve::ResolvedConvertibleBond) -> Self {
+        // The public event rows and priority policy may have changed since
+        // resolution. Stamp the ledger used for this valuation.
+        let mut report = Self::baseline(contract.current_event_version());
+        report.action_trace.event_count = contract.event_book.events.len();
+        report
+    }
+
+    pub(crate) fn matches_ledger(&self, version: &EventLedgerVersion, count: usize) -> bool {
+        self.event_state_version == *version
+            && self.action_trace.event_state_version == *version
+            && self.action_trace.event_count == count
+    }
+
     pub fn baseline(event_state_version: EventLedgerVersion) -> Self {
         Self {
             capability: CapabilityReport {
@@ -143,7 +165,7 @@ impl ModelDiagnostics {
             probabilities: ProbabilityDiagnostics::default(),
             event_state_version: event_state_version.clone(),
             action_trace: ActionTraceSummary {
-                event_state_version: event_state_version.clone(),
+                event_state_version,
                 event_count: 0,
                 probabilities: ProbabilityDiagnostics::default(),
             },

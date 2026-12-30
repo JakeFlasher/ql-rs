@@ -4,8 +4,8 @@ use crate::{
     FxAtmConvention, FxDeltaCalculator, FxDeltaConvention, FxDeltaError, FxOptionSide,
     FxSmileError, FxSmileInterpolation, FxSmileSection,
 };
-use ql_ad::{Real, TapeScope};
-use ql_curves::{CashflowDiscount, DatedCashflowError, YieldTermStructure};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
+use ql_curves::{CashflowDiscount, DatedCashflowError, YieldTermStructure, curve_time};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
 
@@ -112,7 +112,7 @@ impl<T: Real> DatedFxDeltaSurface<T> {
                 return Err(InvalidGrid);
             }
         }
-        let time = |d| terms.clock.year_fraction(terms.reference, d, None, None);
+        let time = |d| curve_time(&terms.clock, terms.reference, d);
         let times = dates.iter().map(|d| time(d.expiry)).collect::<Vec<_>>();
         if times[0] <= 0.
             || times.iter().any(|t| !t.is_finite())
@@ -170,19 +170,27 @@ impl<T: Real> DatedFxDeltaSurface<T> {
         }
         let (t0, t1) = (self.times[i - 1], self.times[i]);
         let (a, b) = (self.vols[i - 1][j], self.vols[i][j]);
-        let (v0, v1) = (a * a * t0, b * b * t1);
-        if t > t1 && v1.val() < v0.val() {
-            return Err(FxSurfaceError::InvalidValue);
-        }
-        let w = (t - t0) / (t1 - t0);
-        let variance = (v1 - v0).mul_add(T::from_f64(w), v0) / t;
-        let v = if variance.val() == 0.
-            && !a.has_nonzero_derivative_lanes()
-            && !b.has_nonzero_derivative_lanes()
-        {
+        let v = if a.val() == 0. && b.val() == 0. {
+            if a.has_nonzero_derivative_lanes() || b.has_nonzero_derivative_lanes() {
+                return Err(FxSurfaceError::InvalidValue);
+            }
             T::zero()
+        } else if t < t1 {
+            // Annualize the interpolation weights before taking the norm.
+            let wa = (t1 - t) / (t1 - t0) * (t0 / t);
+            let wb = (t - t0) / (t1 - t0) * (t1 / t);
+            ql_math::scaled_math::hypot(a * wa.sqrt(), b * wb.sqrt())
         } else {
-            variance.sqrt()
+            // Keep the last total variance separate from its extrapolated
+            // increment, including the zero-slope limit at very long times.
+            let scale = a.val().max(b.val()).max(f64::MIN_POSITIVE);
+            let inv_sq = Wide::from_f64(1.) / scale / scale;
+            let increment = T::sum_products(&[(inv_sq * t1, [b, b]), (-inv_sq * t0, [a, a])]);
+            if increment.val() < 0. {
+                return Err(FxSurfaceError::InvalidValue);
+            }
+            let level = T::sum_products(&[(inv_sq * t1 / t, [b, b])]);
+            (level + increment * ((t - t1) / t / (t1 - t0))).sqrt() * scale
         };
         v.all_lanes_finite()
             .then_some(v)
@@ -198,8 +206,20 @@ impl<T: Real> DatedFxDeltaSurface<T> {
             self.terms.short
         }
     }
-    fn section(&self, t: f64, spot: T, dd: T, df: T) -> Result<FxSmileSection<T>, FxSurfaceError> {
-        let reg = self.convention(t);
+    fn dated_convention(&self, expiry: Date) -> FxSmileConvention {
+        self.terms
+            .switch
+            .filter(|(first, _)| expiry >= *first)
+            .map_or(self.terms.short, |(_, long)| long)
+    }
+    fn section(
+        &self,
+        t: f64,
+        reg: FxSmileConvention,
+        spot: T,
+        dd: T,
+        df: T,
+    ) -> Result<FxSmileSection<T>, FxSurfaceError> {
         let mut knots = Vec::with_capacity(self.buckets.len());
         for (j, b) in self.buckets.iter().enumerate() {
             let v = self.bucket_vol(t, j)?;
@@ -225,7 +245,7 @@ impl<T: Real> DatedFxDeltaSurface<T> {
             self.terms.flat_wings,
         )?)
     }
-    fn date_time(&self, d: FxSmileDate, allow: bool) -> Result<(f64, Date), FxSurfaceError> {
+    fn date_time(&self, d: FxSmileDate, allow: bool) -> Result<(f64, FxSmileDate), FxSurfaceError> {
         let last = *self.dates.last().unwrap();
         if d.expiry < self.terms.reference
             || d.delivery < d.expiry
@@ -237,12 +257,10 @@ impl<T: Real> DatedFxDeltaSurface<T> {
             d.expiry > last.expiry && self.terms.time_tail == FxSmileTimeTail::FlatVolatility;
         let eff = if frozen { last } else { d };
         let t = self.time(
-            self.terms
-                .clock
-                .year_fraction(self.terms.reference, eff.expiry, None, None),
+            curve_time(&self.terms.clock, self.terms.reference, eff.expiry),
             allow,
         )?;
-        Ok((t, eff.delivery))
+        Ok((t, eff))
     }
     fn discounts(
         &self,
@@ -266,9 +284,9 @@ impl<T: Real> DatedFxDeltaSurface<T> {
         allow: bool,
     ) -> Result<FxSmileSection<T>, FxSurfaceError> {
         TapeScope::rollback_on_err(|| {
-            let (t, delivery) = self.date_time(d, allow)?;
-            let (dd, df) = self.discounts(delivery, m)?;
-            self.section(t, m.spot, dd, df)
+            let (t, effective) = self.date_time(d, allow)?;
+            let (dd, df) = self.discounts(effective.delivery, m)?;
+            self.section(t, self.dated_convention(effective.expiry), m.spot, dd, df)
         })
     }
     /// None requests the quoted ATM bucket directly, or the ATMF smile if
@@ -281,12 +299,19 @@ impl<T: Real> DatedFxDeltaSurface<T> {
         allow: bool,
     ) -> Result<T, FxSurfaceError> {
         TapeScope::rollback_on_err(|| {
-            let (t, delivery) = self.date_time(d, allow)?;
+            let (t, effective) = self.date_time(d, allow)?;
             if let (None, Some(j)) = (strike, self.atm) {
                 return self.bucket_vol(t, j);
             }
-            let (dd, df) = self.discounts(delivery, m)?;
-            self.value(t, strike, m.spot, dd, df)
+            let (dd, df) = self.discounts(effective.delivery, m)?;
+            self.value(
+                t,
+                self.dated_convention(effective.expiry),
+                strike,
+                m.spot,
+                dd,
+                df,
+            )
         })
     }
     /// Roll the quoted 25P/ATM/25C *bucket vols* to the requested expiry,
@@ -301,10 +326,7 @@ impl<T: Real> DatedFxDeltaSurface<T> {
     ) -> Result<crate::FxVvAnchors<T>, FxSurfaceError> {
         TapeScope::rollback_on_err(|| {
             let (u, _) = self.date_time(d, allow)?;
-            let t = self
-                .terms
-                .clock
-                .year_fraction(self.terms.reference, d.expiry, None, None);
+            let t = curve_time(&self.terms.clock, self.terms.reference, d.expiry);
             let (dd, df) = self.discounts(d.delivery, m)?;
             let vol = |b: FxDeltaBucket| {
                 self.buckets
@@ -318,7 +340,7 @@ impl<T: Real> DatedFxDeltaSurface<T> {
                 vol(FxDeltaBucket::Atm)?,
                 vol(FxDeltaBucket::Call(0.25))?,
             ];
-            let c = self.convention(t);
+            let c = self.dated_convention(d.expiry);
             Ok(crate::FxVvAnchors::new(
                 m.spot,
                 dd,
@@ -351,6 +373,7 @@ impl<T: Real> DatedFxDeltaSurface<T> {
             }
             self.value(
                 u,
+                self.convention(u),
                 strike,
                 spot,
                 domestic.discount_factor(u),
@@ -358,12 +381,20 @@ impl<T: Real> DatedFxDeltaSurface<T> {
             )
         })
     }
-    fn value(&self, t: f64, k: Option<T>, spot: T, dd: T, df: T) -> Result<T, FxSurfaceError> {
+    fn value(
+        &self,
+        t: f64,
+        reg: FxSmileConvention,
+        k: Option<T>,
+        spot: T,
+        dd: T,
+        df: T,
+    ) -> Result<T, FxSurfaceError> {
         if k.is_some_and(|v| !v.all_lanes_finite() || v.val() <= 0.) {
             return Err(FxSurfaceError::OutOfRange);
         }
-        self.section(t, spot, dd, df)?
-            .volatility(k.unwrap_or_else(|| spot * (df / dd)))
+        self.section(t, reg, spot, dd, df)?
+            .volatility(k.unwrap_or_else(|| crate::fx_forward_rate(spot, dd, df)))
             .map_err(Into::into)
     }
 }

@@ -757,6 +757,224 @@ fn test3_im_schedule_supervisory_rates_ngr_identities_and_simm_comparison() {
 }
 
 #[test]
+fn collateral_profile_means_stay_finite_and_pending_calls_are_checked() {
+    let mut cube = NpvCube::try_new(1, vec![1.], 2).unwrap();
+    let immediate = CollateralAccountConfig::zero_threshold(0.);
+    let lagged = CollateralAccountConfig::zero_threshold(0.5);
+    for value in [f64::MAX, -f64::MAX] {
+        cube.data.fill(value);
+        let settled = simulate_collateral_account_cube(&cube, &immediate).unwrap();
+        assert_eq!(settled.expected_collateral_balance[0][0], value);
+        let pending = simulate_collateral_account_cube(&cube, &lagged).unwrap();
+        assert_eq!(pending.expected_positive_exposure[0][0], value.max(0.));
+        assert_eq!(pending.expected_negative_exposure[0][0], (-value).max(0.));
+    }
+    // A transfer can overflow even though its settlement falls after the grid.
+    let bad = lagged.with_independent_amount(-f64::MAX);
+    assert!(simulate_collateral_account_cube(&cube, &bad).is_err());
+    cube.times[0] = f64::MAX;
+    let bad = CollateralAccountConfig::zero_threshold(f64::MAX);
+    assert!(simulate_collateral_account_cube(&cube, &bad).is_err());
+}
+
+#[test]
+fn scaled_settled_accrual_retains_the_third_rate_derivative() {
+    type J = ql_ad::Jet1<ql_ad::Dual2<1>>;
+    let cube = NpvCube::new(1, vec![1.], 1);
+    for (balance, rate) in [(1e-310, 720.), (1e300, -710.)] {
+        let r = J {
+            v: ql_ad::Dual2::variable(rate, 0),
+            dv: ql_ad::Dual2::one(),
+        };
+        let config = CollateralAccountConfig::zero_threshold(0.)
+            .with_accrual_rate(r)
+            .with_initial_balance(J::from_f64(balance))
+            .with_mtas(J::from_f64(1e20), J::from_f64(1e20));
+        let amount = simulate_collateral_account_cube(&cube, &config)
+            .unwrap()
+            .collateral_cube
+            .data[0];
+        let factor = (rate * 0.5).exp();
+        let expected = balance * factor * factor;
+        for x in [
+            amount.v.val,
+            amount.dv.val,
+            amount.dv.d1[0],
+            amount.dv.d2[0][0],
+        ] {
+            assert_close(x, expected, 1e-14, 0., "settled collateral");
+        }
+    }
+    // Both exp(−800) and the cube of the seed are out of range.
+    let seed = 1e105;
+    let rate = J {
+        v: ql_ad::Dual2::variable(0., 0) * seed - 800.,
+        dv: ql_ad::Dual2::from_value(seed),
+    };
+    let cfg = CollateralAccountConfig::zero_threshold(0.)
+        .with_accrual_rate(rate)
+        .with_initial_balance(J::one())
+        .with_mtas(J::one(), J::one());
+    let c = simulate_collateral_account_cube(&cube, &cfg).unwrap();
+    assert_close(
+        c.collateral_cube.data[0].dv.d2[0][0],
+        3.667_874_584_177_687e-33,
+        1e-14,
+        0.,
+        "scaled seed",
+    );
+}
+
+#[test]
+fn collateral_settlement_depends_only_on_the_observed_prefix() {
+    let balances = |dates, lag: f64| {
+        let mut cube = NpvCube::new(1, dates, 1);
+        cube.data.fill(100.);
+        simulate_collateral_account_cube(&cube, &CollateralAccountConfig::zero_threshold(lag))
+            .unwrap()
+            .collateral_cube
+            .data
+    };
+    for (request, lag, before) in [(0., 1_f64.next_up(), 1.), (0.25, 0.5, 0.75_f64.next_down())] {
+        let short = balances(vec![request, before], lag);
+        let long = balances(vec![request, before, request + lag], lag);
+        assert_eq!(long, [0., 0., 100.]);
+        assert_eq!(short, long[..2]);
+    }
+
+    // Both dates and lag are integral ticks. Adding the two rounded
+    // operands as years would postpone the seventh call by one tick.
+    let dt = 1.0 / 26.;
+    let times = (1..=9).map(|k| k as f64 * dt).collect();
+    let mut cube = NpvCube::new(1, times, 1);
+    cube.data[6..].fill(100.);
+    let cfg = CollateralAccountConfig::zero_threshold(2. * dt);
+    let report = simulate_collateral_account_cube(&cube, &cfg).unwrap();
+    assert_eq!(report.collateral_cube.data[6..], [0., 0., 100.]);
+    // Grids can also be constructed by dividing integer counts by a basis.
+    assert_eq!(balances(vec![0.1, 0.2, 0.3], 0.2), [0., 0., 100.]);
+    // At tick three only the multiplication grid remains possible. An
+    // observation just before the sixth tick must not release the transfer.
+    let mut times: Vec<_> = (1..=6).map(|i| i as f64 * 0.1).collect();
+    times.insert(5, 0.6);
+    let mut cube = NpvCube::new(1, times, 1);
+    cube.data[3..].fill(100.);
+    let cfg = CollateralAccountConfig::zero_threshold(0.2);
+    let report = simulate_collateral_account_cube(&cube, &cfg).unwrap();
+    assert_eq!(report.collateral_cube.data[5..], [0., 100.]);
+}
+
+#[test]
+fn deleting_the_largest_trade_preserves_the_remaining_signed_exposure() {
+    let f = Dual::<1>::from_value;
+    let spec = BilateralFundingSpec {
+        lgd_counterparty: f(1.),
+        lgd_own: f(1.),
+        funding_borrow_spread: f(0.),
+        funding_lend_spread: f(0.),
+        collateral_pay_spread: f(0.),
+        collateral_rec_spread: f(0.),
+        close_out: XvaCloseOutConvention::RiskFree,
+    };
+    let allocate = |trades: &[NpvCube<Dual<1>>]| {
+        try_allocate_netting_set_xva(
+            trades,
+            None,
+            &[f(1.)],
+            &[f(0.5)],
+            &[f(0.5)],
+            f(0.),
+            f(0.),
+            &spec,
+            XvaAllocationMethod::IncrementalStandalone,
+        )
+        .unwrap()
+    };
+    let flat = |x| {
+        let mut cube = NpvCube::new(1, vec![1.], 1);
+        cube.data[0] = x;
+        cube
+    };
+    for sign in [1., -1.] {
+        let small = flat(Dual::variable(-sign, 0));
+        let reference = allocate(std::slice::from_ref(&small));
+        let large = flat(f(sign * 1e20));
+        for i in [0, 1] {
+            let mut trades = [large.clone(), small.clone()];
+            trades.swap(0, i);
+            let r = allocate(&trades);
+            let a = &r.trade_allocations[i];
+            for (actual, total, remaining) in [
+                (
+                    a.allocated_epe[0],
+                    r.netting_set_epe[0],
+                    reference.netting_set_epe[0],
+                ),
+                (
+                    a.allocated_ene[0],
+                    r.netting_set_ene[0],
+                    reference.netting_set_ene[0],
+                ),
+                (a.cva, r.netting_set_xva.cva, reference.netting_set_xva.cva),
+                (a.dva, r.netting_set_xva.dva, reference.netting_set_xva.dva),
+            ] {
+                let expected = total - remaining;
+                assert_eq!((actual.val, actual.d), (expected.val, expected.d));
+            }
+        }
+    }
+}
+
+#[test]
+fn csa_retains_thresholds_and_settled_calls_across_offsetting_marks() {
+    let c = Dual::<2>::from_value;
+    for sign in [1., -1.] {
+        let mut cube = NpvCube::new(1, vec![1., 2., 3., 4.], 1);
+        cube.data = [1e20, 10., 10., 10.].map(|x| c(sign * x)).to_vec();
+        let threshold = Dual::variable(4., 0);
+        let ia = Dual::variable(1., 1);
+        for lag in [0., 1.] {
+            let config = CollateralAccountConfig::zero_threshold(lag)
+                .with_thresholds(threshold, threshold)
+                .with_independent_amount(ia);
+            let report = simulate_collateral_account_cube(&cube, &config).unwrap();
+            let k = lag as usize;
+            let first = report.collateralized_exposure_cube.data[k];
+            if lag == 0. {
+                assert_eq!(first.into_parts(), (threshold * sign - ia).into_parts());
+            }
+            let settled = report.collateral_cube.data[1 + k];
+            assert_eq!(settled.val, sign * 6. + 1.);
+            assert_eq!(settled.d, [-sign, 1.]);
+            assert_eq!(
+                report.collateralized_exposure_cube.data[1 + k].into_parts(),
+                (threshold * sign - ia).into_parts()
+            );
+        }
+    }
+}
+
+#[test]
+fn csa_preserves_small_net_trades_and_interest_at_settlement() {
+    let trades = [1e20, 2., -1e20].map(|mark| {
+        let mut c = NpvCube::new(1, vec![1.], 1);
+        c.data.fill(mark);
+        c
+    });
+    let cfg = CollateralAccountConfig::zero_threshold(0.).with_thresholds(100., 100.);
+    let net = simulate_collateral_account_from_trade_cubes(&trades, &cfg).unwrap();
+    assert_eq!(net.collateralized_exposure_cube.data[0], 2.);
+
+    // At t=2 the reduction to five has been requested but earns no interest.
+    // The full settled balance accrues one unit before the reduction at t=3.
+    let mut cube = NpvCube::new(1, vec![1., 2., 3.], 1);
+    cube.data = vec![1e20, 5., 5.];
+    let cfg = CollateralAccountConfig::zero_threshold(1.).with_accrual_rate(1e-20);
+    let r = simulate_collateral_account_cube(&cube, &cfg).unwrap();
+    assert_eq!(r.collateral_cube.data, [0., 1e20, 6.]);
+}
+
+#[test]
 fn test4_csa_collateral_account_mpor_lag_spike_and_asymmetric_rules() {
     // Biweekly grid over 10 steps (dt = 1/26 year ~ 14 days).
     let dt = 1.0 / 26.0;
@@ -1655,4 +1873,207 @@ fn test7_crif_canonicalization_label_stripping_param_dedup_and_empty_hazard_guar
         hazard_rates: vec![],
     };
     assert_eq!(empty_haz.survival_probability(2.5), 1.0);
+}
+
+#[test]
+fn duplicate_simm_parameters_must_agree_on_risk() {
+    use ql_ad::Dual2;
+    use ql_xva::CrifSimmError;
+
+    fn evaluate<T: Real>(kind: CrifRiskType, a: T, b: T) -> Result<T, CrifSimmError> {
+        let row = |rt, amount| {
+            CrifRecord::new(
+                "x",
+                SimmProductClass::RatesFx,
+                rt,
+                "RatesFX",
+                "",
+                "",
+                "",
+                "USD",
+                amount,
+            )
+        };
+        let rows = [
+            row(CrifRiskType::Notional, T::from_f64(5_000_000.)),
+            row(kind, a),
+            row(kind, b),
+        ];
+        try_evaluate_crif_simm_portfolio(&rows, SimmVersion::V2_8, "USD", &BTreeMap::new())
+            .map(|report| report.total_im)
+    }
+
+    let x = Dual2::<1>::variable(2., 0);
+    let im = evaluate(CrifRiskType::AddOnNotionalFactor, x, x).unwrap();
+    assert_eq!((im.val, im.d1[0]), (100_000., 50_000.));
+    let _guard = TapeScope::guard_with_hessian();
+    let (a, b) = TapeScope::with_active(|t| (t.input(2.), t.input(2.)));
+    for kind in [
+        CrifRiskType::AddOnNotionalFactor,
+        CrifRiskType::ProductClassMultiplier,
+    ] {
+        assert!(evaluate(kind, 2., 2. + 1e-12).is_ok());
+        let mut changed = x;
+        changed.d2[0][0] = 1.;
+        for other in [Dual2::from_f64(2.), changed] {
+            for (p, q) in [(x, other), (other, x)] {
+                assert!(matches!(
+                    evaluate(kind, p, q),
+                    Err(CrifSimmError::InvalidRecord(_))
+                ));
+            }
+        }
+        assert!(evaluate(kind, a, a).is_ok());
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(matches!(
+            evaluate(kind, a, b),
+            Err(CrifSimmError::InvalidRecord(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    }
+}
+
+#[test]
+fn signed_crif_and_schedule_offsets_preserve_price_and_active_risk() {
+    use ql_ad::Dual2;
+    let x = Dual2::<1>::variable(1., 0);
+    let net = x * x;
+    for offset in [Dual2::from_f64(1e17), (net - 1.) * 1e17] {
+        let signed = [offset, net, -offset];
+        for (version, weight) in [
+            (SimmVersion::V2_6, 60.),
+            (SimmVersion::V2_7, 61.),
+            (SimmVersion::V2_8, 61.),
+        ] {
+            let inputs = signed.map(|a| {
+                CrifRecord::new(
+                    "x",
+                    SimmProductClass::RatesFx,
+                    CrifRiskType::IRCurve,
+                    "USD",
+                    "1",
+                    "5y",
+                    "OIS",
+                    "USD",
+                    a,
+                )
+            });
+            let report =
+                try_evaluate_crif_simm_portfolio(&inputs, version, "USD", &BTreeMap::new())
+                    .unwrap();
+            for side in [report.call, report.post] {
+                assert_eq!(side.total_im.val, weight);
+                assert!((side.total_im.d1[0] - 2. * weight).abs() < 1e-12);
+                assert!((side.total_im.d2[0][0] - 2. * weight).abs() < 1e-12);
+            }
+        }
+        let trades = signed.map(|a| ImScheduleTrade {
+            trade_id: "x".into(),
+            asset_class: ImScheduleAssetClass::Rates,
+            notional: Dual2::from_f64(100.),
+            present_value: a,
+            maturity_years: 1.,
+        });
+        let schedule = try_evaluate_im_schedule(&trades).unwrap();
+        let nrc = schedule.call.net_replacement_cost;
+        assert_eq!((nrc.val, nrc.d1, nrc.d2), (1., [2.], [[2.]]));
+        assert_eq!(schedule.post.net_replacement_cost.val, 0.);
+    }
+}
+
+#[test]
+fn same_name_vega_and_curvature_keep_their_distinct_expiry_offsets() {
+    use CrifRiskType::*;
+    use ql_ad::Dual2;
+    let x = Dual2::<1>::variable(1., 0);
+    for (rt, name, bucket) in [
+        (EquityVol, "ACME", "11"),
+        (CommodityVol, "GOLD", "1"),
+        (FXVol, "EURUSD", ""),
+        (InflationVol, "USD", ""),
+    ] {
+        for curvature in [false, true] {
+            let run = |offset: Dual2<1>| {
+                // One year has twice the curvature weight of two years.
+                let opposite = if curvature { -offset * 2. } else { -offset };
+                let records: Vec<_> = [offset, x * x, opposite]
+                    .into_iter()
+                    .zip(["1y", "2w", "2y"])
+                    .map(|(a, t)| {
+                        CrifRecord::new(
+                            "x",
+                            SimmProductClass::RatesFx,
+                            rt,
+                            name,
+                            bucket,
+                            t,
+                            "",
+                            "USD",
+                            a,
+                        )
+                    })
+                    .collect();
+                let r = try_evaluate_crif_simm_portfolio(
+                    &records,
+                    SimmVersion::V2_8,
+                    "USD",
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                let pc = &r.call.product_classes[&SimmProductClass::RatesFx];
+                let risks = match rt {
+                    EquityVol => pc.equity,
+                    CommodityVol => pc.commodity,
+                    FXVol => pc.fx,
+                    _ => pc.interest_rate,
+                };
+                if curvature {
+                    risks.curvature
+                } else {
+                    risks.vega
+                }
+            };
+            let direct = run(Dual2::zero());
+            for offset in [Dual2::from_f64(1e17), (x * x - 1.) * 1e17] {
+                let got = run(offset);
+                assert_eq!(got.val, direct.val, "{rt:?}");
+                assert_eq!(got.d1, direct.d1, "{rt:?}");
+                assert_eq!(got.d2, direct.d2, "{rt:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn concentration_root_can_fit_when_the_ratio_overflows() {
+    use ql_ad::Dual2;
+    let x = Dual2::<1>::variable(1e15, 0);
+    let fx = 1e-310;
+    let rec = CrifRecord::new(
+        "x",
+        SimmProductClass::RatesFx,
+        CrifRiskType::IRCurve,
+        "USD",
+        "1",
+        "5y",
+        "OIS",
+        "EUR",
+        x,
+    );
+    let report = try_evaluate_crif_simm_portfolio(
+        &[rec],
+        SimmVersion::V2_8,
+        "EUR",
+        &BTreeMap::from([("USD".to_string(), Dual2::from_f64(fx))]),
+    )
+    .unwrap();
+    let expected = 61. * x.val * x.val.sqrt() / (220e6 * fx).sqrt();
+    let y = report.call.total_im;
+    for (a, b) in [
+        (y.val, expected),
+        (y.d1[0], 1.5 * expected / x.val),
+        (y.d2[0][0], 0.75 * expected / x.val / x.val),
+    ] {
+        assert!((a / b - 1.).abs() < 1e-13, "{a} {b}");
+    }
 }

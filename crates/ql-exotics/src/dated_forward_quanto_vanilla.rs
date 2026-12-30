@@ -9,9 +9,11 @@ use ql_ad::{Real, TapeScope};
 use ql_instruments::{
     CashflowDiscount, DatedCashflowError, DatedEquityMarketError, EquityVarianceCurve,
 };
-use ql_models::ql_curves::YieldTermStructure;
+use ql_models::ql_curves::{YieldTermStructure, curve_time, forecast_log_growth};
 use ql_time::{Date, DayCounter};
-use ql_vol::{PiecewiseBlackVarianceSurface, PiecewiseSurfaceError, black76_undiscounted};
+use ql_vol::{
+    PiecewiseBlackVarianceSurface, PiecewiseSurfaceError, SurfaceDate, black76_with_difference,
+};
 use thiserror::Error;
 
 #[derive(Clone, Debug, PartialEq, Error)]
@@ -98,117 +100,258 @@ impl<'a, T: Real> ForwardVolSource<'a, T> {
         }
     }
 
-    /// Forward integrated variance $\int_{d_1}^{d_2} \sigma(u)^2\,du$ for `as_of <= d1 <= d2`.
+    /// Variance, standard deviation, and any active zero erased by squaring.
     fn forward_variance(
-        &self,
+        self,
         as_of: Date,
         d1: Date,
         d2: Date,
         log_moneyness: T,
         clock: &DayCounter,
-    ) -> Result<T, ForwardQuantoVanillaError> {
-        if d2 < d1 || d1 < as_of {
-            return Err(ForwardQuantoVanillaError::InvalidInput(
-                "invalid forward variance interval",
-            ));
-        }
+    ) -> Result<(T, T, bool), ForwardQuantoVanillaError> {
         if d1 == d2 {
-            return Ok(T::zero());
+            return Ok((T::zero(), T::zero(), false));
         }
-        let t1 = clock.year_fraction(as_of, d1, None, None);
-        let t2 = clock.year_fraction(as_of, d2, None, None);
-        if !t1.is_finite() || !t2.is_finite() || t2 < t1 {
-            return Err(ForwardQuantoVanillaError::InvalidInput(
-                "non-monotone forward variance clock",
-            ));
-        }
-        match *self {
-            Self::Constant(v) => Ok(v * v * (t2 - t1)),
-            Self::PiecewiseConstant { step_dates, vols } => {
-                let step_times: Vec<f64> = step_dates
-                    .iter()
-                    .map(|&d| clock.year_fraction(as_of, d, None, None))
-                    .collect();
-                let mut acc = T::zero();
-                for (i, &vi) in vols.iter().enumerate() {
-                    let lo = if i == 0 { 0.0 } else { step_times[i - 1] };
-                    let hi = step_times.get(i).copied().unwrap_or(f64::INFINITY);
-                    let a = t1.max(lo);
-                    let b = t2.min(hi);
-                    if b > a {
-                        acc += vi * vi * (b - a);
-                    }
-                }
-                Ok(acc)
+        let (t1, t2) = times(as_of, d1, d2, clock)?;
+        let from_total = |w: T| {
+            if w.val() > 0. {
+                (w, w.sqrt(), false)
+            } else {
+                (w, T::zero(), w.has_nonzero_derivative_lanes())
             }
-            Self::VarianceCurve(vc) => Ok(vc.variance_increment(d1, d2)?),
-            Self::VolSurface(surf) => {
-                let w2 = surf.total_variance_at_log_moneyness(T::from_f64(t2), log_moneyness)?;
-                let w1 = if t1 == 0.0 {
-                    T::zero()
-                } else {
-                    surf.total_variance_at_log_moneyness(T::from_f64(t1), log_moneyness)?
-                };
-                let diff = w2 - w1;
-                if diff.val() < -1e-12 {
-                    return Err(ForwardQuantoVanillaError::InvalidInput(
-                        "negative forward variance on volatility surface",
-                    ));
+        };
+        match self {
+            Self::Constant(v) => Ok((
+                v * v * (t2 - t1),
+                v * (t2 - t1).sqrt(),
+                t2 > t1 && v.val() == 0. && v.has_nonzero_derivative_lanes(),
+            )),
+            Self::PiecewiseConstant { step_dates, vols } => {
+                let mut variance = T::zero();
+                let mut active_zero = false;
+                let intervals = || vol_intervals(as_of, t1, t2, step_dates, vols, clock);
+                for (v, a, b) in intervals() {
+                    variance += v * v * (b - a);
+                    active_zero |= v.val() == 0. && v.has_nonzero_derivative_lanes();
                 }
-                Ok(
-                    if diff.val() < 0.0 && !diff.has_nonzero_derivative_lanes() {
-                        T::zero()
-                    } else {
-                        diff
-                    },
-                )
+                if variance.val() >= f64::MIN_POSITIVE {
+                    return Ok(from_total(variance));
+                }
+                // The variance can underflow while the premium and its vega are finite.
+                let (v, dt): (Vec<_>, Vec<_>) = intervals().map(|(v, a, b)| (v, b - a)).unzip();
+                let std_dev = v
+                    .iter()
+                    .zip(&dt)
+                    .fold(0.0_f64, |s, (x, t)| s.hypot(x.val() * t.sqrt()));
+                let sigma = if std_dev > 0. {
+                    crate::volatility_jet(&v, &dt, 1., std_dev)
+                } else {
+                    T::zero()
+                };
+                Ok((variance, sigma, active_zero))
+            }
+            Self::VarianceCurve(vc) => Ok(from_total(vc.variance_increment(d1, d2)?)),
+            Self::VolSurface(surf) => {
+                let start = surface_time(surf, d1, t1)?;
+                let end = surface_time(surf, d2, t2)?;
+                let w2 = surf.total_variance_at_log_moneyness(end, log_moneyness)?;
+                let w1 = surf.total_variance_at_log_moneyness(start, log_moneyness)?;
+                Ok(from_total(surface_increment(w2 - w1)?))
             }
         }
     }
 
-    /// True when the volatility source evaluates to zero variance on `[d1, d2]` while carrying
-    /// active derivative lanes that squaring `v * v` erases in first-order forward AD (`Dual`).
-    fn has_active_zero_vol_on(&self, as_of: Date, d1: Date, d2: Date, clock: &DayCounter) -> bool {
-        if d2 <= d1 || d1 < as_of {
-            return false;
-        }
-        let t1 = clock.year_fraction(as_of, d1, None, None);
-        let t2 = clock.year_fraction(as_of, d2, None, None);
-        if !t1.is_finite() || !t2.is_finite() || t2 <= t1 {
-            return false;
-        }
-        match *self {
-            Self::Constant(v) => v.val() == 0.0 && v.has_nonzero_derivative_lanes(),
+    // Volatility is constant between variance knots at fixed log-moneyness.
+    // Keep direct volatility inputs unsquared to preserve the derivative at zero.
+    fn vol_steps(
+        self,
+        as_of: Date,
+        d1: Date,
+        d2: Date,
+        log_moneyness: T,
+        clock: &DayCounter,
+    ) -> Result<Vec<(T, T)>, ForwardQuantoVanillaError> {
+        let (t1, t2) = times(as_of, d1, d2, clock)?;
+        let mut steps = Vec::new();
+        let mut last = T::from_f64(t1);
+        let mut add_variance = |end: T, variance: T| {
+            let dt = end - last;
+            if dt.val() < 0. || !dt.all_lanes_finite() || (dt.val() == 0. && variance.val() != 0.) {
+                return Err(ForwardQuantoVanillaError::InvalidInput(
+                    "incompatible volatility clocks",
+                ));
+            }
+            let vol = if variance.val() == 0. {
+                if variance.has_nonzero_derivative_lanes() {
+                    return Err(ForwardQuantoVanillaError::DeterministicKink);
+                }
+                T::zero()
+            } else {
+                (variance / dt).sqrt()
+            };
+            steps.push((end, vol));
+            last = end;
+            Ok(())
+        };
+        match self {
+            Self::Constant(v) => steps.push((T::from_f64(t2), v)),
             Self::PiecewiseConstant { step_dates, vols } => {
-                let step_times: Vec<f64> = step_dates
+                steps.extend(
+                    vol_intervals(as_of, t1, t2, step_dates, vols, clock)
+                        .map(|(v, _, end)| (T::from_f64(end), v)),
+                );
+            }
+            Self::VarianceCurve(vc) => {
+                let mut from = d1;
+                for to in vc
+                    .knot_dates()
                     .iter()
-                    .map(|&d| clock.year_fraction(as_of, d, None, None))
-                    .collect();
-                let mut any_pos = false;
-                let mut any_active_zero = false;
-                for (i, &vi) in vols.iter().enumerate() {
-                    let lo = if i == 0 { 0.0 } else { step_times[i - 1] };
-                    let hi = step_times.get(i).copied().unwrap_or(f64::INFINITY);
-                    let a = t1.max(lo);
-                    let b = t2.min(hi);
-                    if b > a {
-                        if vi.val() > 0.0 {
-                            any_pos = true;
-                        } else if vi.has_nonzero_derivative_lanes() {
-                            any_active_zero = true;
-                        }
+                    .copied()
+                    .filter(|&d| d1 < d && d < d2)
+                    .chain(std::iter::once(d2))
+                {
+                    let end = clock.year_fraction(as_of, to, None, None);
+                    add_variance(T::from_f64(end), vc.variance_increment(from, to)?)?;
+                    from = to;
+                }
+            }
+            Self::VolSurface(surf) => {
+                let start = surface_time(surf, d1, t1)?;
+                let end = surface_time(surf, d2, t2)?;
+                let mut w = surf.total_variance_at_log_moneyness(start, log_moneyness)?;
+                let mut push = |time, pricing_time| {
+                    let next = surf.total_variance_at_log_moneyness(time, log_moneyness)?;
+                    add_variance(pricing_time, surface_increment(next - w)?)?;
+                    w = next;
+                    Ok::<_, ForwardQuantoVanillaError>(())
+                };
+                for (i, &time) in surf.times().iter().enumerate() {
+                    if start.val() < time.val() && time.val() < end.val() {
+                        let pricing_time = if let Some(d) = surf.dates().get(i) {
+                            let date = Date::from_ymd(d.year, d.month, d.day).map_err(|_| {
+                                ForwardQuantoVanillaError::InvalidInput("surface knot date")
+                            })?;
+                            T::from_f64(curve_time(clock, as_of, date))
+                        } else {
+                            time
+                        };
+                        push(time, pricing_time)?;
                     }
                 }
-                !any_pos && any_active_zero
+                push(end, T::from_f64(t2))?;
             }
-            Self::VarianceCurve(_) | Self::VolSurface(_) => false,
         }
+        Ok(steps)
     }
 }
 
-/// Exact integrated covariance $\int_{d_1}^{d_2} \rho_{S,\text{FX}} \sigma_S(u) \sigma_{\text{FX}}(u)\,du$,
-/// avoiding `sqrt(sigma^2)` on constant/piecewise volatility inputs so AD lanes remain smooth across
-/// $\sigma_S = 0$ and $\sigma_{\text{FX}} = 0$.
+// Dated surfaces use their original ACT/365F axis. Only the covariance
+// integration grid uses the pricing clock shared by the two volatilities.
+pub(crate) fn surface_time<T: Real>(
+    surf: &PiecewiseBlackVarianceSurface<T>,
+    date: Date,
+    tenor: f64,
+) -> Result<T, PiecewiseSurfaceError> {
+    let Some(base) = surf.reference_date() else {
+        return Ok(T::from_f64(tenor));
+    };
+    let (year, month, day) = date.ymd();
+    Ok(T::from_f64(base.year_fraction_act365f(
+        SurfaceDate::from_ymd(year, month, day)?,
+    )))
+}
+
+fn times(
+    as_of: Date,
+    d1: Date,
+    d2: Date,
+    clock: &DayCounter,
+) -> Result<(f64, f64), ForwardQuantoVanillaError> {
+    let t1 = curve_time(clock, as_of, d1);
+    let t2 = curve_time(clock, as_of, d2);
+    if d1 < as_of || d2 < d1 || !t1.is_finite() || !t2.is_finite() || t2 < t1 {
+        return Err(ForwardQuantoVanillaError::InvalidInput(
+            "invalid forward variance interval",
+        ));
+    }
+    Ok((t1, t2))
+}
+
+fn surface_increment<T: Real>(diff: T) -> Result<T, ForwardQuantoVanillaError> {
+    if diff.val() < -1e-12 {
+        return Err(ForwardQuantoVanillaError::InvalidInput(
+            "negative forward variance on volatility surface",
+        ));
+    }
+    if diff.val() < 0. {
+        if diff.has_nonzero_derivative_lanes() {
+            return Err(ForwardQuantoVanillaError::DeterministicKink);
+        }
+        return Ok(T::zero());
+    }
+    Ok(diff)
+}
+
+fn vol_intervals<'a, T: Real>(
+    as_of: Date,
+    t1: f64,
+    t2: f64,
+    dates: &'a [Date],
+    vols: &'a [T],
+    clock: &'a DayCounter,
+) -> impl Iterator<Item = (T, f64, f64)> + 'a {
+    let mut lo = t1;
+    let ends = dates
+        .iter()
+        .map(move |&d| clock.year_fraction(as_of, d, None, None))
+        .chain(std::iter::once(t2));
+    vols.iter().zip(ends).filter_map(move |(&v, end)| {
+        let hi = end.min(t2);
+        if hi <= lo {
+            return None;
+        }
+        let interval = (v, lo, hi);
+        lo = hi;
+        Some(interval)
+    })
+}
+
+/// Integrate instantaneous log-return covariance on common curve cells.
+pub(crate) fn curve_covariance<T: Real>(
+    start: Date,
+    end: Date,
+    equity: &EquityVarianceCurve<T>,
+    fx: &EquityVarianceCurve<T>,
+    rho: T,
+) -> Result<T, ForwardQuantoVanillaError> {
+    let mut sum = T::zero();
+    for (a, b) in crate::curve_cells(
+        start,
+        end,
+        [equity.knot_dates(), fx.knot_dates()],
+        equity.clock().is_linear_in_days() && fx.clock().is_linear_in_days(),
+    ) {
+        let vs = equity.variance_increment(a, b)?;
+        let vx = fx.variance_increment(a, b)?;
+        if vs.val() == 0. || vx.val() == 0. {
+            if [vs, vx]
+                .iter()
+                .any(|v| v.val() == 0. && v.has_nonzero_derivative_lanes())
+            {
+                return Err(ForwardQuantoVanillaError::DeterministicKink);
+            }
+            continue;
+        }
+        sum += vs.sqrt() * vx.sqrt();
+    }
+    let covariance = rho * sum;
+    covariance
+        .all_lanes_finite()
+        .then_some(covariance)
+        .ok_or(ForwardQuantoVanillaError::Numerical)
+}
+
+/// Integrate the product of the two volatility schedules over their common cells.
 #[allow(clippy::too_many_arguments)]
 fn forward_integrated_covariance<T: Real>(
     as_of: Date,
@@ -220,162 +363,58 @@ fn forward_integrated_covariance<T: Real>(
     correlation: T,
     clock: &DayCounter,
 ) -> Result<T, ForwardQuantoVanillaError> {
-    if d2 < d1 || d1 < as_of {
-        return Err(ForwardQuantoVanillaError::InvalidInput(
-            "invalid covariance interval",
-        ));
-    }
     if d1 == d2 {
         return Ok(T::zero());
     }
-    let t1 = clock.year_fraction(as_of, d1, None, None);
-    let t2 = clock.year_fraction(as_of, d2, None, None);
-    if !t1.is_finite() || !t2.is_finite() || t2 < t1 {
-        return Err(ForwardQuantoVanillaError::InvalidInput(
-            "non-monotone covariance clock",
-        ));
+    let (t1, t2) = times(as_of, d1, d2, clock)?;
+    if let (ForwardVolSource::VarianceCurve(eq), ForwardVolSource::VarianceCurve(fx)) =
+        (eq_vol, fx_vol)
+    {
+        return curve_covariance(d1, d2, eq, fx, correlation);
     }
-
-    match (eq_vol, fx_vol) {
-        (ForwardVolSource::Constant(vs), ForwardVolSource::Constant(vx)) => {
-            Ok(correlation * vs * vx * (t2 - t1))
-        }
-        (
-            ForwardVolSource::PiecewiseConstant {
-                step_dates: ds,
-                vols: vs,
-            },
-            ForwardVolSource::Constant(vx),
-        ) => {
-            let ts: Vec<f64> = ds
-                .iter()
-                .map(|&d| clock.year_fraction(as_of, d, None, None))
-                .collect();
-            let mut sum = T::zero();
-            for (i, &v_i) in vs.iter().enumerate() {
-                let lo = if i == 0 { 0.0 } else { ts[i - 1] };
-                let hi = ts.get(i).copied().unwrap_or(f64::INFINITY);
-                let a = t1.max(lo);
-                let b = t2.min(hi);
-                if b > a {
-                    sum += v_i * vx * (b - a);
-                }
-            }
-            Ok(correlation * sum)
-        }
-        (
-            ForwardVolSource::Constant(vs),
-            ForwardVolSource::PiecewiseConstant {
-                step_dates: dx,
-                vols: vx,
-            },
-        ) => {
-            let tx: Vec<f64> = dx
-                .iter()
-                .map(|&d| clock.year_fraction(as_of, d, None, None))
-                .collect();
-            let mut sum = T::zero();
-            for (i, &v_i) in vx.iter().enumerate() {
-                let lo = if i == 0 { 0.0 } else { tx[i - 1] };
-                let hi = tx.get(i).copied().unwrap_or(f64::INFINITY);
-                let a = t1.max(lo);
-                let b = t2.min(hi);
-                if b > a {
-                    sum += vs * v_i * (b - a);
-                }
-            }
-            Ok(correlation * sum)
-        }
-        (
-            ForwardVolSource::PiecewiseConstant {
-                step_dates: ds,
-                vols: vs,
-            },
-            ForwardVolSource::PiecewiseConstant {
-                step_dates: dx,
-                vols: vx,
-            },
-        ) => {
-            let ts: Vec<f64> = ds
-                .iter()
-                .map(|&d| clock.year_fraction(as_of, d, None, None))
-                .collect();
-            let tx: Vec<f64> = dx
-                .iter()
-                .map(|&d| clock.year_fraction(as_of, d, None, None))
-                .collect();
-            let mut cuts = Vec::with_capacity(ts.len() + tx.len() + 2);
-            cuts.push(t1);
-            cuts.push(t2);
-            for &tau in ts.iter().chain(tx.iter()) {
-                if tau > t1 && tau < t2 {
-                    cuts.push(tau);
-                }
-            }
-            cuts.sort_by(f64::total_cmp);
-            cuts.dedup_by(|a, b| (*a - *b).abs() <= 1e-15);
-
-            let mut sum = T::zero();
-            for w in cuts.windows(2) {
-                let mid = 0.5 * (w[0] + w[1]);
-                let dt = w[1] - w[0];
-                let is = ts.partition_point(|&tau| tau <= mid).min(vs.len() - 1);
-                let ix = tx.partition_point(|&tau| tau <= mid).min(vx.len() - 1);
-                sum += vs[is] * vx[ix] * dt;
-            }
-            Ok(correlation * sum)
-        }
-        _ => {
-            let var_s = eq_vol.forward_variance(as_of, d1, d2, log_moneyness, clock)?;
-            let var_x = fx_vol.forward_variance(as_of, d1, d2, T::zero(), clock)?;
-            let sd_s = if var_s.val() == 0.0 {
-                if var_s.has_nonzero_derivative_lanes()
-                    || eq_vol.has_active_zero_vol_on(as_of, d1, d2, clock)
-                {
-                    return Err(ForwardQuantoVanillaError::DeterministicKink);
-                }
-                T::zero()
-            } else {
-                var_s.sqrt()
-            };
-            let sd_x = if var_x.val() == 0.0 {
-                if var_x.has_nonzero_derivative_lanes()
-                    || fx_vol.has_active_zero_vol_on(as_of, d1, d2, clock)
-                {
-                    return Err(ForwardQuantoVanillaError::DeterministicKink);
-                }
-                T::zero()
-            } else {
-                var_x.sqrt()
-            };
-            Ok(correlation * sd_s * sd_x)
-        }
+    if let (ForwardVolSource::Constant(vs), ForwardVolSource::Constant(vx)) = (eq_vol, fx_vol) {
+        return Ok(correlation * vs * vx * (t2 - t1));
     }
+    let eq = eq_vol.vol_steps(as_of, d1, d2, log_moneyness, clock)?;
+    let fx = fx_vol.vol_steps(as_of, d1, d2, T::zero(), clock)?;
+    let mut start = T::from_f64(t1);
+    let mut sum = T::zero();
+    let (mut i, mut j) = (0, 0);
+    while let (Some(&(s_end, vs)), Some(&(x_end, vx))) = (eq.get(i), fx.get(j)) {
+        let end = if s_end.val() <= x_end.val() {
+            s_end
+        } else {
+            x_end
+        };
+        sum += vs * vx * (end - start);
+        i += usize::from(s_end.val() == end.val());
+        j += usize::from(x_end.val() == end.val());
+        start = end;
+    }
+    Ok(correlation * sum)
 }
 
 #[inline]
 fn eval_black_undiscounted_checked<T: Real>(
     fwd: T,
     strike: T,
-    variance: T,
+    difference: T,
+    std_dev: T,
     active_zero_vol: bool,
     is_call: bool,
 ) -> Result<T, ForwardQuantoVanillaError> {
-    if variance.val() <= 0.0 {
-        let gap = if is_call { fwd - strike } else { strike - fwd };
-        if gap.val() == 0.0
-            && (gap.has_nonzero_derivative_lanes()
-                || variance.has_nonzero_derivative_lanes()
-                || active_zero_vol)
-        {
+    if std_dev.val() <= 0.0 {
+        let gap = if is_call { difference } else { -difference };
+        if gap.val() == 0.0 && (gap.has_nonzero_derivative_lanes() || active_zero_vol) {
             return Err(ForwardQuantoVanillaError::DeterministicKink);
         }
         return Ok(gap.max_val(T::zero()));
     }
-    Ok(black76_undiscounted(
+    Ok(black76_with_difference(
         fwd,
         strike,
-        variance.sqrt(),
+        difference,
+        std_dev,
         T::one(),
         is_call,
     ))
@@ -419,40 +458,53 @@ impl<T: Real> DatedForwardVanillaOption<T> {
         payout: ForwardVanillaPayout,
         notional: T,
     ) -> Result<Self, ForwardQuantoVanillaError> {
-        TapeScope::rollback_on_err(|| {
-            if !moneyness.all_lanes_finite()
-                || moneyness.val() <= 0.0
-                || !notional.all_lanes_finite()
-                || notional.val() <= 0.0
-                || expiry_date <= reset_date
-            {
-                return Err(ForwardQuantoVanillaError::InvalidInput(
-                    "DatedForwardVanillaOption requires moneyness > 0, notional > 0, and expiry_date > reset_date",
-                ));
-            }
-            Ok(Self {
-                moneyness,
-                reset_date,
-                expiry_date,
-                payment_date: expiry_date,
-                is_call,
-                payout,
-                notional,
-                known_reset_spot: None,
-            })
-        })
+        let option = Self {
+            moneyness,
+            reset_date,
+            expiry_date,
+            payment_date: expiry_date,
+            is_call,
+            payout,
+            notional,
+            known_reset_spot: None,
+        };
+        option.validate()?;
+        Ok(option)
+    }
+
+    fn validate(&self) -> Result<(), ForwardQuantoVanillaError> {
+        if !self.moneyness.all_lanes_finite()
+            || self.moneyness.val() <= 0.
+            || !self.notional.all_lanes_finite()
+            || self.notional.val() <= 0.
+            || self.expiry_date <= self.reset_date
+        {
+            return Err(ForwardQuantoVanillaError::InvalidInput(
+                "DatedForwardVanillaOption requires moneyness > 0, notional > 0, and expiry_date > reset_date",
+            ));
+        }
+        if self.payment_date < self.expiry_date {
+            return Err(ForwardQuantoVanillaError::InvalidInput(
+                "payment_date cannot precede expiry_date",
+            ));
+        }
+        if self
+            .known_reset_spot
+            .is_some_and(|s| !s.all_lanes_finite() || s.val() <= 0.)
+        {
+            return Err(ForwardQuantoVanillaError::InvalidInput(
+                "known_reset_spot must be finite and strictly positive",
+            ));
+        }
+        Ok(())
     }
 
     pub fn with_payment_date(
         mut self,
         payment_date: Date,
     ) -> Result<Self, ForwardQuantoVanillaError> {
-        if payment_date < self.expiry_date {
-            return Err(ForwardQuantoVanillaError::InvalidInput(
-                "payment_date cannot precede expiry_date",
-            ));
-        }
         self.payment_date = payment_date;
+        self.validate()?;
         Ok(self)
     }
 
@@ -460,15 +512,151 @@ impl<T: Real> DatedForwardVanillaOption<T> {
         mut self,
         reset_spot: Option<T>,
     ) -> Result<Self, ForwardQuantoVanillaError> {
-        if let Some(s) = reset_spot
-            && (!s.all_lanes_finite() || s.val() <= 0.0)
-        {
+        self.known_reset_spot = reset_spot;
+        self.validate()?;
+        Ok(self)
+    }
+
+    fn validate_market(
+        &self,
+        as_of: Date,
+        spot: T,
+        clock: &DayCounter,
+        equity_vol: ForwardVolSource<'_, T>,
+    ) -> Result<(), ForwardQuantoVanillaError> {
+        self.validate()?;
+        if as_of > self.expiry_date {
             return Err(ForwardQuantoVanillaError::InvalidInput(
-                "known_reset_spot must be finite and strictly positive",
+                "as_of cannot exceed expiry_date",
             ));
         }
-        self.known_reset_spot = reset_spot;
-        Ok(self)
+        if !spot.all_lanes_finite() || spot.val() <= 0. {
+            return Err(ForwardQuantoVanillaError::InvalidInput(
+                "spot must be finite and strictly positive",
+            ));
+        }
+        equity_vol.validate(as_of, clock)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn value<F: YieldTermStructure<T> + ?Sized, Q: YieldTermStructure<T> + ?Sized>(
+        &self,
+        as_of: Date,
+        spot: T,
+        funding_curve: &F,
+        dividend_curve: &Q,
+        payment_discount: T,
+        clock: &DayCounter,
+        equity_vol: ForwardVolSource<'_, T>,
+        quanto: Option<(ForwardVolSource<'_, T>, T)>,
+    ) -> Result<QuantoForwardVanillaValuation<T>, ForwardQuantoVanillaError> {
+        let funding = CashflowDiscount::new(funding_curve, clock, as_of)?;
+        let dividends = CashflowDiscount::new(dividend_curve, clock, as_of)?;
+        let adjustment = |start, end, log_m| match quanto {
+            Some((fx_vol, rho)) => Ok(-forward_integrated_covariance(
+                as_of, start, end, log_m, equity_vol, fx_vol, rho, clock,
+            )?),
+            None => Ok::<_, ForwardQuantoVanillaError>(T::zero()),
+        };
+        let pre_reset = as_of < self.reset_date;
+        // Before reset use a unit return option. Afterwards the fixed spot
+        // defines the cash strike and is no longer projected.
+        let (pre_reset_quanto_factor, reset_anchor, base_forward, effective_strike) = if pre_reset {
+            let pf_r = funding.at(self.reset_date)?;
+            let pq_r = dividends.at(self.reset_date)?;
+            let pf_e = funding.at(self.expiry_date)?;
+            let pq_e = dividends.at(self.expiry_date)?;
+            let factor = adjustment(as_of, self.reset_date, T::zero())?.exp();
+            (
+                factor,
+                spot * (pq_r / pf_r) * factor,
+                (pq_e / pq_r) / (pf_e / pf_r),
+                self.moneyness,
+            )
+        } else {
+            let reset = self
+                .known_reset_spot
+                .or_else(|| (as_of == self.reset_date).then_some(spot))
+                .ok_or(ForwardQuantoVanillaError::MissingResetFixing(
+                    self.reset_date,
+                ))?;
+            let pf_e = funding.at(self.expiry_date)?;
+            let pq_e = dividends.at(self.expiry_date)?;
+            (
+                T::one(),
+                reset,
+                spot * (pq_e / pf_e),
+                self.moneyness * reset,
+            )
+        };
+        let start = self.reset_date.max(as_of);
+        let base = if pre_reset { T::one() } else { spot };
+        let growth = if (base_forward.val() - base.val()).abs() <= 0.01 * base.val() {
+            // A small interval return can disappear from the quoted levels.
+            forecast_log_growth(start, self.expiry_date, funding_curve, clock)
+                .map_err(|_| DatedCashflowError::Value)?
+                - forecast_log_growth(start, self.expiry_date, dividend_curve, clock)
+                    .map_err(|_| DatedCashflowError::Value)?
+        } else {
+            ql_math::scaled_math::log_ratio(base_forward, base)
+        };
+        let log_m = ql_math::scaled_math::log_ratio(effective_strike, base) - growth;
+        let log_adjustment = adjustment(start, self.expiry_date, log_m)?;
+        let post_reset_quanto_factor = log_adjustment.exp();
+        let effective_forward = base_forward * post_reset_quanto_factor;
+        let (forward_variance, std_dev, active_zero) =
+            equity_vol.forward_variance(as_of, start, self.expiry_date, log_m, clock)?;
+        if [
+            pre_reset_quanto_factor,
+            post_reset_quanto_factor,
+            reset_anchor,
+            effective_forward,
+            effective_strike,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite() || x.val() <= 0.)
+            || !forward_variance.all_lanes_finite()
+            || !std_dev.all_lanes_finite()
+        {
+            return Err(ForwardQuantoVanillaError::Numerical);
+        }
+        let adjusted_growth = growth + log_adjustment;
+        let difference = if adjusted_growth.val().abs() < 0.01 {
+            let initial = if pre_reset {
+                T::one() - self.moneyness
+            } else {
+                (-self.moneyness).mul_add(reset_anchor, spot)
+            };
+            base.mul_add(adjusted_growth.exp_m1(), initial)
+        } else {
+            effective_forward - effective_strike
+        };
+        let option = eval_black_undiscounted_checked(
+            effective_forward,
+            effective_strike,
+            difference,
+            std_dev,
+            active_zero,
+            self.is_call,
+        )?;
+        let scale = match (self.payout, pre_reset) {
+            (ForwardVanillaPayout::Standard, true) => self.notional * reset_anchor,
+            (ForwardVanillaPayout::Performance, false) => self.notional / reset_anchor,
+            _ => self.notional,
+        };
+        let npv = scale * payment_discount * option;
+        if !npv.all_lanes_finite() {
+            return Err(ForwardQuantoVanillaError::Numerical);
+        }
+        Ok(QuantoForwardVanillaValuation {
+            npv,
+            pre_reset_quanto_factor,
+            post_reset_quanto_factor,
+            forward_variance,
+            reset_anchor,
+            effective_forward,
+            effective_strike,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -482,110 +670,25 @@ impl<T: Real> DatedForwardVanillaOption<T> {
         equity_vol: ForwardVolSource<'_, T>,
     ) -> Result<ForwardVanillaValuation<T>, ForwardQuantoVanillaError> {
         TapeScope::rollback_on_err(|| {
-            if as_of > self.expiry_date {
-                return Err(ForwardQuantoVanillaError::InvalidInput(
-                    "as_of cannot exceed expiry_date",
-                ));
-            }
-            if !spot.all_lanes_finite() || spot.val() <= 0.0 {
-                return Err(ForwardQuantoVanillaError::InvalidInput(
-                    "spot must be finite and strictly positive",
-                ));
-            }
-            equity_vol.validate(as_of, clock)?;
-
+            self.validate_market(as_of, spot, clock, equity_vol)?;
             let disc_d = CashflowDiscount::new(domestic_curve, clock, as_of)?;
-            let disc_q = CashflowDiscount::new(dividend_curve, clock, as_of)?;
-            let df_pay = disc_d.at(self.payment_date)?;
-
-            if as_of < self.reset_date {
-                // Pre-reset: strike K = alpha * S(t_reset) is set in the future.
-                let pd_r = disc_d.at(self.reset_date)?;
-                let pq_r = disc_q.at(self.reset_date)?;
-                let pd_e = disc_d.at(self.expiry_date)?;
-                let pq_e = disc_q.at(self.expiry_date)?;
-
-                let fwd_reset = spot * (pq_r / pd_r);
-                let fwd_growth_12 = (pq_e / pq_r) / (pd_e / pd_r);
-                let log_m = (self.moneyness / fwd_growth_12).ln();
-                let var_12 = equity_vol.forward_variance(
-                    as_of,
-                    self.reset_date,
-                    self.expiry_date,
-                    log_m,
-                    clock,
-                )?;
-                let active_zero_vol = equity_vol.has_active_zero_vol_on(
-                    as_of,
-                    self.reset_date,
-                    self.expiry_date,
-                    clock,
-                );
-                let unit_opt = eval_black_undiscounted_checked(
-                    fwd_growth_12,
-                    self.moneyness,
-                    var_12,
-                    active_zero_vol,
-                    self.is_call,
-                )?;
-                let scale = match self.payout {
-                    ForwardVanillaPayout::Standard => self.notional * fwd_reset,
-                    ForwardVanillaPayout::Performance => self.notional,
-                };
-                let npv = scale * df_pay * unit_opt;
-                if !npv.all_lanes_finite() {
-                    return Err(ForwardQuantoVanillaError::Numerical);
-                }
-                Ok(ForwardVanillaValuation {
-                    npv,
-                    forward_variance: var_12,
-                    reset_anchor: fwd_reset,
-                    effective_forward: fwd_growth_12,
-                    effective_strike: self.moneyness,
-                })
-            } else {
-                // Seasoned / post-reset (`reset_date <= as_of <= expiry_date`).
-                let s_reset = match self.known_reset_spot {
-                    Some(sr) => sr,
-                    None if as_of == self.reset_date => spot,
-                    None => {
-                        return Err(ForwardQuantoVanillaError::MissingResetFixing(
-                            self.reset_date,
-                        ));
-                    }
-                };
-                let strike = self.moneyness * s_reset;
-                let pd_e = disc_d.at(self.expiry_date)?;
-                let pq_e = disc_q.at(self.expiry_date)?;
-                let fwd_rem = spot * (pq_e / pd_e);
-                let log_m = (strike / fwd_rem).ln();
-                let var_rem =
-                    equity_vol.forward_variance(as_of, as_of, self.expiry_date, log_m, clock)?;
-                let active_zero_vol =
-                    equity_vol.has_active_zero_vol_on(as_of, as_of, self.expiry_date, clock);
-                let opt = eval_black_undiscounted_checked(
-                    fwd_rem,
-                    strike,
-                    var_rem,
-                    active_zero_vol,
-                    self.is_call,
-                )?;
-                let scale = match self.payout {
-                    ForwardVanillaPayout::Standard => self.notional,
-                    ForwardVanillaPayout::Performance => self.notional / s_reset,
-                };
-                let npv = scale * df_pay * opt;
-                if !npv.all_lanes_finite() {
-                    return Err(ForwardQuantoVanillaError::Numerical);
-                }
-                Ok(ForwardVanillaValuation {
-                    npv,
-                    forward_variance: var_rem,
-                    reset_anchor: s_reset,
-                    effective_forward: fwd_rem,
-                    effective_strike: strike,
-                })
-            }
+            let v = self.value(
+                as_of,
+                spot,
+                domestic_curve,
+                dividend_curve,
+                disc_d.at(self.payment_date)?,
+                clock,
+                equity_vol,
+                None,
+            )?;
+            Ok(ForwardVanillaValuation {
+                npv: v.npv,
+                forward_variance: v.forward_variance,
+                reset_anchor: v.reset_anchor,
+                effective_forward: v.effective_forward,
+                effective_strike: v.effective_strike,
+            })
         })
     }
 
@@ -658,41 +761,49 @@ impl<T: Real> DatedQuantoForwardVanillaOption<T> {
         payout: ForwardVanillaPayout,
         notional: T,
     ) -> Result<Self, ForwardQuantoVanillaError> {
-        TapeScope::rollback_on_err(|| {
-            if !moneyness.all_lanes_finite()
-                || moneyness.val() <= 0.0
-                || !notional.all_lanes_finite()
-                || notional.val() <= 0.0
-                || expiry_date <= reset_date
-            {
-                return Err(ForwardQuantoVanillaError::InvalidInput(
-                    "DatedQuantoForwardVanillaOption requires moneyness > 0, notional > 0, and expiry_date > reset_date",
-                ));
-            }
-            Ok(Self {
-                moneyness,
-                reset_date,
-                expiry_date,
-                payment_date: expiry_date,
-                is_call,
-                payout,
-                notional,
-                fixed_fx_rate: T::one(),
-                known_reset_spot: None,
-            })
-        })
+        let option = Self {
+            moneyness,
+            reset_date,
+            expiry_date,
+            payment_date: expiry_date,
+            is_call,
+            payout,
+            notional,
+            fixed_fx_rate: T::one(),
+            known_reset_spot: None,
+        };
+        option.vanilla().validate()?;
+        Ok(option)
+    }
+
+    fn vanilla(&self) -> DatedForwardVanillaOption<T> {
+        DatedForwardVanillaOption {
+            moneyness: self.moneyness,
+            reset_date: self.reset_date,
+            expiry_date: self.expiry_date,
+            payment_date: self.payment_date,
+            is_call: self.is_call,
+            payout: self.payout,
+            notional: self.notional,
+            known_reset_spot: self.known_reset_spot,
+        }
+    }
+
+    fn validate_fx(&self) -> Result<(), ForwardQuantoVanillaError> {
+        if !self.fixed_fx_rate.all_lanes_finite() || self.fixed_fx_rate.val() <= 0. {
+            return Err(ForwardQuantoVanillaError::InvalidInput(
+                "fixed_fx_rate must be finite and strictly positive",
+            ));
+        }
+        Ok(())
     }
 
     pub fn with_fixed_fx_rate(
         mut self,
         fixed_fx_rate: T,
     ) -> Result<Self, ForwardQuantoVanillaError> {
-        if !fixed_fx_rate.all_lanes_finite() || fixed_fx_rate.val() <= 0.0 {
-            return Err(ForwardQuantoVanillaError::InvalidInput(
-                "fixed_fx_rate must be finite and strictly positive",
-            ));
-        }
         self.fixed_fx_rate = fixed_fx_rate;
+        self.validate_fx()?;
         Ok(self)
     }
 
@@ -700,12 +811,8 @@ impl<T: Real> DatedQuantoForwardVanillaOption<T> {
         mut self,
         payment_date: Date,
     ) -> Result<Self, ForwardQuantoVanillaError> {
-        if payment_date < self.expiry_date {
-            return Err(ForwardQuantoVanillaError::InvalidInput(
-                "payment_date cannot precede expiry_date",
-            ));
-        }
         self.payment_date = payment_date;
+        self.vanilla().validate()?;
         Ok(self)
     }
 
@@ -713,14 +820,8 @@ impl<T: Real> DatedQuantoForwardVanillaOption<T> {
         mut self,
         reset_spot: Option<T>,
     ) -> Result<Self, ForwardQuantoVanillaError> {
-        if let Some(s) = reset_spot
-            && (!s.all_lanes_finite() || s.val() <= 0.0)
-        {
-            return Err(ForwardQuantoVanillaError::InvalidInput(
-                "known_reset_spot must be finite and strictly positive",
-            ));
-        }
         self.known_reset_spot = reset_spot;
+        self.vanilla().validate()?;
         Ok(self)
     }
 
@@ -742,167 +843,27 @@ impl<T: Real> DatedQuantoForwardVanillaOption<T> {
         correlation: T,
     ) -> Result<QuantoForwardVanillaValuation<T>, ForwardQuantoVanillaError> {
         TapeScope::rollback_on_err(|| {
-            if as_of > self.expiry_date {
-                return Err(ForwardQuantoVanillaError::InvalidInput(
-                    "as_of cannot exceed expiry_date",
-                ));
-            }
-            if !spot.all_lanes_finite()
-                || spot.val() <= 0.0
-                || !correlation.all_lanes_finite()
-                || correlation.val().abs() > 1.0
-            {
+            let mut option = self.vanilla();
+            option.validate_market(as_of, spot, clock, equity_vol)?;
+            self.validate_fx()?;
+            if !correlation.all_lanes_finite() || correlation.val().abs() > 1. {
                 return Err(ForwardQuantoVanillaError::InvalidInput(
                     "invalid spot or correlation outside [-1, 1]",
                 ));
             }
-            equity_vol.validate(as_of, clock)?;
             fx_vol.validate(as_of, clock)?;
-
             let disc_d = CashflowDiscount::new(domestic_curve, clock, as_of)?;
-            let disc_f = CashflowDiscount::new(foreign_curve, clock, as_of)?;
-            let disc_q = CashflowDiscount::new(dividend_curve, clock, as_of)?;
-            let df_pay_d = disc_d.at(self.payment_date)?;
-
-            if as_of < self.reset_date {
-                // Pre-reset under domestic measure Q^d:
-                // E^d[S_{t_r}] = S_0 * (P_q(0, t_r) / P_f(0, t_r)) * exp(-C_1)
-                // E^d[S_T / S_{t_r} | F_{t_r}] = (P_q(t_r, T) / P_f(t_r, T)) * exp(-C_2).
-                let pf_r = disc_f.at(self.reset_date)?;
-                let pq_r = disc_q.at(self.reset_date)?;
-                let pf_e = disc_f.at(self.expiry_date)?;
-                let pq_e = disc_q.at(self.expiry_date)?;
-
-                let carry_0r = pq_r / pf_r;
-                let carry_re = (pq_e / pq_r) / (pf_e / pf_r);
-                let log_m_pre = T::zero();
-                let cov_pre = forward_integrated_covariance(
-                    as_of,
-                    as_of,
-                    self.reset_date,
-                    log_m_pre,
-                    equity_vol,
-                    fx_vol,
-                    correlation,
-                    clock,
-                )?;
-                let pre_quanto_factor = (-cov_pre).exp();
-                let expected_reset_spot = spot * carry_0r * pre_quanto_factor;
-
-                let log_m_post = (self.moneyness / carry_re).ln();
-                let cov_post = forward_integrated_covariance(
-                    as_of,
-                    self.reset_date,
-                    self.expiry_date,
-                    log_m_post,
-                    equity_vol,
-                    fx_vol,
-                    correlation,
-                    clock,
-                )?;
-                let post_quanto_factor = (-cov_post).exp();
-                let quanto_fwd_ratio = carry_re * post_quanto_factor;
-
-                let var_post = equity_vol.forward_variance(
-                    as_of,
-                    self.reset_date,
-                    self.expiry_date,
-                    log_m_post,
-                    clock,
-                )?;
-                let active_zero_vol = equity_vol.has_active_zero_vol_on(
-                    as_of,
-                    self.reset_date,
-                    self.expiry_date,
-                    clock,
-                );
-                let unit_opt = eval_black_undiscounted_checked(
-                    quanto_fwd_ratio,
-                    self.moneyness,
-                    var_post,
-                    active_zero_vol,
-                    self.is_call,
-                )?;
-                let dom_scale = match self.payout {
-                    ForwardVanillaPayout::Standard => {
-                        self.notional * self.fixed_fx_rate * expected_reset_spot
-                    }
-                    ForwardVanillaPayout::Performance => self.notional * self.fixed_fx_rate,
-                };
-                let npv = dom_scale * df_pay_d * unit_opt;
-                if !npv.all_lanes_finite() {
-                    return Err(ForwardQuantoVanillaError::Numerical);
-                }
-                Ok(QuantoForwardVanillaValuation {
-                    npv,
-                    pre_reset_quanto_factor: pre_quanto_factor,
-                    post_reset_quanto_factor: post_quanto_factor,
-                    forward_variance: var_post,
-                    reset_anchor: expected_reset_spot,
-                    effective_forward: quanto_fwd_ratio,
-                    effective_strike: self.moneyness,
-                })
-            } else {
-                // Seasoned post-reset (`reset_date <= as_of <= expiry_date`):
-                let s_reset = match self.known_reset_spot {
-                    Some(sr) => sr,
-                    None if as_of == self.reset_date => spot,
-                    None => {
-                        return Err(ForwardQuantoVanillaError::MissingResetFixing(
-                            self.reset_date,
-                        ));
-                    }
-                };
-                let strike = self.moneyness * s_reset;
-                let pf_e = disc_f.at(self.expiry_date)?;
-                let pq_e = disc_q.at(self.expiry_date)?;
-                let base_fwd = spot * (pq_e / pf_e);
-                let log_m = (strike / base_fwd).ln();
-
-                let cov_rem = forward_integrated_covariance(
-                    as_of,
-                    as_of,
-                    self.expiry_date,
-                    log_m,
-                    equity_vol,
-                    fx_vol,
-                    correlation,
-                    clock,
-                )?;
-                let post_quanto_factor = (-cov_rem).exp();
-                let quanto_fwd = base_fwd * post_quanto_factor;
-
-                let var_rem =
-                    equity_vol.forward_variance(as_of, as_of, self.expiry_date, log_m, clock)?;
-                let active_zero_vol =
-                    equity_vol.has_active_zero_vol_on(as_of, as_of, self.expiry_date, clock);
-                let opt = eval_black_undiscounted_checked(
-                    quanto_fwd,
-                    strike,
-                    var_rem,
-                    active_zero_vol,
-                    self.is_call,
-                )?;
-                let dom_scale = match self.payout {
-                    ForwardVanillaPayout::Standard => self.notional * self.fixed_fx_rate,
-                    ForwardVanillaPayout::Performance => {
-                        (self.notional * self.fixed_fx_rate) / s_reset
-                    }
-                };
-                let npv = dom_scale * df_pay_d * opt;
-                if !npv.all_lanes_finite() {
-                    return Err(ForwardQuantoVanillaError::Numerical);
-                }
-                Ok(QuantoForwardVanillaValuation {
-                    npv,
-                    pre_reset_quanto_factor: T::one(),
-                    post_reset_quanto_factor: post_quanto_factor,
-                    forward_variance: var_rem,
-                    reset_anchor: s_reset,
-                    effective_forward: quanto_fwd,
-                    effective_strike: strike,
-                })
-            }
+            option.notional *= self.fixed_fx_rate;
+            option.value(
+                as_of,
+                spot,
+                foreign_curve,
+                dividend_curve,
+                disc_d.at(self.payment_date)?,
+                clock,
+                equity_vol,
+                Some((fx_vol, correlation)),
+            )
         })
     }
 

@@ -1,8 +1,8 @@
 //! Forward amounts and mark-dependent ownership on a bond cash source.
 use super::{BondForwardSide, DatedBondForwardError};
-use crate::cashflow_analytics::solve_cashflow_rate;
+use crate::cashflow_analytics::{solve_cashflow_rate, try_lift_cashflow_rate};
 use crate::{BondIncomeDate, BondIncomeKind, BondIncomeSource, DatedBondPrice};
-use ql_ad::{Dual2, Real, ScaledJetCoeff as Wide, TapeScope, try_ift_lift_1d};
+use ql_ad::{Dual2, Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_curves::{CashflowDiscount, Compounding, InterestRate, YieldTermStructure};
 use ql_math::newton_solve;
 use ql_time::{Date, DayCounter};
@@ -167,7 +167,7 @@ impl ProjectedBondForward {
             })
             .collect()
     }
-    fn report_date(
+    pub(crate) fn report_date(
         &self,
         repo_origin: Date,
         income_origin: Date,
@@ -208,28 +208,62 @@ impl ProjectedBondForward {
                 income_discount.reference_date(),
                 npv_date,
             )?;
-            self.check_vintage(source, None)?;
-            if self.value < bond_discount.reference_date() {
-                return Err(DatedBondForwardError::InvalidDates.into());
-            }
-            self.face(source, self.value)?;
-            let rows = self.marks(source, true)?;
-            let spot =
-                InvoiceCash::stated(pv(&rows, self.value, bond_discount, bond_clock, false)?);
-            self.price_marked(
-                source,
+            let cash = self.curve_cash(source, strike, bond_discount, bond_clock)?;
+            Ok(self.price_marked(
                 side,
-                strike,
-                spot,
-                &rows,
+                &cash,
                 repo_discount,
                 repo_clock,
                 income_discount,
                 income_clock,
                 n,
-            )
+            )?)
         })
     }
+
+    pub(crate) fn curve_cash<
+        T: Real,
+        S: BondIncomeSource<T> + ?Sized,
+        B: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        source: &mut S,
+        strike: BondForwardQuote<T>,
+        bond: &B,
+        clock: &DayCounter,
+    ) -> PResult<ForwardCash<T>, S::Error> {
+        self.check_vintage(source, None)?;
+        if self.value < bond.reference_date() {
+            return Err(DatedBondForwardError::InvalidDates.into());
+        }
+        self.face(source, self.value)?;
+        let mut rows = self.marks(source, true)?;
+        let disc =
+            CashflowDiscount::new(bond, clock, self.value).map_err(DatedBondForwardError::from)?;
+        // Separate delivered cash from retained cash at purchase. The
+        // latter may cancel exactly against the income-curve valuation.
+        let (mut spot, mut delivered, mut retained) = (T::zero(), T::zero(), T::zero());
+        for row in &rows {
+            let pv = disc.at(row.date).map_err(DatedBondForwardError::from)? * row.amount;
+            spot += pv;
+            if row.retained {
+                retained += pv;
+            } else {
+                delivered += pv;
+            }
+        }
+        rows.retain(|row| row.retained);
+        let face = self.face(source, self.settlement)?;
+        Ok(ForwardCash {
+            spot: InvoiceCash::stated(finite(delivered)?),
+            purchase_income: finite(retained)?,
+            gross: finite(spot)?,
+            strike: invoice(source, strike, self.settlement, face)?,
+            face,
+            rows,
+        })
+    }
+
     /// Reuse a stated spot quote or booked cash instead of repricing the full
     /// bond. Only retained cash is marked. Past booked positions still need
     /// their observed cash and curves covering their contractual value date.
@@ -257,52 +291,81 @@ impl ProjectedBondForward {
                 income_discount.reference_date(),
                 npv_date,
             )?;
-            self.check_vintage(source, Some(spot_quote))?;
-            let face = self.face(source, self.value)?;
-            let spot = invoice(source, spot_quote, self.value, face)?.cash;
-            let rows = self.marks(source, false)?;
-            self.price_marked(
-                source,
+            let cash = self.quoted_cash(source, spot_quote, strike, false)?;
+            Ok(self.price_marked(
                 side,
-                strike,
-                spot,
-                &rows,
+                &cash,
                 repo_discount,
                 repo_clock,
                 income_discount,
                 income_clock,
                 n,
-            )
+            )?)
         })
     }
+
+    pub(crate) fn quoted_cash<T: Real, S: BondIncomeSource<T> + ?Sized>(
+        &self,
+        src: &mut S,
+        spot: BondForwardQuote<T>,
+        strike: BondForwardQuote<T>,
+        require_repo: bool,
+    ) -> PResult<ForwardCash<T>, S::Error> {
+        self.check_vintage(src, Some(spot))?;
+        let initial = self.face(src, self.value)?;
+        // Repo inversion checks both invoices before requesting retained
+        // income. Ordinary pricing reads income before delivery fixings.
+        let (spot, face, strike, rows) = if require_repo {
+            let face = self.face(src, self.settlement)?;
+            let spot = invoice(src, spot, self.value, initial)?.cash;
+            let strike = invoice(src, strike, self.settlement, face)?;
+            self.check_repo(spot.total(), strike.cash.total())?;
+            (spot, face, strike, self.marks(src, false)?)
+        } else {
+            let spot = invoice(src, spot, self.value, initial)?.cash;
+            let rows = self.marks(src, false)?;
+            let face = self.face(src, self.settlement)?;
+            (
+                spot,
+                face,
+                invoice(src, strike, self.settlement, face)?,
+                rows,
+            )
+        };
+        Ok(ForwardCash {
+            spot,
+            purchase_income: T::zero(),
+            gross: spot.total(),
+            strike,
+            face,
+            rows,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn price_marked<
+    pub(crate) fn price_marked<
         T: Real,
-        S: BondIncomeSource<T> + ?Sized,
         R: YieldTermStructure<T> + ?Sized,
         I: YieldTermStructure<T> + ?Sized,
     >(
         &self,
-        src: &mut S,
         side: BondForwardSide,
-        strike: BondForwardQuote<T>,
-        spot: InvoiceCash<T>,
-        rows: &[Mark<T>],
+        cash: &ForwardCash<T>,
         repo: &R,
         repo_dc: &DayCounter,
         income: &I,
         inc_dc: &DayCounter,
         n: Date,
-    ) -> PResult<ProjectedBondForwardValue<T>, S::Error> {
-        let orig = DatedBondForwardError::from;
-        let face = self.face(src, self.settlement)?;
-        let strike = invoice(src, strike, self.settlement, face)?;
-        let retained = pv(rows, self.value, income, inc_dc, true)?;
-        let r = CashflowDiscount::new(repo, repo_dc, self.value).map_err(orig)?;
-        let maturity = r.at(self.maturity).map_err(orig)?;
-        let report = r.at(n).map_err(orig)?;
-        let forward_value = finite(spot.less(retained) / maturity)?;
-        let dirty_forward_price = finite(points(forward_value, face))?;
+    ) -> BResult<ProjectedBondForwardValue<T>> {
+        let spot = cash.spot;
+        let strike = &cash.strike;
+        let retained = pv(&cash.rows, self.value, income, inc_dc)?;
+        let income_adjustment = retained - cash.purchase_income;
+        let r = CashflowDiscount::new(repo, repo_dc, self.value)?;
+        let maturity = r.at(self.maturity)?;
+        let report = r.at(n)?;
+        let forward_value = finite(spot.less(income_adjustment) / maturity)?;
+        let dirty_forward_price = finite(points(forward_value, cash.face))?;
         let fair_strike = finite(strike.scale.map_or(forward_value, |k| {
             (dirty_forward_price - strike.accrued) / k
         }))?;
@@ -312,7 +375,7 @@ impl ProjectedBondForward {
             -1.
         };
         Ok(ProjectedBondForwardValue {
-            spot_value: finite(spot.total() / report)?,
+            spot_value: finite(cash.gross / report)?,
             spot_income: finite(retained / report)?,
             forward_value,
             dirty_forward_price,
@@ -320,7 +383,7 @@ impl ProjectedBondForward {
             // The reported outright price can round to the strike even when
             // a small retained payment leaves real cash to settle.
             npv: finite(
-                (((-strike.cash.quoted).mul_add(maturity, spot.quoted) - retained)
+                (((-strike.cash.quoted).mul_add(maturity, spot.quoted) - income_adjustment)
                     + (-strike.cash.accrued).mul_add(maturity, spot.accrued)
                     + (-T::from_f64(strike.cash.low.to_f64()))
                         .mul_add(maturity, T::from_f64(spot.low.to_f64())))
@@ -330,25 +393,48 @@ impl ProjectedBondForward {
         })
     }
 
-    fn repo_marks<T: Real, S: BondIncomeSource<T> + ?Sized>(
-        &self,
-        src: &mut S,
-        spot: BondForwardQuote<T>,
-        forward: BondForwardQuote<T>,
-    ) -> PResult<RepoCash<T>, S::Error> {
-        self.check_vintage(src, Some(spot))?;
-        let a = self.face(src, self.value)?;
-        let b = self.face(src, self.settlement)?;
-        let s = invoice(src, spot, self.value, a)?.cash;
-        let f = invoice(src, forward, self.settlement, b)?.cash;
-        if s.total().val() <= 0. || f.total().val() <= 0. || self.maturity <= self.value {
-            return Err(DatedBondForwardError::InvalidRepoTarget.into());
+    fn check_repo<T: Real>(&self, spot: T, forward: T) -> BResult<()> {
+        if spot.val() <= 0. || forward.val() <= 0. || self.maturity <= self.value {
+            return Err(DatedBondForwardError::InvalidRepoTarget);
         }
-        Ok(RepoCash {
-            spot: s,
-            forward: f,
-            rows: self.marks(src, false)?,
-        })
+        Ok(())
+    }
+
+    pub(crate) fn marked_repo<T: Real>(
+        &self,
+        cash: &ForwardCash<T>,
+        clock: DayCounter,
+        compounding: Compounding,
+    ) -> BResult<T> {
+        self.check_repo(cash.gross, cash.strike.cash.total())?;
+        same_repo(
+            self.value,
+            self.maturity,
+            cash.full_spot(),
+            cash.strike.cash,
+            &cash.rows,
+            clock,
+            compounding,
+        )
+    }
+
+    pub(crate) fn marked_yield<T: Real>(
+        &self,
+        cash: &ForwardCash<T>,
+        retained: T,
+        clock: DayCounter,
+        compounding: Compounding,
+    ) -> BResult<T> {
+        self.check_repo(cash.gross, cash.strike.cash.total())?;
+        let tau = clock.year_fraction(self.value, self.maturity, None, None);
+        held_repo(
+            cash.full_spot(),
+            cash.strike.cash,
+            retained,
+            tau,
+            clock,
+            compounding,
+        )
     }
 
     /// One repo rate for both terminal proceeds and every retained payment.
@@ -362,20 +448,8 @@ impl ProjectedBondForward {
         compounding: Compounding,
     ) -> PResult<T, S::Error> {
         TapeScope::rollback_on_err(|| {
-            let RepoCash {
-                spot: s,
-                forward: f,
-                rows,
-            } = self.repo_marks(source, spot, forward)?;
-            Ok(same_repo(
-                self.value,
-                self.maturity,
-                s,
-                f,
-                &rows,
-                clock,
-                compounding,
-            )?)
+            let cash = self.quoted_cash(source, spot, forward, true)?;
+            Ok(self.marked_repo(&cash, clock, compounding)?)
         })
     }
     /// Hold the independently discounted value-date income fixed while
@@ -399,14 +473,9 @@ impl ProjectedBondForward {
             if self.value < income.reference_date() {
                 return Err(DatedBondForwardError::InvalidDates.into());
             }
-            let RepoCash {
-                spot: s,
-                forward: f,
-                rows,
-            } = self.repo_marks(source, spot, forward)?;
-            let retained = pv(&rows, self.value, income, income_clock, true)?;
-            let tau = clock.year_fraction(self.value, self.maturity, None, None);
-            Ok(held_repo(s, f, retained, tau, clock, compounding)?)
+            let cash = self.quoted_cash(source, spot, forward, true)?;
+            let retained = pv(&cash.rows, self.value, income, income_clock)?;
+            Ok(self.marked_yield(&cash, retained, clock, compounding)?)
         })
     }
 }
@@ -471,11 +540,10 @@ fn pv<T: Real, C: YieldTermStructure<T> + ?Sized>(
     at: Date,
     curve: &C,
     clock: &DayCounter,
-    retained_only: bool,
 ) -> BResult<T> {
     let d = CashflowDiscount::new(curve, clock, at)?;
     let mut value = T::zero();
-    for r in rows.iter().filter(|x| !retained_only || x.retained) {
+    for r in rows {
         value += d.at(r.date)? * r.amount;
     }
     finite(value)
@@ -499,7 +567,12 @@ impl<T: Real> InvoiceCash<T> {
         }
     }
     fn less(self, retained: T) -> T {
-        ((self.quoted - retained) + self.accrued) + self.low.to_f64()
+        let net = if self.quoted.val().abs() >= self.accrued.val().abs() {
+            (self.quoted - retained) + self.accrued
+        } else {
+            (self.accrued - retained) + self.quoted
+        };
+        net + self.low.to_f64()
     }
     fn total(self) -> T {
         self.less(T::zero())
@@ -530,10 +603,24 @@ struct Invoice<T> {
     scale: Option<T>,
     accrued: T,
 }
-struct RepoCash<T> {
+pub(crate) struct ForwardCash<T> {
     spot: InvoiceCash<T>,
-    forward: InvoiceCash<T>,
+    purchase_income: T,
+    gross: T,
+    strike: Invoice<T>,
+    face: f64,
     rows: Vec<Mark<T>>,
+}
+
+impl<T: Real> ForwardCash<T> {
+    fn full_spot(&self) -> InvoiceCash<T> {
+        // Curve purchases split the price into delivery and retained cash.
+        // Market quotes split it into quoted consideration and accrued.
+        InvoiceCash {
+            accrued: self.spot.accrued + self.purchase_income,
+            ..self.spot
+        }
+    }
 }
 
 fn invoice<T: Real, S: BondIncomeSource<T> + ?Sized>(
@@ -634,6 +721,9 @@ fn same_repo<T: Real>(
         .val()
         .max(forward.total().val())
         .max(rows.iter().map(|r| r.amount.val()).fold(0., f64::max));
+    // A power-of-two unit leaves equal purchased and retained coupon
+    // amounts identical after normalization.
+    let norm = f64::from_bits(norm.to_bits() & (0x7ff_u64 << 52)).max(f64::MIN_POSITIVE);
     let (sn, fnorm) = (spot.normalized(norm), forward.normalized(norm));
     let (sn0, fn0) = (sn.detached::<f64>(), fnorm.detached::<f64>());
     let mut terms = Vec::with_capacity(rows.len());
@@ -690,25 +780,20 @@ fn same_repo<T: Real>(
         .unwrap_or(brent_root)
     };
 
-    let (mat_jet, change) = {
-        let ir = InterestRate::try_new(
-            Dual2::<1>::variable(root, 0),
-            day_counter.clone(),
-            compounding,
-        )?;
-        discount_change(&ir, Dual2::from_value(t_mat))?
-    };
+    let ir = InterestRate::try_new(
+        Dual2::<1>::variable(root, 0),
+        day_counter.clone(),
+        compounding,
+    )?;
+    let (mat_jet, change) = discount_change(&ir, Dual2::from_value(t_mat))?;
     let mut inc_val = T::zero();
     let mut inc_d1 = T::zero();
     let mut inc_d2 = 0.0;
-    if !terms.is_empty() {
-        let ir = InterestRate::try_new(Dual2::<1>::variable(root, 0), day_counter, compounding)?;
-        for &(t_i, amt) in &terms {
-            let d_jet = ir.discount_factor(Dual2::from_value(t_i))?;
-            inc_val += amt * d_jet.val;
-            inc_d1 += amt * d_jet.d1[0];
-            inc_d2 += amt.val() * d_jet.d2[0][0];
-        }
+    for &(t_i, amt) in &terms {
+        let d_jet = ir.discount_factor(Dual2::from_value(t_i))?;
+        inc_val += amt * d_jet.val;
+        inc_d1 += amt * d_jet.d1[0];
+        inc_d2 += amt.val() * d_jet.d2[0][0];
     }
     // Single extra Newton correction if within machine roundoff.
     let res_t = cash_error(
@@ -732,9 +817,23 @@ fn same_repo<T: Real>(
         return Err(NoImpliedRepoRate);
     }
     let scale = f1_0.abs();
-    try_ift_lift_1d(0., |_| res_t / scale, fx / scale, f2_0 / scale)
-        .map(|shift| shift + root)
-        .map_err(|_| NoImpliedRepoRate)
+    try_lift_cashflow_rate(
+        0.,
+        || res_t / scale,
+        fx / scale,
+        f2_0 / scale,
+        |shift| {
+            let ir = InterestRate::try_new(shift + root, day_counter.clone(), compounding)?;
+            let mut income = T::zero();
+            for &(t, amount) in &terms {
+                income += amount * ir.discount_factor(T::from_f64(t))?;
+            }
+            let (df, change) = discount_change(&ir, T::from_f64(t_mat))?;
+            Ok(cash_error(sn, fnorm, income, df, change) / scale)
+        },
+        |_| NoImpliedRepoRate,
+    )
+    .map(|shift| shift + root)
 }
 
 // Around par, D can round to one. The curve's own continuously equivalent

@@ -228,3 +228,381 @@ fn incompatible_quotes_dates_shapes_and_unsupported_extrapolations_are_errors() 
         .is_err()
     );
 }
+#[test]
+fn tiny_annual_cpi_strikes_keep_separate_prices_and_interpolation_risk() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let term = t(date(2026, 1, 1), c(1.), c(1.));
+    let build = |quotes| {
+        CpiPremiumSurface::new(
+            basis(date(2025, 1, 1)),
+            vec![CpiPremiumSlice { term, quotes }],
+            CpiPremiumWings::Bounded,
+        )
+    };
+    let at = quote(0., true, c(1e-20));
+    let high = quote(1e-20, true, c(0.5e-20));
+    let surface = build(vec![at, high]).unwrap();
+    let prem = surface
+        .unit_premiums(term, D::variable(0.25, 0) * 1e-20)
+        .unwrap();
+    near(prem.cap.val / 1e-20, 0.875, 1e-14);
+    near(prem.floor.val / 1e-20, 1.125, 1e-14);
+    near(prem.cap.d1[0] / 1e-20, -0.5, 1e-14);
+    near(prem.floor.d1[0] / 1e-20, 0.5, 1e-14);
+    let one = build(vec![at]).unwrap();
+    assert_eq!(
+        one.unit_premiums(term, c(1e-20)).unwrap_err(),
+        CpiPremiumError::OutsideDomain
+    );
+}
+#[test]
+fn tiny_cpi_premiums_keep_distinct_strikes_away_from_a_unit_forward() {
+    let term = t(date(2026, 1, 1), 1.02, 1.);
+    let surface = CpiPremiumSurface::new(
+        basis(date(2025, 1, 1)),
+        vec![CpiPremiumSlice {
+            term,
+            quotes: vec![quote(0., false, 1e-20), quote(1e-20, false, 1.5e-20)],
+        }],
+        CpiPremiumWings::Bounded,
+    )
+    .unwrap();
+    let prem = surface.unit_premiums(term, 0.25e-20).unwrap();
+    near(prem.floor / 1e-20, 1.125, 1e-14);
+}
+#[test]
+fn one_strike_surface_supports_its_own_taped_forward_but_no_moneyness_risk() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let m = date(2026, 1, 1);
+    let [f, other, df, quote_value, k] =
+        [1.02, 1.02, 0.95, 0.01, 0.03].map(|x| TapeScope::with_active(|t| t.input(x)));
+    let c = TapeVar::from_f64;
+    let term = t(m, f, df);
+    let market = CpiPremiumSurface::new(
+        basis(date(2025, 1, 1)),
+        vec![CpiPremiumSlice {
+            term,
+            quotes: vec![quote(0.03, true, quote_value)],
+        }],
+        CpiPremiumWings::Bounded,
+    )
+    .unwrap();
+    let state = || TapeScope::with_active(|t| (t.len(), t.mark()));
+    TapeScope::set_mark();
+    let before = state();
+    for (forward, strike) in [(other, c(0.03)), (f, k)] {
+        assert_eq!(
+            market.unit_premiums(t(m, forward, df), strike).unwrap_err(),
+            CpiPremiumError::OutsideDomain
+        );
+        assert_eq!(state(), before);
+    }
+    let check_price = |amount: TapeVar| {
+        near(amount.val(), quote_value.val(), 1e-14);
+        let adj = TapeScope::gradient_from(amount);
+        near(adj.gradient(quote_value), 1., 1e-12);
+        near(adj.gradient(f), 0., 1e-12);
+        near(adj.gradient(df), 0., 1e-12);
+    };
+    check_price(market.unit_premiums(term, c(0.03)).unwrap().cap);
+    for model in [
+        CpiVolType::black(),
+        CpiVolType::DisplacedBlack { shift: 1. },
+        CpiVolType::Bachelier,
+    ] {
+        let surface = CpiCapFloorTermVolSurface::from_premium_surface(
+            &market,
+            &[(m, [0.03])],
+            model,
+            CpiVolSurfaceConfig::bounded(CpiVolSmileInterpolation::Linear),
+        )
+        .unwrap();
+        let sigma = surface.volatility(m, f, c(0.03)).unwrap();
+        let gross = surface.volatility_for_gross_strike(m, f, c(1.03)).unwrap();
+        near(gross.val(), sigma.val(), 1e-15);
+        assert!(TapeScope::gradient_from(sigma).gradient(f) < 0.);
+        check_price(df * model.unit_price(f, c(1.03), 1., gross, true).unwrap());
+        let before = state();
+        for bad in [
+            surface.volatility(m, other, c(0.03)),
+            surface.volatility(m, f, k),
+            surface.volatility_for_gross_strike(m, other, c(1.03)),
+        ] {
+            assert!(matches!(bad, Err(CpiVolSurfaceError::OutsideDomain)));
+            assert_eq!(state(), before);
+        }
+    }
+}
+
+#[test]
+fn cpi_and_yoy_tail_butterflies_are_checked_at_their_own_scale() {
+    let b = basis(date(2025, 1, 1));
+    let m = date(2026, 1, 1);
+    let term = t(m, 1., 1.);
+    let yoy = YoyTermPriceBasis {
+        reference_date: b.reference_date,
+        index: b.index.clone(),
+        lag_months: b.lag_months,
+        interpolation: b.interpolation,
+        clock: b.strike_clock.clone(),
+    };
+    for is_cap in [true, false] {
+        let strikes = if is_cap {
+            [0.3, 0.2, 0.1]
+        } else {
+            [-0.3, -0.2, -0.1]
+        };
+        for (prices, valid) in [
+            ([1., 1., 1.], false),
+            ([1., 4., 5.], false),
+            ([1., 2., 4.], true),
+        ] {
+            let quotes = strikes.into_iter().zip(prices.map(|q| q * 1e-20));
+            let cpi = CpiPremiumSurface::new(
+                b.clone(),
+                vec![CpiPremiumSlice {
+                    term,
+                    quotes: quotes.clone().map(|(k, p)| quote(k, is_cap, p)).collect(),
+                }],
+                CpiPremiumWings::Bounded,
+            );
+            let strip = YoyCapFloorTermPriceSurface::new(
+                yoy.clone(),
+                vec![YoyTermPriceSlice {
+                    maturity: m,
+                    annuity: 1.,
+                    atm_swap_rate: Some(0.),
+                    quotes: quotes
+                        .map(|(annual_strike, unit_price)| YoyTermPriceQuote {
+                            annual_strike,
+                            is_cap,
+                            unit_price,
+                        })
+                        .collect(),
+                }],
+                YoyPriceInterpolation::Bilinear,
+                YoyPriceWings::Bounded,
+            );
+            if valid {
+                cpi.unwrap();
+                strip.unwrap();
+            } else {
+                assert!(matches!(cpi, Err(CpiPremiumError::StaticArbitrage)));
+                assert!(matches!(strip, Err(YoyTermPriceError::StaticArbitrage)));
+            }
+        }
+    }
+}
+
+#[test]
+fn cpi_implied_vol_uses_the_original_premium_for_bounds_and_time_value() {
+    type D = Dual2<1>;
+    let m = date(2026, 1, 1);
+    let c = D::from_value;
+    let (a, b) = (1.3_f64, 0.2_f64);
+    let floor = a - b;
+    // 116-digit inversion of the binary inputs. A price one step above
+    // displayed intrinsic still has 5 * 2^-54 of time value on either side.
+    let shifted = CpiVolType::DisplacedBlack { shift: 0.03125 };
+    for (f, k, call) in [(a, b, true), (b, a, false)] {
+        for (model, p, v, dv) in [
+            (
+                CpiVolType::Bachelier,
+                floor.next_up(),
+                0.144_776_617_850_596,
+                8.602481323655746e12,
+            ),
+            (
+                shifted,
+                floor.next_up(),
+                0.23087499888416178,
+                1.377796781528677e13,
+            ),
+            (
+                shifted,
+                (a + 0.03125).next_down(),
+                16.2756460236241,
+                1.0910010061508956e15,
+            ),
+            (
+                CpiVolType::DisplacedBlack { shift: 0.1 },
+                (a + 0.1).next_down(),
+                16.426750206515536,
+                1.7299192694751645e15,
+            ),
+        ] {
+            let iv = model
+                .implied_vol_ift(m, k - 1., c(f), c(k), 1., D::variable(p, 0), call)
+                .unwrap();
+            near(iv.val / v, 1., 1e-12);
+            near(iv.d1[0] / dv, 1., 1e-11);
+            let invert = |price| model.implied_vol_ift(m, k - 1., f, k, 1., price, call);
+            assert!(matches!(
+                invert(floor.next_down()),
+                Err(CpiVolSurfaceError::PriceOutOfBounds { .. })
+            ));
+            assert_eq!(invert(floor).unwrap(), 0.);
+        }
+    }
+}
+
+fn strip_cash<T: Real>(
+    forward: T,
+    discount: T,
+    price: T,
+    call: bool,
+) -> Result<T, CpiVolSurfaceError> {
+    let m = date(2026, 1, 1);
+    let term = t(m, forward, discount);
+    let market = CpiPremiumSurface::new(
+        basis(date(2025, 1, 1)),
+        vec![CpiPremiumSlice {
+            term,
+            quotes: vec![quote(0., call, price)],
+        }],
+        CpiPremiumWings::Bounded,
+    )?;
+    let surface = CpiCapFloorTermVolSurface::from_premium_surface(
+        &market,
+        &[(m, [0.])],
+        CpiVolType::black(),
+        Default::default(),
+    )?;
+    surface.volatility(m, forward, T::zero())
+}
+
+#[test]
+fn cpi_strip_keeps_the_discounted_premium_and_its_vega() {
+    type D = Dual2<1>;
+    let c = D::from_f64;
+    // Solve the original cash equation at 116 decimal digits. The ATM
+    // premium is D * erf(sigma / sqrt(8)), before rounding to binary64.
+    for (f, df, cap, p, v, dv, d2v) in [
+        (
+            1.,
+            0.75,
+            true,
+            0.75_f64.next_down(),
+            16.51616740643022,
+            2.1507517569052485e15,
+            1.909984564614944e31,
+        ),
+        (
+            0.3,
+            0.69,
+            true,
+            (0.3_f64 * 0.69).next_down(),
+            16.83427671563964,
+            1.6117067152244602e16,
+            1.093138387390333e33,
+        ),
+        (
+            0.9,
+            0.6,
+            false,
+            ((1. - 0.9_f64) * 0.6).next_up(),
+            0.013673651293709628,
+            3.4391002666894684e13,
+            -5.135604938723678e30,
+        ),
+    ] {
+        let iv = strip_cash(c(f), c(df), D::variable(p, 0), cap).unwrap();
+        near(iv.val / v, 1., 1e-12);
+        near(iv.d1[0] / dv, 1., 1e-11);
+        near(iv.d2[0][0] / d2v, 1., 1e-10);
+    }
+}
+
+#[test]
+fn cpi_strip_rejects_the_original_cap_and_rolls_back_earlier_solves() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let c = TapeVar::from_f64;
+    let [p, f, df] = TapeScope::with_active(|t| [0.01, 0.975, 0.9].map(|x| t.input(x)));
+    let m = date(2026, 1, 1);
+    let n = date(2027, 1, 1);
+    for cash in [df, c(df.val().next_up())] {
+        let market = CpiPremiumSurface::new(
+            basis(date(2025, 1, 1)),
+            vec![
+                CpiPremiumSlice {
+                    term: t(m, f, df),
+                    quotes: vec![quote(0., true, p)],
+                },
+                CpiPremiumSlice {
+                    term: t(n, f, df),
+                    quotes: vec![quote(0., false, cash)],
+                },
+            ],
+            CpiPremiumWings::Bounded,
+        )
+        .unwrap();
+        let state = || TapeScope::with_active(|t| (t.len(), t.mark()));
+        TapeScope::set_mark();
+        let before = state();
+        let result = CpiCapFloorTermVolSurface::from_premium_surface(
+            &market,
+            &[(m, [0.]), (n, [0.])],
+            CpiVolType::black(),
+            Default::default(),
+        );
+        assert!(
+            matches!(result,Err(CpiVolSurfaceError::PriceOutOfBounds{maturity,..}) if maturity==n)
+        );
+        assert_eq!(state(), before);
+    }
+}
+
+#[test]
+fn quoted_itm_premium_preserves_the_complement_before_normalization() {
+    let m = date(2026, 1, 1);
+    let term = t(m, 0.3, 1.);
+    let p = 0.7_f64.next_up();
+    let market = CpiPremiumSurface::new(
+        basis(date(2025, 1, 1)),
+        vec![CpiPremiumSlice {
+            term,
+            quotes: vec![quote(0., false, p)],
+        }],
+        CpiPremiumWings::Bounded,
+    )
+    .unwrap();
+    let paid = market.unit_premiums(term, 0.).unwrap();
+    assert_eq!(paid.floor, p);
+    // p + 0.3 - 1 for the exact binary inputs.
+    assert_eq!(paid.cap, 2_f64.powi(-54));
+}
+
+#[test]
+fn cpi_equal_gross_strikes_retain_the_cap_quote_in_an_overlap() {
+    type D = Dual2<2>;
+    let c = D::from_f64;
+    let m = date(2026, 1, 1);
+    let term = t(m, c(1.02), c(0.96));
+    let quotes = vec![
+        quote(0.02, true, D::variable(0.01, 0)),
+        quote(0.02, false, D::variable(0.01, 1)),
+    ];
+    let market = CpiPremiumSurface::new(
+        basis(date(2025, 1, 1)),
+        vec![CpiPremiumSlice { term, quotes }],
+        CpiPremiumWings::Bounded,
+    )
+    .unwrap();
+    // log1p(0.02) and log(1.02) can differ even at a contractual ATM tie.
+    let p = market.unit_premiums(term, c(0.02)).unwrap();
+    assert_eq!(p.cap.d1, [1., 0.]);
+    assert_eq!(p.floor.d1, [1., 0.]);
+    let s = CpiCapFloorTermVolSurface::from_premium_surface(
+        &market,
+        &[(m, [0.02])],
+        CpiVolType::black(),
+        Default::default(),
+    )
+    .unwrap();
+    let v = s.slice_quotes(m).unwrap()[0].1;
+    assert!(v.d1[0] > 0.);
+    assert_eq!(v.d1[1], 0.);
+}

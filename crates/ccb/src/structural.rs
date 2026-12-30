@@ -63,7 +63,7 @@ pub(crate) use insolvency_waterfalls::{exact_largest_remainder, exact_weight_app
 pub(crate) use judicial_freeze_v10::{advance_eb_judicial_registry_core_v13, eb10_count};
 pub(crate) use pledge_lockup_notice::notice_window_with_cash_rate;
 
-use insolvency_waterfalls::{reorg_allocate, reorg_protections, reorg_validate, reorg_votes};
+use insolvency_waterfalls::{reorg_protections, reorg_validate, reorg_votes};
 use judicial_freeze_rollover::{judicial_claims, judicial_split};
 use judicial_freeze_v10::{
     eb10_disjoint, eb10_inside, eb10_overlap, eb10_property, eb10_quantity, eb10_subtract,

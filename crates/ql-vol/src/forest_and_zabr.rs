@@ -3,9 +3,9 @@
 //! and arbitrage-free shifted ZABR exact ODE + implicit Dupire M-matrix PDE.
 
 use crate::bachelier::lift_bachelier_otm_vol;
-use crate::black::{VolError, lift_black_otm_vol};
-use crate::sabr::normal_sabr_z_over_chi;
-use ql_ad::{Real, try_ift_lift_1d};
+use crate::black::{VolError, implied_black_with_difference};
+use crate::sabr::{chi_denominator, inverse_cev_chord, normal_sabr_z_over_chi};
+use ql_ad::{Real, try_ift_lift_1d_fallible};
 use ql_math::ou_moments::decay_ratio;
 use ql_math::solve_tridiagonal;
 use std::collections::BTreeMap;
@@ -1013,11 +1013,16 @@ pub fn evaluate_forest_total_variance<T: Real, M: ForwardVarianceDiamondModel<T>
                 for tree in &mono.0 {
                     prod *= *tree_vals.get(tree).ok_or(VolError::SolverFailed)?;
                 }
-                pairs.push((prod, poly));
+                if prod.val() != 0. || prod.has_nonzero_derivative_lanes() {
+                    pairs.push((prod, poly));
+                }
             }
             mono_vals_by_order.push(pairs);
         }
 
+        if mono_vals_by_order.iter().all(Vec::is_empty) {
+            return Ok(vec![m_var; log_moneyness.len()]);
+        }
         let theta = T::one() / m_var;
         let half = T::from_f64(0.5);
         let mut out = Vec::with_capacity(log_moneyness.len());
@@ -1219,6 +1224,8 @@ fn composite_gregory_weights(m: usize) -> Vec<f64> {
 }
 
 /// 1-Factor / 2-Factor Markovian Bergomi model implementing `ForwardVarianceDiamondModel<T>`.
+/// At `rho12 = -1`, `theta = 0.5` the factor normalization is undefined.
+/// Only a fixed zero `omega` has the deterministic limit there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bergomi2FDiamondModel<T: Real = f64> {
     pub xi0: T,
@@ -1246,13 +1253,31 @@ impl<T: Real> Bergomi2FDiamondModel<T> {
         }
     }
 
-    fn normalized_weights(&self) -> (T, T) {
-        let one_m_th = T::one() - self.theta;
-        let norm2 = one_m_th * one_m_th
-            + self.theta * self.theta
-            + T::from_f64(2.0) * self.rho12 * self.theta * one_m_th;
-        let norm = norm2.max_val(T::from_f64(1e-24)).sqrt();
-        (self.omega * one_m_th / norm, self.omega * self.theta / norm)
+    // When the two diffusions nearly cancel, use Y=(a X1+b X2)/d
+    // and X2 as state variables, where a=1-theta, b=theta, and d is
+    // the diffusion norm. The triangular transition keeps both speed
+    // derivatives even when the two mean reversions coincide.
+    fn grid_coordinates(mut self) -> (Self, T, T, Option<T>) {
+        let diff = T::one() - self.theta * 2.;
+        let norm = ((T::one() + self.rho12 + (T::one() - self.rho12) * diff * diff) * 0.5).sqrt();
+        if norm.val() >= 0.5 {
+            let w1 = self.omega * (T::one() - self.theta) / norm;
+            let w2 = self.omega * self.theta / norm;
+            return (self, w1, w2, None);
+        }
+        // Anchor at the slower decay to keep exp(-(k2-k1)t) bounded.
+        let (a, b, diff) = if self.k1.val() > self.k2.val() {
+            std::mem::swap(&mut self.k1, &mut self.k2);
+            std::mem::swap(&mut self.rho_s1, &mut self.rho_s2);
+            // The complement of a weight one ulp below 0.5 can round to
+            // exactly 0.5. Retain the original signed difference.
+            (self.theta, T::one() - self.theta, -diff)
+        } else {
+            (T::one() - self.theta, self.theta, diff)
+        };
+        self.rho_s1 = (diff * self.rho_s1 + b * (self.rho_s1 + self.rho_s2)) / norm;
+        self.rho12 = (a * (T::one() + self.rho12) - diff) / norm;
+        (self, self.omega, T::zero(), Some(b / norm))
     }
 
     fn eval_tree_state(&self, tree: &DiamondTree, ctx: &Bergomi2FGridCtx<T>) -> Vec<BivPoly<T>> {
@@ -1306,6 +1331,7 @@ struct Bergomi2FGridCtx<T: Real> {
     dt: T,
     e1_pow: Vec<[T; OU_POLY_DEG + 1]>,
     e2_pow: Vec<[T; OU_POLY_DEG + 1]>,
+    shear: Vec<T>,
     inc_mom: Vec<[[T; OU_POLY_DEG + 1]; OU_POLY_DEG + 1]>,
     quad_weights: Vec<Vec<f64>>,
     bin: [[f64; OU_POLY_DEG + 1]; OU_POLY_DEG + 1],
@@ -1314,10 +1340,10 @@ struct Bergomi2FGridCtx<T: Real> {
 }
 
 impl<T: Real> Bergomi2FGridCtx<T> {
-    fn build(model: &Bergomi2FDiamondModel<T>, t: T) -> Self {
+    fn build(model: &Bergomi2FDiamondModel<T>, t: T, w1: T, w2: T, mix: Option<T>) -> Self {
         let n = OU_TIME_GRID;
         let dt = t / (n as f64);
-        let (w1, w2) = model.normalized_weights();
+        let mut shear = Vec::new();
         let bin = binomial_table();
 
         let mut e1_step = Vec::with_capacity(n + 1);
@@ -1346,9 +1372,26 @@ impl<T: Real> Bergomi2FGridCtx<T> {
             e1_pow.push(p1);
             e2_pow.push(p2);
 
-            let v11 = tau * decay_ratio(model.k1 * tau * 2.0);
+            let mut v11 = tau * decay_ratio(model.k1 * tau * 2.0);
             let v22 = tau * decay_ratio(model.k2 * tau * 2.0);
-            let v12 = model.rho12 * tau * decay_ratio((model.k1 + model.k2) * tau);
+            let mut v12 = model.rho12 * tau * decay_ratio((model.k1 + model.k2) * tau);
+            if let Some(b) = mix {
+                use ql_math::ou_moments::{exponential_b, exponential_difference_square};
+                // E[Y'|Y,X2] = e1 (Y + b (e2/e1-1) X2). Innovations
+                // have loadings e1 and b (e2-e1) on the two Brownian drivers.
+                let delta = (model.k2 - model.k1) * tau;
+                let sum = (model.k1 + model.k2) * tau;
+                shear.push(b * (-delta).exp_m1());
+                let d1 = -delta * exponential_b(model.k1 * tau * 2., delta, 1.);
+                let d2 = -delta * exponential_b(sum, delta, 1.);
+                let square = if delta.val() <= 0.25 {
+                    delta * delta * exponential_difference_square(sum, delta)
+                } else {
+                    d2 - d1
+                };
+                v11 += tau * b * (model.rho12 * 2. * d1 + b * square);
+                v12 += tau * b * d2;
+            }
             v11_t.push(v11);
             v22_t.push(v22);
             v12_t.push(v12);
@@ -1375,7 +1418,11 @@ impl<T: Real> Bergomi2FGridCtx<T> {
             let mut acc = BivPoly::zero();
             for (off, &w_q) in qw.iter().enumerate() {
                 let a1 = w1 * e1_step[off];
-                let a2 = w2 * e2_step[off];
+                let a2 = if mix.is_some() {
+                    a1 * shear[off]
+                } else {
+                    w2 * e2_step[off]
+                };
                 let var_tu = a1 * a1 * v11_t[ti] + a2 * a2 * v22_t[ti] + a1 * a2 * v12_t[ti] * 2.0;
                 let scale = model.xi0 * (-var_tu * 0.5).exp();
                 let term = BivPoly::exp_linear(scale, a1, a2);
@@ -1391,6 +1438,7 @@ impl<T: Real> Bergomi2FGridCtx<T> {
             dt,
             e1_pow,
             e2_pow,
+            shear,
             inc_mom,
             quad_weights,
             bin,
@@ -1420,6 +1468,19 @@ impl<T: Real> Bergomi2FGridCtx<T> {
                         }
                         let comb = ca * self.bin[b][q];
                         out.c[bi_idx(p, q)] += coeff * (e1p[p] * e2p[q] * mom[ma][mb]) * comb;
+                    }
+                }
+            }
+        }
+        if let Some(&shift) = self.shear.get(d_steps) {
+            // Substitute Y + shift X2 for Y. Increasing first degree
+            // lets us add all lower-degree terms in place.
+            for a in 1..=OU_POLY_DEG {
+                for b in 0..=OU_POLY_DEG - a {
+                    let mut coeff = out.c[bi_idx(a, b)];
+                    for j in 1..=a {
+                        coeff *= shift;
+                        out.c[bi_idx(a - j, b + j)] += coeff * self.bin[a][j];
                     }
                 }
             }
@@ -1460,8 +1521,15 @@ impl<T: Real> ForwardVarianceDiamondModel<T> for Bergomi2FDiamondModel<T> {
         if matches!(tree, DiamondTree::VarianceLeaf) {
             return self.xi0 * t;
         }
-        let ctx = Bergomi2FGridCtx::build(self, t);
-        let state = self.eval_tree_state(tree, &ctx);
+        if self.omega.val() == 0. && !self.omega.has_nonzero_derivative_lanes() {
+            return T::zero();
+        }
+        if self.rho12.val() == -1. && self.theta.val() == 0.5 {
+            return T::from_f64(f64::NAN);
+        }
+        let (model, w1, w2, mix) = self.grid_coordinates();
+        let ctx = Bergomi2FGridCtx::build(&model, t, w1, w2, mix);
+        let state = model.eval_tree_state(tree, &ctx);
         // At t = 0, (X_{1,0}, X_{2,0}) = (0, 0), which is the constant term (0, 0).
         state[0].c[bi_idx(0, 0)]
     }
@@ -1697,6 +1765,16 @@ impl<T: Real> ForwardVarianceDiamondModel<T> for RoughBergomiDiamondModel<T> {
         if ord == 0 {
             return self.xi0 * t;
         }
+        if self.eta.val() == 0. && !self.eta.has_nonzero_derivative_lanes() {
+            return T::zero();
+        }
+        // Brownian time change to [0,1] makes the quadrature and its
+        // coincident-time tests independent of the maturity unit.
+        let model = Self {
+            xi0: self.xi0 * t,
+            eta: self.eta * t.pow(self.hurst),
+            ..*self
+        };
         let plan = FlatDiamondPlan::compile(tree);
         let n_vars = plan.nodes.len();
         let (znodes, zweights): (&[f64], &[f64]) = match ord {
@@ -1708,11 +1786,11 @@ impl<T: Real> ForwardVarianceDiamondModel<T> for RoughBergomiDiamondModel<T> {
         let use_gl2_cov = ord >= 5;
 
         let (m_leaves, x_leaves) = tree.leaves();
-        let base_xi_prefactor = self.xi0.powf(m_leaves as f64 + 0.5 * (x_leaves as f64));
+        let base_xi_prefactor = model.xi0.powf(m_leaves as f64 + 0.5 * (x_leaves as f64));
         let hp_half = self.hurst + 0.5;
         let hm_half = self.hurst - 0.5;
         let inv_hp = T::one() / hp_half;
-        let eta_sqrt_2h = self.eta * (self.hurst * 2.0).sqrt();
+        let eta_sqrt_2h = model.eta * (self.hurst * 2.0).sqrt();
 
         // Precompute z^(1 / (H + 1/2)) and z^(1 / (H + 1/2) - 1) / (H + 1/2) so each
         // interval [lo, T] removes the (u - lo)^(H - 1/2) singularity identically!
@@ -1837,8 +1915,8 @@ impl<T: Real> ForwardVarianceDiamondModel<T> for RoughBergomiDiamondModel<T> {
                 0,
                 n_vars,
                 &plan,
-                self,
-                t,
+                &model,
+                T::one(),
                 eta_sqrt_2h,
                 hm_half,
                 &z_pow_inv_hp,
@@ -1926,7 +2004,7 @@ pub fn magic_strike_fixed_point_map<T: Real, F: Fn(T) -> T>(
             return Err(VolError::SolverFailed);
         }
         let d1 = (f_p1 - f_m1) / (h * 2.0);
-        let d2 = (f_p1 + f_m1 - d0 * 2.0) / (x * 2.0);
+        let xd2 = ((f_p1 - d0) + (f_m1 - d0)) * 0.5;
 
         let lambda_p = p * (p - T::one()) * 0.5;
         let q = p * 2.0 - T::one();
@@ -1934,7 +2012,8 @@ pub fn magic_strike_fixed_point_map<T: Real, F: Fn(T) -> T>(
         let one_plus_omega = T::one() + omega;
 
         let d1_2 = d1 * d1;
-        let p2 = d0 + x * d2 + one_plus_omega * d1_2 * 0.5;
+        // The middle quote cancels at order two (Remark 3.2).
+        let p2 = f_p1 * 0.5 + f_m1 * 0.5 + one_plus_omega * d1_2 * 0.5;
         if order == 2 {
             return p2
                 .all_lanes_finite()
@@ -1943,7 +2022,7 @@ pub fn magic_strike_fixed_point_map<T: Real, F: Fn(T) -> T>(
         }
 
         let d1_3 = d1_2 * d1;
-        let p3 = p2 + q * (x * d2 * d1 + one_plus_omega * d1_3 * 0.25);
+        let p3 = p2 + q * (xd2 * d1 + one_plus_omega * d1_3 * 0.25);
         if order == 3 {
             return p3
                 .all_lanes_finite()
@@ -1957,18 +2036,18 @@ pub fn magic_strike_fixed_point_map<T: Real, F: Fn(T) -> T>(
         if !f_p2.all_lanes_finite() || !f_m2.all_lanes_finite() {
             return Err(VolError::SolverFailed);
         }
-        let d3 = (f_p2 - f_p1 * 2.0 + f_m1 * 2.0 - f_m2) / (x * h * 12.0);
-        // Exact Bourgey-Gatheral unit-stencil normalization: denominator is 12 * spacing^2 = 12 * x.
-        let d4 = (f_p2 - f_p1 * 4.0 - f_m1 * 4.0 + f_m2 + d0 * 6.0) / (x * 12.0);
-
+        // Retain x times the stencil coefficients. This avoids forming
+        // h³ or x² and makes the differences exactly zero on a flat smile.
+        let xd3 = ((f_p2 - f_m2) - (f_p1 - f_m1) * 2.) / (h * 12.);
+        let xd4 = ((f_p2 - d0) + (f_m2 - d0) - xd2 * 8.) / 12.;
+        let d2 = xd2 / x;
         let d1_4 = d1_2 * d1_2;
-        let d2_2 = d2 * d2;
-        let omega2 = omega * omega;
+        let xd2_2 = xd2 * d2;
         let p4 = p3
-            + x * d4
-            + (omega * 2.0 + 5.0) * x * d3 * d1
-            + (omega + 2.0) * x * d2_2
-            + (x * 0.75 + omega * 10.5 + omega2 + 2.5) * d2 * d1_2
+            + xd4
+            + (omega * 2.0 + 5.0) * xd3 * d1
+            + (omega + 2.0) * xd2_2
+            + ((x * 0.75 + 2.5) * d2 + (omega + 10.5) * (omega * d2)) * d1_2
             + (lambda_p * 11.0 + (lambda_p * 10.0 + 1.0) * omega + 1.0) * d1_4 * 0.125;
         if order == 4 {
             return p4
@@ -1979,11 +2058,11 @@ pub fn magic_strike_fixed_point_map<T: Real, F: Fn(T) -> T>(
 
         let d1_5 = d1_4 * d1;
         let p5 = p4
-            + q * (x * d4 * d1 * 2.5
-                + x * x * d3 * d2 * 5.0
-                + (omega * 4.5 + 10.5) * x * d3 * d1_2
-                + (omega * 4.5 + 10.0) * x * d2_2 * d1
-                + (x * 0.5 + omega * 12.0 + omega2 * 1.5 + 4.5) * d2 * d1_3
+            + q * (xd4 * d1 * 2.5
+                + xd3 * xd2 * 5.0
+                + (omega * 4.5 + 10.5) * xd3 * d1_2
+                + (omega * 4.5 + 10.0) * xd2_2 * d1
+                + ((x * 0.5 + 4.5) * d2 + (omega * 1.5 + 12.) * (omega * d2)) * d1_3
                 + (lambda_p * 17.0 + (lambda_p * 14.0 + 1.0) * omega + 1.0) * d1_5 * 0.0625);
         p5.all_lanes_finite()
             .then_some(p5)
@@ -2024,7 +2103,7 @@ fn solve_primal_magic_fixed_point<F: Fn(f64) -> f64>(
             }
             continue;
         }
-        if (x_new - x).abs() <= cfg.tol * (1.0 + x_new) {
+        if (x_new - x).abs() <= cfg.tol * x_new {
             converged_x = Some(x_new);
             break;
         }
@@ -2040,14 +2119,14 @@ fn solve_primal_magic_fixed_point<F: Fn(f64) -> f64>(
     let mut x_prev = x_curr * (1.0 - 1e-6);
     if let (Some(mut r_prev), Some(mut r_curr)) = (res_fn(x_prev), res_fn(x_curr)) {
         for _ in 0..20 {
-            if r_curr.abs() <= 1e-15 * (1.0 + x_curr) {
+            if r_curr.abs() <= 1e-15 * x_curr {
                 break;
             }
             let denom = r_curr - r_prev;
-            if denom.abs() <= 1e-30 {
+            if denom == 0. || !denom.is_finite() {
                 break;
             }
-            let step = r_curr * (x_curr - x_prev) / denom;
+            let step = (r_curr / denom) * (x_curr - x_prev);
             let cand = x_curr - step.clamp(-0.5 * x_curr, 0.5 * x_curr);
             if cand <= 0.0 || !cand.is_finite() {
                 break;
@@ -2063,29 +2142,27 @@ fn solve_primal_magic_fixed_point<F: Fn(f64) -> f64>(
     }
 
     let final_res = res_fn(x_curr).ok_or(VolError::SolverFailed)?;
-    if !x_curr.is_finite() || x_curr <= 0.0 || final_res.abs() > 1e-9 * (1.0 + x_curr) {
+    if !x_curr.is_finite() || x_curr <= 0.0 || final_res.abs() > 1e-9 * x_curr {
         return Err(VolError::SolverFailed);
     }
     Ok(x_curr)
 }
 
 /// Solves `x* = Phi_p^(order)(x*; tot_impvar)` (`order in 1..=5`) in primal `f64`
-/// and lifts `x*` to `T: Real` in a single step via `ql_ad::try_ift_lift_1d`.
+/// and recovers its sensitivities by differentiating the fixed-point equation.
 pub fn solve_magic_strike_swap<T: Real, F: Fn(T) -> T>(
     tot_impvar: F,
     kind: MagicSwapKind<T>,
     order: usize,
     atm_guess: f64,
 ) -> Result<T, VolError> {
-    ql_ad::TapeScope::rollback_on_err(|| {
-        solve_magic_strike_swap_with_config(
-            tot_impvar,
-            kind,
-            order,
-            atm_guess,
-            &MagicSwapConfig::default(),
-        )
-    })
+    solve_magic_strike_swap_with_config(
+        tot_impvar,
+        kind,
+        order,
+        atm_guess,
+        &MagicSwapConfig::default(),
+    )
 }
 
 /// Configurable variant of [`solve_magic_strike_swap`].
@@ -2101,6 +2178,7 @@ pub fn solve_magic_strike_swap_with_config<T: Real, F: Fn(T) -> T>(
             || !atm_guess.is_finite()
             || atm_guess <= 0.0
             || !cfg.tol.is_finite()
+            || !cfg.relax.is_finite()
             || cfg.tol <= 0.0
             || cfg.max_iter == 0
         {
@@ -2108,7 +2186,7 @@ pub fn solve_magic_strike_swap_with_config<T: Real, F: Fn(T) -> T>(
         }
         let p = extract_power_param(kind)?;
         let p_val = p.val();
-        let f_val = |k: f64| tot_impvar(T::from_f64(k)).val();
+        let f_val = |k: f64| ql_ad::TapeScope::probe(|| tot_impvar(T::from_f64(k)).val());
 
         // Order continuation (1 -> ... -> order) stabilizes higher-order gamma/power fixed points.
         let mut seed = atm_guess;
@@ -2122,53 +2200,20 @@ pub fn solve_magic_strike_swap_with_config<T: Real, F: Fn(T) -> T>(
         }
         let x_star = solve_primal_magic_fixed_point(&f_val, p_val, order, seed, cfg)?;
 
-        // Evaluate R_x (retaining full parameter AD tangents in `T` for exact mixed Hessian R_{x,theta})
-        // via 4-point O(h^4) central stencil and scalar curvature R_{xx} via 7-point O(h^6) central stencil.
-        let eval_res_t = |xv: T| -> Result<T, VolError> {
-            let phi =
-                magic_strike_fixed_point_map(xv, &tot_impvar, MagicSwapKind::PowerSwap(p), order)?;
-            Ok(xv - phi)
-        };
-
-        let hx = 2e-3 * x_star;
-        let r_p2 = eval_res_t(T::from_f64(x_star + 2.0 * hx))?;
-        let r_p1 = eval_res_t(T::from_f64(x_star + hx))?;
-        let r_m1 = eval_res_t(T::from_f64(x_star - hx))?;
-        let r_m2 = eval_res_t(T::from_f64(x_star - 2.0 * hx))?;
-        let f_x = (-r_p2 + r_p1 * 8.0 - r_m1 * 8.0 + r_m2) / (12.0 * hx);
-
-        let hxx = 1e-2 * x_star;
-        let res_val = |xv: f64| -> Result<f64, VolError> {
-            let phi =
-                magic_strike_fixed_point_map(xv, &f_val, MagicSwapKind::PowerSwap(p_val), order)?;
-            Ok(xv - phi)
-        };
-        let v0 = res_val(x_star)?;
-        let vp1 = res_val(x_star + hxx)?;
-        let vm1 = res_val(x_star - hxx)?;
-        let vp2 = res_val(x_star + 2.0 * hxx)?;
-        let vm2 = res_val(x_star - 2.0 * hxx)?;
-        let vp3 = res_val(x_star + 3.0 * hxx)?;
-        let vm3 = res_val(x_star - 3.0 * hxx)?;
-        let f_xx = (2.0 * (vp3 + vm3) - 27.0 * (vp2 + vm2) + 270.0 * (vp1 + vm1) - 490.0 * v0)
-            / (180.0 * hxx * hxx);
-
-        let mut eval_err = None;
-        let lifted = try_ift_lift_1d(
+        // A callback over T cannot accept an independent root seed.
+        // Estimate only the primal slope, off tape. Re-evaluating the
+        // live residual supplies all mixed and higher derivatives.
+        let h = 2e-3 * x_star;
+        let at =
+            |x| magic_strike_fixed_point_map(x, &f_val, MagicSwapKind::PowerSwap(p_val), order);
+        let diff = |step| -> Result<f64, VolError> { Ok(at(x_star + step)? - at(x_star - step)?) };
+        let slope = 1. - (diff(h)? * 8. - diff(h * 2.)?) / (12. * h);
+        try_ift_lift_1d_fallible(
             x_star,
-            |x| match eval_res_t(x) {
-                Ok(r) => r,
-                Err(e) => {
-                    eval_err = Some(e);
-                    T::from_f64(f64::NAN)
-                }
-            },
-            f_x,
-            f_xx,
+            slope,
+            |x| Ok(x - magic_strike_fixed_point_map(x, &tot_impvar, kind, order)?),
+            |_| VolError::SolverFailed,
         )
-        .map_err(|_| eval_err.unwrap_or(VolError::SolverFailed))?;
-
-        Ok(lifted)
     })
 }
 
@@ -2223,208 +2268,141 @@ fn validate_zabr_inputs<T: Real>(params: &ZabrFullParams<T>, forward: T) -> Resu
         || params.nu.val() < 0.0
         || params.rho.val().abs() >= 1.0
         || params.gamma.val() < 0.0
-        || (forward + params.shift).val() <= 0.0
+        || !(forward + params.shift).all_lanes_finite()
+        || forward.val() + params.shift.val() <= 0.0
     {
         return Err(VolError::InvalidInput);
     }
     Ok(())
 }
 
-/// Smooth CEV chord integral `int_{k_shift}^{f_shift} s^(-beta) ds` free of `beta -> 1` and `k -> f` cancellation.
-#[inline]
-fn cev_integral_chord<T: Real>(f_shift: T, k_shift: T, beta: T) -> T {
-    let diff = f_shift - k_shift;
-    let h = diff / k_shift;
-    let log_fk = if h.val().abs() <= 1e-3 {
-        h.ln_1p()
-    } else {
-        (f_shift / k_shift).ln()
-    };
-    let one_m_b = T::one() - beta;
-    let x = one_m_b * log_fk;
-    let exprel = if x.val().abs() <= 0.05 {
-        let mut p = T::one();
-        for n in (2..=17).rev() {
-            p = T::one() + x * p / (n as f64);
-        }
-        p
-    } else {
-        x.exp_m1() / x
-    };
-    k_shift.pow(one_m_b) * log_fk * exprel
+// The Andreasen–Huge ODE is (1-rho²)x'² + (r x' + (1-gamma)eps x)² = 1,
+// r = rho + (gamma-2)eps tau. Set 1/x' = D = cosh(h) - rho sinh(h)
+// and (1-gamma)eps x D = E-r, E = rho cosh(h) - sinh(h). Then
+// h' = eps D/(1-rho²+r E). This keeps far-wing slopes positive and
+// avoids subtracting almost equal roots of the quadratic for x'.
+fn zabr_slope_terms<T: Real>(h: T, rho: T) -> (T, T) {
+    let a = (T::one() - rho) * 0.5 * h.exp();
+    let b = (T::one() + rho) * 0.5 * (-h).exp();
+    (a + b, b - a)
 }
 
-/// Andreasen-Huge ZABR ODE right-hand side `dx / dtau = F(tau, x)` in normalized variables
-/// `tau = (1 / alpha) * int_{K+d}^{F+d} s^(-beta) ds` and `eps = nu * alpha^(gamma - 1)`.
-#[inline]
-fn zabr_ode_rhs<T: Real>(tau: T, x: T, eps: T, rho: T, gamma: T) -> T {
-    let gm2 = gamma - 2.0;
-    let om_g = T::one() - gamma;
-    let q = gm2 * eps * tau;
-    let p = om_g * eps;
-    let a = T::one() + rho * q * 2.0 + q * q;
-    let b = p * (rho + q) * 2.0;
-    let c = p * p;
-    let disc = (b * b * x * x - a * (c * x * x - T::one()) * 4.0).max_val(T::from_f64(1e-28));
-    (-b * x + disc.sqrt()) / (a * 2.0)
-}
-
-#[inline]
-fn rk4_zabr_segment<T: Real>(
+// Map each segment to [0,1] to retain the risk of both moving endpoints.
+fn zabr_segment<T: Real>(
     tau0: T,
     tau1: T,
-    mut x: T,
+    state: [T; 2],
     eps: T,
     rho: T,
     gamma: T,
-    substeps: usize,
-) -> T {
-    let dt = (tau1 - tau0) / (substeps as f64);
-    let mut t = tau0;
-    for _ in 0..substeps {
-        let half_dt = dt * 0.5;
-        let k1 = zabr_ode_rhs(t, x, eps, rho, gamma);
-        let k2 = zabr_ode_rhs(t + half_dt, x + k1 * half_dt, eps, rho, gamma);
-        let k3 = zabr_ode_rhs(t + half_dt, x + k2 * half_dt, eps, rho, gamma);
-        let k4 = zabr_ode_rhs(t + dt, x + k3 * dt, eps, rho, gamma);
-        x += (k1 + (k2 + k3) * 2.0 + k4) * (dt / 6.0);
-        t += dt;
-    }
-    x
+) -> Result<[T; 2], VolError> {
+    let width = tau1 - tau0;
+    let gap = (T::one() - rho) * (T::one() + rho);
+    let cfg = ql_math::AdaptiveRungeKuttaConfig {
+        eps: 3e-13,
+        h1: 1. / (1. + 8. * (width.val() * eps.val()).abs()),
+        ..Default::default()
+    };
+    let next = ql_math::adaptive_runge_kutta(
+        |u, v| {
+            let (d, e) = zabr_slope_terms(v[0], rho);
+            let r = rho + (gamma - 2.) * eps * (tau0 + width * u);
+            let den = gap + r * e;
+            if den.val() <= 0. {
+                return vec![T::from_f64(f64::NAN); 2];
+            }
+            vec![width * eps * d / den, width / d]
+        },
+        &state,
+        0.,
+        1.,
+        &cfg,
+    )
+    .map_err(|_| VolError::SolverFailed)?;
+    Ok([next[0], next[1]])
 }
 
-type ZabrOdeStrip<T> = (Vec<T>, Vec<T>, Vec<T>);
-
-/// Integrates the ZABR ODE across an arbitrary slice of strikes, returning `(x(K), v_loc(K), sigma_N_ode(K))`.
+// Effective local normal volatility, and optionally the short-time normal smile.
 fn solve_zabr_ode_strip<T: Real>(
     params: &ZabrFullParams<T>,
     forward: T,
     strikes: &[T],
-) -> Result<ZabrOdeStrip<T>, VolError> {
+    with_normal: bool,
+) -> Result<(Vec<T>, Vec<T>), VolError> {
     validate_zabr_inputs(params, forward)?;
     let n = strikes.len();
-    if n == 0 {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
-    }
     let f_shift = forward + params.shift;
-    let mut taus = Vec::with_capacity(n);
-    let mut k_shifts = Vec::with_capacity(n);
-    for &k in strikes {
-        if !k.all_lanes_finite() {
-            return Err(VolError::InvalidInput);
-        }
-        let ks = k + params.shift;
-        if ks.val() <= 0.0 {
-            return Err(VolError::InvalidInput);
-        }
-        k_shifts.push(ks);
-        taus.push(cev_integral_chord(f_shift, ks, params.beta) / params.alpha);
-    }
-
     let eps = params.nu * params.alpha.pow(params.gamma - T::one());
-    let gamma_is_one =
-        (params.gamma.val() - 1.0).abs() <= 1e-12 && !params.gamma.has_nonzero_derivative_lanes();
-
-    let mut x_vals = vec![T::zero(); n];
-    let mut loc_vols = Vec::with_capacity(n);
-    let mut ode_nvols = Vec::with_capacity(n);
-
-    if gamma_is_one {
-        for i in 0..n {
-            let tau = taus[i];
+    let sabr = params.gamma.val() == 1. && !params.gamma.has_nonzero_derivative_lanes();
+    let mut taus = Vec::new();
+    let mut loc = Vec::with_capacity(n);
+    let mut normal = Vec::with_capacity(if with_normal { n } else { 0 });
+    for &k in strikes {
+        let ks = k + params.shift;
+        if !ks.all_lanes_finite() || ks.val() <= 0. {
+            return Err(VolError::InvalidInput);
+        }
+        let chord = inverse_cev_chord(f_shift, ks, params.beta);
+        let tau = (forward - k) * chord / params.alpha;
+        let level = params.alpha * ks.pow(params.beta);
+        if sabr {
             let z = eps * tau;
-            let z_over_chi = normal_sabr_z_over_chi(z, params.rho);
-            x_vals[i] = tau / z_over_chi;
-            let j = (T::one() - params.rho * z * 2.0 + z * z)
-                .max_val(T::from_f64(1e-28))
-                .sqrt();
-            loc_vols.push(params.alpha * k_shifts[i].pow(params.beta) * j);
-        }
-    } else {
-        // Sort indices by primal `tau.val()` so we march monotonically outward from `tau = 0` (`K = F`)
-        // in both positive (`K < F`) and negative (`K > F`) directions, sharing state across strikes.
-        let mut order_idx: Vec<usize> = (0..n).collect();
-        order_idx.sort_by(|&a, &b| taus[a].val().total_cmp(&taus[b].val()));
-        let split = order_idx.partition_point(|&idx| taus[idx].val() < 0.0);
-
-        // Positive tau branch (`tau >= 0`, ascending from 0.0)
-        let mut tau_prev = T::zero();
-        let mut x_prev = T::zero();
-        for &idx in &order_idx[split..] {
-            let tau_target = taus[idx];
-            let span = (tau_target.val() - tau_prev.val()).abs();
-            let substeps = ((span * eps.val().max(0.25) * 16.0).ceil() as usize).clamp(8, 96);
-            let x_cur = rk4_zabr_segment(
-                tau_prev,
-                tau_target,
-                x_prev,
-                eps,
-                params.rho,
-                params.gamma,
-                substeps,
-            );
-            x_vals[idx] = x_cur;
-            tau_prev = tau_target;
-            x_prev = x_cur;
-        }
-
-        // Negative tau branch (`tau < 0`, descending from 0.0)
-        tau_prev = T::zero();
-        x_prev = T::zero();
-        for &idx in order_idx[..split].iter().rev() {
-            let tau_target = taus[idx];
-            let span = (tau_target.val() - tau_prev.val()).abs();
-            let substeps = ((span * eps.val().max(0.25) * 16.0).ceil() as usize).clamp(8, 96);
-            let x_cur = rk4_zabr_segment(
-                tau_prev,
-                tau_target,
-                x_prev,
-                eps,
-                params.rho,
-                params.gamma,
-                substeps,
-            );
-            x_vals[idx] = x_cur;
-            tau_prev = tau_target;
-            x_prev = x_cur;
-        }
-
-        for i in 0..n {
-            let f_rhs = zabr_ode_rhs(taus[i], x_vals[i], eps, params.rho, params.gamma);
-            loc_vols.push(params.alpha * k_shifts[i].pow(params.beta) / f_rhs);
-        }
-    }
-
-    let atm_nvol = params.alpha * f_shift.pow(params.beta);
-    for i in 0..n {
-        let fk_diff = forward - strikes[i];
-        let nvol = if fk_diff.val().abs() <= 1e-12 * f_shift.val().max(1.0)
-            && !fk_diff.has_nonzero_derivative_lanes()
-        {
-            atm_nvol
-        } else if fk_diff.val().abs() <= 1e-7 * f_shift.val().max(1.0) {
-            // Smooth removable-singularity series around K -> F:
-            // x(tau) = tau + 1/2 * F_tau(0, 0) * tau^2 + ..., with F_tau(0,0) = -rho * eps.
-            let tau = taus[i];
-            let chord_nvol = fk_diff / tau;
-            let z = eps * tau;
-            if gamma_is_one {
-                chord_nvol * normal_sabr_z_over_chi(z, params.rho)
-            } else {
-                // Direct second-order RK4 ratio (fk_diff / tau) * (tau / x) when tau != 0, else atm_nvol.
-                if tau.val().abs() <= 1e-15 {
-                    atm_nvol
-                } else {
-                    fk_diff / x_vals[i]
-                }
+            loc.push(level * chi_denominator(z, params.rho, None));
+            if with_normal {
+                normal.push(params.alpha / chord * normal_sabr_z_over_chi(z, params.rho));
             }
         } else {
-            fk_diff / x_vals[i]
-        };
-        ode_nvols.push(nvol);
+            taus.push(tau);
+            loc.push(level);
+            if with_normal {
+                normal.push(params.alpha / chord);
+            }
+        }
     }
 
-    Ok((x_vals, loc_vols, ode_nvols))
+    if !sabr {
+        // March outward from tau=0 on each wing and reuse the endpoint state.
+        let mut order: Vec<_> = (0..n).collect();
+        order.sort_by(|&a, &b| taus[a].val().total_cmp(&taus[b].val()));
+        let split = order.partition_point(|&i| taus[i].val() < 0.);
+        let (negative, positive) = order.split_at_mut(split);
+        negative.reverse();
+        for wing in [positive, negative] {
+            let (mut prev, mut state) = (T::zero(), [T::zero(); 2]);
+            for &i in wing.iter() {
+                let tau = taus[i];
+                state = zabr_segment(prev, tau, state, eps, params.rho, params.gamma)?;
+                prev = tau;
+                loc[i] *= zabr_slope_terms(state[0], params.rho).0;
+                if with_normal {
+                    let z = eps * tau;
+                    normal[i] = if z.val().abs() <= 1e-5 {
+                        // x(tau v)/tau solves the same ODE in v with eps
+                        // replaced by z. This ratio remains regular at ATM.
+                        let ratio = zabr_segment(
+                            T::zero(),
+                            T::one(),
+                            [T::zero(); 2],
+                            z,
+                            params.rho,
+                            params.gamma,
+                        )?;
+                        normal[i] / ratio[1]
+                    } else {
+                        (forward - strikes[i]) / state[1]
+                    };
+                }
+            }
+        }
+    }
+    if !loc
+        .iter()
+        .chain(&normal)
+        .all(|x| x.all_lanes_finite() && x.val() > 0.)
+    {
+        return Err(VolError::SolverFailed);
+    }
+    Ok((loc, normal))
 }
 
 /// Evaluates the exact Andreasen-Huge ZABR effective local normal volatility across `strikes`.
@@ -2437,7 +2415,7 @@ pub fn zabr_effective_local_vol<T: Real>(
         if strikes.is_empty() {
             return Err(VolError::InvalidInput);
         }
-        let (_, loc_vols, _) = solve_zabr_ode_strip(params, forward, strikes)?;
+        let (loc_vols, _) = solve_zabr_ode_strip(params, forward, strikes, false)?;
         Ok(loc_vols)
     })
 }
@@ -2445,7 +2423,7 @@ pub fn zabr_effective_local_vol<T: Real>(
 /// Solves the arbitrage-free ZABR smile via exact ZABR ODE local volatility and the implicit
 /// 1-step Dupire M-matrix tridiagonal system `(I - T * L) V = T * L * (F - K)_+`
 /// (`C_i = (F - K_i)_+ + V_i`, `V_0 = V_{G-1} = 0`), lifting implied Bachelier normal and
-/// shifted Black-76 volatilities in one step via `ql_ad::try_ift_lift_1d`.
+/// shifted Black-76 volatilities with the shared implied-volatility solvers.
 pub fn solve_zabr_dupire_smile<T: Real>(
     params: &ZabrFullParams<T>,
     forward: T,
@@ -2453,9 +2431,7 @@ pub fn solve_zabr_dupire_smile<T: Real>(
     strikes: &[T],
     grid_size: usize,
 ) -> Result<ZabrDupireResult<T>, VolError> {
-    ql_ad::TapeScope::rollback_on_err(|| {
-        solve_zabr_dupire_smile_steps(params, forward, expiry, strikes, grid_size, 1)
-    })
+    solve_zabr_dupire_smile_steps(params, forward, expiry, strikes, grid_size, 1)
 }
 
 /// Multi-step implicit Dupire M-matrix generalization of [`solve_zabr_dupire_smile`]
@@ -2476,82 +2452,104 @@ pub fn solve_zabr_dupire_smile_steps<T: Real>(
             forward,
             expiry,
             strikes,
-            grid_size,
+            ZabrMesh::Strip(grid_size),
             n_time_steps,
         )
     })
 }
 
-fn solve_zabr_dupire_smile_steps_inner<T: Real>(
+pub(super) enum ZabrMesh {
+    Strip(usize),
+    SingleStrike,
+}
+
+pub(super) fn solve_zabr_dupire_smile_steps_inner<T: Real>(
     params: &ZabrFullParams<T>,
     forward: T,
     expiry: T,
     strikes: &[T],
-    grid_size: usize,
+    mesh: ZabrMesh,
     n_time_steps: usize,
 ) -> Result<ZabrDupireResult<T>, VolError> {
     validate_zabr_inputs(params, forward)?;
+    let g = match mesh {
+        ZabrMesh::Strip(size) => size,
+        ZabrMesh::SingleStrike => 257,
+    };
     if !expiry.all_lanes_finite()
         || expiry.val() <= 0.0
         || strikes.is_empty()
-        || grid_size < 11
+        || g < 11
         || n_time_steps == 0
+        || g.checked_mul(n_time_steps).is_none()
+        || std::alloc::Layout::array::<T>(g).is_err()
     {
         return Err(VolError::InvalidInput);
     }
 
     let f_tilde = forward + params.shift;
     let mut k_tilde_min = f_tilde;
-    let mut k_tilde_max = f_tilde;
+    let mut put_gap = T::zero();
+    let mut call_gap = T::zero();
     for &k in strikes {
         if !k.all_lanes_finite() {
             return Err(VolError::InvalidInput);
         }
         let kt = k + params.shift;
-        if kt.val() <= 0.0 {
+        if !kt.all_lanes_finite() || kt.val() <= 0.0 {
             return Err(VolError::InvalidInput);
         }
         k_tilde_min = k_tilde_min.min_val(kt);
-        k_tilde_max = k_tilde_max.max_val(kt);
+        put_gap = put_gap.max_val(forward - k);
+        call_gap = call_gap.max_val(k - forward);
     }
 
     // Build an AD-consistent, forward-anchored displaced mesh K_i = F + (i - i_F) * dk
     // where `dk: T` retains full `T: Real` sensitivities so AD matches central FD identically,
     // K_{i_F} == F identically (zero intrinsic kink!), and K_0 + d > 0.
     let sq_exp = expiry.sqrt();
-    let sigma_n = (params.alpha * f_tilde.pow(params.beta) * sq_exp).max_val(T::from_f64(1e-6));
+    let sigma_n = params.alpha * f_tilde.pow(params.beta) * sq_exp;
     let eps = params.nu * params.alpha.pow(params.gamma - T::one());
-    let wing_boost = T::one() + eps * sq_exp * 1.5;
-
-    let min_pos_floor = T::from_f64(1e-6).min_val(k_tilde_min * 0.05);
-    let tilde_lo_target = (f_tilde - sigma_n * 8.0)
-        .min_val(k_tilde_min - sigma_n * 4.0)
-        .min_val(k_tilde_min * 0.5)
-        .max_val(min_pos_floor);
-    let tilde_hi_target = (f_tilde + sigma_n * wing_boost * 10.0)
-        .max_val(k_tilde_max + sigma_n * wing_boost * 6.0)
-        .max_val(k_tilde_max * 1.5);
-
-    let g = grid_size;
-    let l_left_raw = (f_tilde - tilde_lo_target).max_val(T::from_f64(1e-8));
-    let l_right_raw = (tilde_hi_target - f_tilde).max_val(T::from_f64(1e-8));
+    let min_pos_floor = (f_tilde * 1e-6).min_val(k_tilde_min * 0.05);
+    let (l_left_raw, l_right_raw) = match mesh {
+        ZabrMesh::SingleStrike => {
+            // Resolve the diffusion around a single quote even when the
+            // standard deviation is small compared with the forward.
+            let deviation = sigma_n * (eps * sq_exp * 4. + 10.);
+            let gap = (forward - strikes[0]) * 1.5;
+            let scale = gap.val().abs().max(deviation.val());
+            let (x, y) = (gap / scale, deviation / scale);
+            let width = (x * x + y * y).sqrt() * scale;
+            (width.min_val(f_tilde - min_pos_floor), width)
+        }
+        ZabrMesh::Strip(_) => {
+            // Work in standard deviations, including a margin beyond
+            // each requested wing. A fixed minimum width smears the
+            // ATM payoff across grid cells even as volatility vanishes.
+            let right = sigma_n * (T::one() + eps * sq_exp * 1.5);
+            let left = (sigma_n * 8.).max_val(put_gap + sigma_n * 4.);
+            (
+                left.min_val(f_tilde - min_pos_floor),
+                (right * 10.).max_val(call_gap + right * 6.),
+            )
+        }
+    };
+    if ![l_left_raw, l_right_raw]
+        .iter()
+        .all(|v| v.all_lanes_finite() && v.val() > 0.)
+    {
+        return Err(VolError::InvalidInput);
+    }
     let min_idx = 2_usize;
     let max_idx = g - 3;
-    let raw_if = ((g - 1) as f64 * l_left_raw.val() / (l_left_raw.val() + l_right_raw.val()))
-        .floor() as usize;
+    let raw_if = ((g - 1) as f64 / (1. + l_right_raw.val() / l_left_raw.val())).floor() as usize;
     let (i_f, dk): (usize, T) = if raw_if < min_idx {
         let i_f = min_idx;
         let dk_right = l_right_raw / ((g - 1 - i_f) as f64);
         let dk_max_safe = (f_tilde - min_pos_floor) / (i_f as f64);
-        (
-            i_f,
-            dk_right.min_val(dk_max_safe).max_val(T::from_f64(1e-9)),
-        )
-    } else if raw_if > max_idx {
-        let i_f = max_idx;
-        (i_f, l_left_raw / (i_f as f64))
+        (i_f, dk_right.min_val(dk_max_safe))
     } else {
-        let i_f = raw_if;
+        let i_f = raw_if.min(max_idx);
         (i_f, l_left_raw / (i_f as f64))
     };
 
@@ -2561,94 +2559,101 @@ fn solve_zabr_dupire_smile_steps_inner<T: Real>(
         grid_strikes.push(forward + offset);
     }
 
-    // Integrate exact ZABR ODE on the PDE mesh and on requested strikes.
-    let (_, grid_loc_vols, _) = solve_zabr_ode_strip(params, forward, &grid_strikes)?;
-    let (_, effective_local_vols, ode_normal_vols) =
-        solve_zabr_ode_strip(params, forward, strikes)?;
-
-    // Time-value formulation: C_i = phi_i + V_i, where phi_i = (F - K_i)_+ = max(i_F - i, 0) * dk.
-    // Discrete second difference of phi_i is dk at i == i_F and 0 elsewhere!
-    // Each implicit step solves (I - dt * L) V^(m) = V^(m-1) + dt * L * phi, with V_0 = V_{g-1} = 0.
-    let n_int = g - 2; // interior indices 1..=g-2 (mapped to 0..n_int)
-    let dt = expiry / (n_time_steps as f64);
-    let inv_dk2 = T::one() / (dk * dk);
-    let half_dt_inv_dk2 = dt * inv_dk2 * 0.5;
-
-    let mut lower = vec![T::zero(); n_int.saturating_sub(1)];
-    let mut diag = vec![T::one(); n_int];
-    let mut upper = vec![T::zero(); n_int.saturating_sub(1)];
-    let mut a_coeff = vec![T::zero(); g];
-
-    for m in 0..n_int {
-        let gi = m + 1;
-        let lv = grid_loc_vols[gi];
-        let a_i = half_dt_inv_dk2 * lv * lv;
-        a_coeff[gi] = a_i;
-        diag[m] = T::one() + a_i * 2.0;
-        if m > 0 {
-            lower[m - 1] = -a_i;
-        }
-        if m + 1 < n_int {
-            upper[m] = -a_i;
-        }
+    if grid_strikes.windows(2).any(|p| p[0].val() >= p[1].val())
+        || strikes
+            .iter()
+            .any(|k| k.val() < grid_strikes[0].val() || k.val() > grid_strikes[g - 1].val())
+    {
+        return Err(VolError::InvalidInput);
     }
 
-    let mut v_int = vec![T::zero(); n_int];
+    // Integrate exact ZABR ODE on the PDE mesh and on requested strikes.
+    let (grid_loc_vols, _) = solve_zabr_ode_strip(params, forward, &grid_strikes, false)?;
+    let (effective_local_vols, ode_normal_vols) =
+        solve_zabr_ode_strip(params, forward, strikes, true)?;
+
+    // Store time value in units of dk. The intrinsic payoff has
+    // second difference 1 at the forward and zero everywhere else.
+    let n_int = g - 2;
+    let root_dt = (expiry / (n_time_steps as f64)).sqrt();
+    let mut coeff = Vec::with_capacity(n_int);
+    let mut diag = Vec::with_capacity(n_int);
+    for &lv in &grid_loc_vols[1..g - 1] {
+        let std = lv / dk * root_dt;
+        let a = std * std * 0.5;
+        if !a.all_lanes_finite() || a.val() <= 0. {
+            return Err(VolError::SolverFailed);
+        }
+        coeff.push(-a);
+        diag.push(T::one() + a * 2.);
+    }
+
+    let mut v = vec![T::zero(); g];
     let mut rhs = vec![T::zero(); n_int];
     let mut scratch = vec![T::zero(); n_int];
-    let dirac_source = a_coeff[i_f] * dk;
+    let mut previous_atm = T::zero();
     for _ in 0..n_time_steps {
-        rhs.copy_from_slice(&v_int);
-        rhs[i_f - 1] += dirac_source;
-        solve_tridiagonal(&lower, &diag, &upper, &rhs, &mut v_int, &mut scratch);
+        rhs.copy_from_slice(&v[1..g - 1]);
+        previous_atm = rhs[i_f - 1];
+        rhs[i_f - 1] -= coeff[i_f - 1];
+        solve_tridiagonal(
+            &coeff[1..],
+            &diag,
+            &coeff[..n_int - 1],
+            &rhs,
+            &mut v[1..g - 1],
+            &mut scratch,
+        );
     }
+    rhs[i_f - 1] = previous_atm;
 
     let mut grid_calls = Vec::with_capacity(g);
-    for i in 0..g {
-        let phi_i = if i < i_f {
-            dk * ((i_f - i) as f64)
-        } else {
-            T::zero()
-        };
-        let v_i = if i == 0 || i == g - 1 {
-            T::zero()
-        } else {
-            v_int[i - 1]
-        };
-        grid_calls.push(v_i + phi_i);
-    }
-
     let mut grid_densities = vec![T::zero(); g];
     let mut min_butterfly_second_diff = T::from_f64(f64::INFINITY);
-    for i in 1..(g - 1) {
-        let d2c = grid_calls[i + 1] - grid_calls[i] * 2.0 + grid_calls[i - 1];
-        min_butterfly_second_diff = min_butterfly_second_diff.min_val(d2c);
-        grid_densities[i] = d2c * inv_dk2;
+    for i in 0..g {
+        grid_calls.push((v[i] + i_f.saturating_sub(i) as f64) * dk);
+        if i > 0 && i < g - 1 {
+            // Recover the final butterfly from the implicit equation.
+            // Subtracting three ITM calls would lose deep put tails.
+            let mass = (rhs[i - 1] - v[i]) / coeff[i - 1];
+            grid_densities[i] = mass / dk;
+            min_butterfly_second_diff = min_butterfly_second_diff.min_val(mass * dk);
+        }
+    }
+    if !grid_calls
+        .iter()
+        .chain(&grid_densities)
+        .all(Real::all_lanes_finite)
+    {
+        return Err(VolError::SolverFailed);
     }
 
-    // Evaluate C^2 variation-diminishing cubic B-spline over `grid_calls` at each requested strike.
-    // Because d2c >= 0 at every node, C_tilde''(K) = (1 - u)*p_i + u*p_{i+1} >= 0 everywhere on R,
-    // C_tilde is C^2 smooth across knots (exact Dual2 Greeks wrt forward & strike), and by Jensen's
-    // inequality C_tilde(K) > (F - K)_+ strictly!
-    let get_ctrl = |idx: isize| -> T {
-        if idx < 0 {
-            grid_calls[0] * 2.0 - grid_calls[1]
-        } else if (idx as usize) >= g {
-            grid_calls[g - 1] * 2.0 - grid_calls[g - 2]
-        } else {
-            grid_calls[idx as usize]
-        }
-    };
-
-    let f_shift = forward + params.shift;
+    // Interpolate the OTM side. The two splines differ by the exact
+    // affine payoff, and their second derivative interpolates the density.
     let mut undiscounted_calls = Vec::with_capacity(strikes.len());
     let mut normal_vols = Vec::with_capacity(strikes.len());
     let mut shifted_black_vols = Vec::with_capacity(strikes.len());
 
     for &k in strikes {
-        let s_coord = (k - forward) / dk + (i_f as f64);
-        let cell = (s_coord.val().floor() as isize).clamp(0, (g - 2) as isize);
-        let u = s_coord - (cell as f64);
+        let is_call = k.val() >= forward.val();
+        let get_ctrl = |idx: isize| {
+            if idx < 0 {
+                -v[1]
+            } else if idx as usize >= g {
+                -v[g - 2]
+            } else {
+                let j = idx as usize;
+                let intrinsic = if is_call {
+                    i_f.saturating_sub(j)
+                } else {
+                    j.saturating_sub(i_f)
+                };
+                v[j] + intrinsic as f64
+            }
+        };
+        let gap = (k - forward) / dk;
+        let cell = (gap.val().floor() as isize + i_f as isize).clamp(0, (g - 2) as isize);
+        let u = gap - (cell - i_f as isize) as f64;
         let om_u = T::one() - u;
         let u2 = u * u;
         let u3 = u2 * u;
@@ -2657,25 +2662,31 @@ fn solve_zabr_dupire_smile_steps_inner<T: Real>(
         let w_p1 = (-u3 * 3.0 + u2 * 3.0 + u * 3.0 + 1.0) / 6.0;
         let w_p2 = u3 / 6.0;
 
-        let call_k = get_ctrl(cell - 1) * w_m1
+        let otm_price = (get_ctrl(cell - 1) * w_m1
             + get_ctrl(cell) * w_0
             + get_ctrl(cell + 1) * w_p1
-            + get_ctrl(cell + 2) * w_p2;
-        undiscounted_calls.push(call_k);
-
-        let is_call = k.val() >= forward.val();
-        let otm_price = if is_call {
-            call_k
+            + get_ctrl(cell + 2) * w_p2)
+            * dk;
+        let call = if is_call {
+            otm_price
         } else {
-            // Exact affine put-call parity P(K) = C(K) - (F - K) avoids ITM intrinsic cancellation.
-            call_k - (forward - k)
+            (forward - k) + otm_price
         };
+        if !call.all_lanes_finite() {
+            return Err(VolError::SolverFailed);
+        }
+        undiscounted_calls.push(call);
         let k_shift = k + params.shift;
         normal_vols.push(lift_bachelier_otm_vol(
             forward, k, expiry, otm_price, is_call, 3,
         )?);
-        shifted_black_vols.push(lift_black_otm_vol(
-            f_shift, k_shift, expiry, otm_price, is_call, 3,
+        shifted_black_vols.push(implied_black_with_difference(
+            f_tilde,
+            k_shift,
+            forward - k,
+            expiry,
+            otm_price,
+            is_call,
         )?);
     }
 

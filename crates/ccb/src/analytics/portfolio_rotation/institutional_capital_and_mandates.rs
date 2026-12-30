@@ -1,9 +1,18 @@
 //! Regulatory capital and RAROC, insurance C-ROSS solvency charges, broker proprietary FICC/OCI risk capital, and NSSF/annuity/pension long-horizon mandate allocation analytics.
 
+use super::portfolio_bridge;
+use crate::analytics::CbAnalyticsContext;
 use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
 use ql_curves::YieldTermStructure;
 use serde::{Deserialize, Serialize};
+
+// Two nonnegative capital requirements with the supplied correlation.
+fn combined_capital(a: f64, b: f64, rho: f64) -> f64 {
+    if rho == 1. || a == 0. || b == 0. {
+        return a + b;
+    }
+    ql_math::correlated_difference_std_dev(a, b, -rho)
+}
 
 /// Supplied C-ROSS and bank risk-weight capital assumptions, not a regulatory
 /// classification engine. Returns and funding costs are annual fractions.
@@ -35,8 +44,7 @@ impl CbRegulatoryCapitalAndRarocSpec {
         bank_target_capital_adequacy_ratio: f64,
         institutional_roe_hurdle_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let candidate = Self {
             allocation_market_value_million_yuan: (ctx.contract.state.outstanding_principal
                 * (bridge.effective_dirty_price_per_100 / 100.0))
@@ -54,7 +62,7 @@ impl CbRegulatoryCapitalAndRarocSpec {
             bank_target_capital_adequacy_ratio,
             institutional_roe_hurdle_rate,
         };
-        let _ = evaluate_cb_regulatory_capital_and_raroc(&candidate)?;
+        evaluate_cb_regulatory_capital_and_raroc(&candidate)?;
         Ok(candidate)
     }
 }
@@ -78,7 +86,7 @@ pub struct CbRegulatoryCapitalAndRarocReport {
 pub fn evaluate_cb_regulatory_capital_and_raroc(
     spec: &CbRegulatoryCapitalAndRarocSpec,
 ) -> Result<CbRegulatoryCapitalAndRarocReport, crate::errors::CcbError> {
-    let valid = [
+    let valid = all_finite(&[
         spec.allocation_market_value_million_yuan,
         spec.expected_cb_annual_return,
         spec.liability_funding_cost_annual,
@@ -88,10 +96,7 @@ pub fn evaluate_cb_regulatory_capital_and_raroc(
         spec.bank_cb_rwa_weight,
         spec.bank_target_capital_adequacy_ratio,
         spec.institutional_roe_hurdle_rate,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (1.0..=50_000.0).contains(&spec.allocation_market_value_million_yuan)
+    ]) && (1.0..=50_000.0).contains(&spec.allocation_market_value_million_yuan)
         && (-0.20..=0.50).contains(&spec.expected_cb_annual_return)
         && (0.005..=0.10).contains(&spec.liability_funding_cost_annual)
         && (0.08..=0.60).contains(&spec.c_ross_rating_base_factor)
@@ -142,7 +147,7 @@ pub fn evaluate_cb_regulatory_capital_and_raroc(
         passes_insurer_roe_hurdle,
         passes_bank_roe_hurdle,
     };
-    if [
+    if !all_finite(&[
         report.net_annual_investment_spread,
         report.net_annual_spread_income_million_yuan,
         report.insurer_c_ross_effective_capital_factor,
@@ -151,10 +156,7 @@ pub fn evaluate_cb_regulatory_capital_and_raroc(
         report.bank_rwa_equivalent_million_yuan,
         report.bank_regulatory_capital_charge_million_yuan,
         report.bank_raroc_annual,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidSpec(
             "invalid cb regulatory capital and raroc spec".into(),
         ));
@@ -196,8 +198,7 @@ impl CbNssfAndAnnuityMandateAsymmetricDrawdownFloorAndRebalanceSpec {
         max_equity_equivalent_delta_weight_cap: f64,
         secondary_market_daily_turnover_cny: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let candidate = Self {
             cb_dirty_price: bridge.effective_dirty_price_per_100,
             pure_bond_value: bridge.engine_bond_floor_per_100,
@@ -212,9 +213,7 @@ impl CbNssfAndAnnuityMandateAsymmetricDrawdownFloorAndRebalanceSpec {
             max_equity_equivalent_delta_weight_cap,
             secondary_market_daily_turnover_cny,
         };
-        let _ = evaluate_cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_rebalance(
-            &candidate,
-        )?;
+        evaluate_cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_rebalance(&candidate)?;
         Ok(candidate)
     }
 }
@@ -243,7 +242,7 @@ pub fn evaluate_cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_rebala
             "CB NSSF and annuity mandate asymmetric drawdown floor input is invalid".into(),
         )
     };
-    let valid = [
+    let valid = all_finite(&[
         spec.cb_dirty_price,
         spec.pure_bond_value,
         spec.parity_value,
@@ -256,10 +255,7 @@ pub fn evaluate_cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_rebala
         spec.right_tail_profit_taking_price_threshold,
         spec.max_equity_equivalent_delta_weight_cap,
         spec.secondary_market_daily_turnover_cny,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && spec.cb_dirty_price > 0.0
+    ]) && spec.cb_dirty_price > 0.0
         && spec.pure_bond_value > 0.0
         && spec.parity_value > 0.0
         && (0.0..=1.0).contains(&spec.cb_effective_delta)
@@ -317,7 +313,7 @@ pub fn evaluate_cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_rebala
         regime_classification_score,
         acting_as_left_tail_stabilizer,
     };
-    if ![
+    if !all_finite(&[
         report.remaining_drawdown_cushion_pct,
         report.downside_to_bond_floor_pct,
         report.max_drawdown_permitted_cb_weight,
@@ -326,10 +322,7 @@ pub fn evaluate_cb_nssf_and_annuity_mandate_asymmetric_drawdown_floor_and_rebala
         report.net_rebalance_order_flow_cny,
         report.stabilizing_price_impact_bps,
         report.regime_classification_score,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
@@ -365,8 +358,7 @@ impl CbBrokerProprietaryFiccYearEndProfitLockAndStopLossDeRiskingSpec {
         cb_market_daily_absorption_turnover_million_yuan: f64,
         seasonal_premium_compression_elasticity_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let candidate = Self {
             current_cb_dirty_price_per_100: bridge.effective_dirty_price_per_100,
             current_conversion_parity_per_100: bridge.parity_per_100,
@@ -380,7 +372,7 @@ impl CbBrokerProprietaryFiccYearEndProfitLockAndStopLossDeRiskingSpec {
             cb_market_daily_absorption_turnover_million_yuan,
             seasonal_premium_compression_elasticity_bps,
         };
-        let _ = evaluate_cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_derisking(
+        evaluate_cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_derisking(
             &candidate,
         )?;
         Ok(candidate)
@@ -412,7 +404,7 @@ pub fn evaluate_cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_de
             "CB broker proprietary FICC year-end profit lock and stop-loss de-risking input is invalid".into(),
         )
     };
-    let valid = [
+    let valid = all_finite(&[
         spec.current_cb_dirty_price_per_100,
         spec.current_conversion_parity_per_100,
         spec.prop_desk_cb_book_notional_million_yuan,
@@ -423,10 +415,7 @@ pub fn evaluate_cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_de
         spec.profit_lock_trim_sensitivity,
         spec.cb_market_daily_absorption_turnover_million_yuan,
         spec.seasonal_premium_compression_elasticity_bps,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (60.0..=400.0).contains(&spec.current_cb_dirty_price_per_100)
+    ]) && (60.0..=400.0).contains(&spec.current_cb_dirty_price_per_100)
         && (30.0..=400.0).contains(&spec.current_conversion_parity_per_100)
         && (10.0..=50_000.0).contains(&spec.prop_desk_cb_book_notional_million_yuan)
         && (-0.25..=0.60).contains(&spec.ytd_realized_and_mtm_return_rate)
@@ -492,7 +481,7 @@ pub fn evaluate_cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_de
         post_derisking_equilibrium_cb_price_per_100,
         is_stop_loss_risk_officer_override_active,
     };
-    if ![
+    if !all_finite(&[
         report.year_end_seasonality_urgency_weight,
         report.profit_locking_reduction_fraction,
         report.stop_loss_mandatory_cut_fraction,
@@ -501,10 +490,7 @@ pub fn evaluate_cb_broker_proprietary_ficc_year_end_profit_lock_and_stop_loss_de
         report.daily_selling_to_market_turnover_ratio,
         report.induced_conversion_premium_compression_bps,
         report.post_derisking_equilibrium_cb_price_per_100,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
@@ -565,7 +551,7 @@ impl CbInsuranceSolvencyLookThroughCapitalChargeAndVoiceBookSpec {
         expected_annual_return_per_100_par: f64,
         insurer_cost_of_solvency_capital_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let cb_dirty_price_per_100 = bridge.effective_dirty_price_per_100.clamp(70.0, 250.0);
         let pure_bond_floor_per_100 = bridge
             .engine_bond_floor_per_100
@@ -634,29 +620,21 @@ pub fn evaluate_cb_insurance_solvency_look_through_capital_charge_and_voice_book
         * spec.cb_equity_delta
         * spec.cross_ii_base_equity_risk_factor
         * (1.0 + spec.cross_ii_characteristic_k_factor);
-    let aggregated_market_risk_mcr_per_100 = (interest_rate_risk_mcr_per_100
-        * interest_rate_risk_mcr_per_100
-        + equity_price_risk_mcr_per_100 * equity_price_risk_mcr_per_100
-        + 2.0
-            * spec.correlation_ir_to_equity
-            * interest_rate_risk_mcr_per_100
-            * equity_price_risk_mcr_per_100)
-        .max(0.0)
-        .sqrt();
+    let aggregated_market_risk_mcr_per_100 = combined_capital(
+        interest_rate_risk_mcr_per_100,
+        equity_price_risk_mcr_per_100,
+        spec.correlation_ir_to_equity,
+    );
     let credit_risk_mcr_per_100 = spec.pure_bond_floor_per_100
         * (spec.modified_bond_duration_years * spec.cross_ii_credit_spread_factor
             + spec.cross_ii_credit_default_factor);
     let undiversified_sum_mcr_per_100 =
         interest_rate_risk_mcr_per_100 + equity_price_risk_mcr_per_100 + credit_risk_mcr_per_100;
-    let raw_combined_mcr = (aggregated_market_risk_mcr_per_100
-        * aggregated_market_risk_mcr_per_100
-        + credit_risk_mcr_per_100 * credit_risk_mcr_per_100
-        + 2.0
-            * spec.correlation_market_to_credit
-            * aggregated_market_risk_mcr_per_100
-            * credit_risk_mcr_per_100)
-        .max(0.0)
-        .sqrt();
+    let raw_combined_mcr = combined_capital(
+        aggregated_market_risk_mcr_per_100,
+        credit_risk_mcr_per_100,
+        spec.correlation_market_to_credit,
+    );
     let diversified_total_mcr_per_100 =
         raw_combined_mcr * (1.0 - spec.portfolio_diversification_benefit_ratio);
     let correlation_and_diversification_capital_saving_per_100 =
@@ -685,7 +663,7 @@ pub fn evaluate_cb_insurance_solvency_look_through_capital_charge_and_voice_book
         solvency_economic_surplus_per_100,
         is_solvency_accretive_allocation,
     };
-    if [
+    if !all_finite(&[
         report.interest_rate_risk_mcr_per_100,
         report.equity_price_risk_mcr_per_100,
         report.aggregated_market_risk_mcr_per_100,
@@ -697,10 +675,7 @@ pub fn evaluate_cb_insurance_solvency_look_through_capital_charge_and_voice_book
         report.solvency_capital_charge_to_price_ratio,
         report.solvency_adjusted_raroc,
         report.solvency_economic_surplus_per_100,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "insurance solvency capital result is non-finite".into(),
         ));
@@ -726,7 +701,8 @@ pub struct CbSecuritiesFirmProprietaryOciVsFvtplAccountingAndRiskCapitalSpec {
 }
 
 impl CbSecuritiesFirmProprietaryOciVsFvtplAccountingAndRiskCapitalSpec {
-    /// Bridge issue principal and dirty quote; accounting scenarios stay explicit.
+    /// Bridge issue principal and dirty quote. The evaluator validates the
+    /// supplied accounting and capital scenarios.
     #[allow(clippy::too_many_arguments, non_snake_case)]
     pub fn try_from_context(
         ctx: &CbAnalyticsContext<'_>,
@@ -741,7 +717,7 @@ impl CbSecuritiesFirmProprietaryOciVsFvtplAccountingAndRiskCapitalSpec {
         delta_hedge_short_stock_Or_futures_relief_ratio: f64,
         internal_funding_transfer_price_quarterly_rate: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let issue_par_million = ctx
             .contract
             .state
@@ -878,7 +854,7 @@ pub fn evaluate_cb_securities_firm_proprietary_oci_vs_fvtpl_accounting_and_risk_
         breaches_400pct_csrc_early_warning_line,
         breaches_500pct_csrc_regulatory_ceiling,
     };
-    if [
+    if !all_finite(&[
         report.fvtpl_cb_quarterly_income_statement_pnl_million_yuan,
         report.fvoci_straight_bond_quarterly_income_statement_pnl_million_yuan,
         report.fvoci_straight_bond_oci_equity_reserve_change_million_yuan,
@@ -887,10 +863,7 @@ pub fn evaluate_cb_securities_firm_proprietary_oci_vs_fvtpl_accounting_and_risk_
         report.net_hedged_risk_capital_reserve_consumed_million_yuan,
         report.post_trade_non_equity_to_net_capital_ratio,
         report.annualized_proprietary_cb_raroc,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "CB proprietary FVTPL accounting and risk capital result is non-finite".into(),
         ));
@@ -932,8 +905,7 @@ pub struct CbSocialSecurityAndAnnuityLongHorizonAbsoluteReturnMandateAllocationR
 
 impl CbSocialSecurityAndAnnuityLongHorizonAbsoluteReturnMandateAllocationSpec {
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let candidate_cb_price_yuan = bridge.effective_dirty_price_per_100.clamp(92.0, 155.0);
         let candidate_cb_pure_bond_floor_yuan = bridge
             .engine_bond_floor_per_100
@@ -1067,7 +1039,7 @@ pub fn evaluate_cb_social_security_and_annuity_long_horizon_absolute_return_mand
         worst_case_one_year_mandate_return,
         absolute_return_floor_and_double_low_mandate_satisfied,
     };
-    if [
+    if !all_finite(&[
         report.portfolio_fixed_income_safety_cushion_return,
         report.candidate_cb_double_low_score,
         report.candidate_cb_max_floor_drawdown_rate,
@@ -1076,10 +1048,7 @@ pub fn evaluate_cb_social_security_and_annuity_long_horizon_absolute_return_mand
         report.optimal_annuity_cb_allocation_weight,
         report.expected_three_year_annualized_mandate_return,
         report.worst_case_one_year_mandate_return,
-    ]
-    .iter()
-    .any(|v| !v.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "non-finite output in evaluate_cb_social_security_and_annuity_long_horizon_absolute_return_mandate_allocation".into(),
         ));
@@ -1130,7 +1099,7 @@ pub fn evaluate_cb_insurance_cross_phase_two_solvency_capital_charge_and_return_
             "CB insurance C-ROSS solvency capital charge and SAROC input is invalid".into(),
         )
     };
-    let valid = [
+    let valid = all_finite(&[
         spec.cb_position_market_value_million_yuan,
         spec.bond_floor_to_market_value_ratio,
         spec.effective_equity_delta,
@@ -1142,10 +1111,7 @@ pub fn evaluate_cb_insurance_cross_phase_two_solvency_capital_charge_and_return_
         spec.fixed_income_equity_correlation_rho,
         spec.expected_annual_cb_return_rate,
         spec.target_solvency_adequacy_ratio,
-    ]
-    .iter()
-    .all(|v| v.is_finite())
-        && (1.0..=50_000.0).contains(&spec.cb_position_market_value_million_yuan)
+    ]) && (1.0..=50_000.0).contains(&spec.cb_position_market_value_million_yuan)
         && (0.30..=1.00).contains(&spec.bond_floor_to_market_value_ratio)
         && (0.0..=1.0).contains(&spec.effective_equity_delta)
         && spec.fixed_income_modified_duration_years > 0.0
@@ -1170,23 +1136,18 @@ pub fn evaluate_cb_insurance_cross_phase_two_solvency_capital_charge_and_return_
         * spec.fixed_income_modified_duration_years
         * spec.cross_credit_spread_risk_factor;
     let fixed_income_module_minimum_capital_million_yuan =
-        (ir_capital.powi(2) + cs_capital.powi(2) + 2.0 * 0.50 * ir_capital * cs_capital).sqrt();
+        combined_capital(ir_capital, cs_capital, 0.50);
     let equity_module_minimum_capital_million_yuan = spec.cb_position_market_value_million_yuan
         * spec.effective_equity_delta
         * spec.cross_equity_base_risk_factor
         * (1.0 + spec.cross_characteristic_coefficient_k);
-    let undiversified_mc = fixed_income_module_minimum_capital_million_yuan
-        + equity_module_minimum_capital_million_yuan;
-    let diversified_minimum_capital_million_yuan =
-        (fixed_income_module_minimum_capital_million_yuan.powi(2)
-            + equity_module_minimum_capital_million_yuan.powi(2)
-            + 2.0
-                * spec.fixed_income_equity_correlation_rho
-                * fixed_income_module_minimum_capital_million_yuan
-                * equity_module_minimum_capital_million_yuan)
-            .sqrt();
-    let cross_module_diversification_benefit_million_yuan =
-        (undiversified_mc - diversified_minimum_capital_million_yuan).max(0.0);
+    let fi = fixed_income_module_minimum_capital_million_yuan;
+    let eq = equity_module_minimum_capital_million_yuan;
+    let rho = spec.fixed_income_equity_correlation_rho;
+    let diversified_minimum_capital_million_yuan = combined_capital(fi, eq, rho);
+    // Rationalize (fi + eq) − total when one charge is small or rho near one.
+    let cross_module_diversification_benefit_million_yuan = fi.min(eq)
+        * ((1. - rho) * (2. * fi.max(eq) / (fi + eq + diversified_minimum_capital_million_yuan)));
     let effective_minimum_capital_charge_ratio =
         diversified_minimum_capital_million_yuan / spec.cb_position_market_value_million_yuan;
     let target_adequacy_solvency_capital_consumed_million_yuan =
@@ -1207,7 +1168,7 @@ pub fn evaluate_cb_insurance_cross_phase_two_solvency_capital_charge_and_return_
         solvency_adjusted_return_on_minimum_capital,
         solvency_adjusted_return_on_target_capital,
     };
-    if ![
+    if !all_finite(&[
         report.fixed_income_module_minimum_capital_million_yuan,
         report.equity_module_minimum_capital_million_yuan,
         report.cross_module_diversification_benefit_million_yuan,
@@ -1216,17 +1177,15 @@ pub fn evaluate_cb_insurance_cross_phase_two_solvency_capital_charge_and_return_
         report.target_adequacy_solvency_capital_consumed_million_yuan,
         report.solvency_adjusted_return_on_minimum_capital,
         report.solvency_adjusted_return_on_target_capital,
-    ]
-    .iter()
-    .all(|v| v.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
 }
 
 /// Long-horizon sleeve sizing under supplied look-through and drawdown limits.
-/// Caps and return assumptions are mandate inputs, not legal eligibility checks.
+/// Sizing credits positive floor yield. The reported stress omits that credit
+/// and can show a loss beyond the sizing budget. Caps are supplied inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CbSocialSecurityAndPensionLongHorizonConvexityDrawdownAllocationSpec {
     pub core_bond_portfolio_yield_annual: f64,
@@ -1270,7 +1229,7 @@ pub fn evaluate_cb_social_security_and_pension_long_horizon_convexity_drawdown_a
                 .into(),
         )
     };
-    if [
+    if !all_finite(&[
         spec.core_bond_portfolio_yield_annual,
         spec.cb_basket_dirty_price_per_100,
         spec.cb_basket_pure_bond_floor_per_100,
@@ -1281,10 +1240,7 @@ pub fn evaluate_cb_social_security_and_pension_long_horizon_convexity_drawdown_a
         spec.max_look_through_equity_exposure_cap,
         spec.mandate_max_annual_drawdown_budget,
         spec.expected_annual_equity_return,
-    ]
-    .iter()
-    .any(|v| !v.is_finite())
-        || spec.core_bond_portfolio_yield_annual <= 0.01
+    ]) || spec.core_bond_portfolio_yield_annual <= 0.01
         || spec.core_bond_portfolio_yield_annual > 0.10
         || !(85.0..=160.0).contains(&spec.cb_basket_dirty_price_per_100)
         || !(75.0..=spec.cb_basket_dirty_price_per_100)
@@ -1350,7 +1306,7 @@ pub fn evaluate_cb_social_security_and_pension_long_horizon_convexity_drawdown_a
         stressed_floor_mandate_annual_return,
         convexity_to_floor_risk_efficiency_ratio,
     };
-    if [
+    if !all_finite(&[
         report.cb_basket_max_floor_drawdown_pct,
         report.equity_cap_implied_max_cb_weight,
         report.drawdown_budget_implied_max_cb_weight,
@@ -1360,10 +1316,7 @@ pub fn evaluate_cb_social_security_and_pension_long_horizon_convexity_drawdown_a
         report.expected_total_mandate_annual_return,
         report.stressed_floor_mandate_annual_return,
         report.convexity_to_floor_risk_efficiency_ratio,
-    ]
-    .iter()
-    .any(|v| !v.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)

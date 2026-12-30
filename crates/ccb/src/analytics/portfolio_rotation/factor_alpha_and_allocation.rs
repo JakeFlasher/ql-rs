@@ -1,7 +1,8 @@
 //! Multifactor alpha construction, orthogonal cross-sectional valuation, fixed-income-plus core-satellite and CPPI budgets, barbell rebalancing, and sector/credit-capped allocation analytics.
 
+use super::portfolio_bridge;
+use crate::analytics::CbAnalyticsContext;
 use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -76,149 +77,125 @@ pub struct CbMultiFactorPortfolioReport {
     pub max_observed_industry_active_deviation: f64,
 }
 
-fn cb_standardize_factor(values: &[f64]) -> Vec<f64> {
+fn cb_standardize_factor(mut values: Vec<f64>) -> Vec<f64> {
     let n = values.len() as f64;
+    let scale = values.iter().map(|x| x.abs()).fold(0., f64::max);
+    if scale == 0. {
+        return values;
+    }
+    // A reference removes any common offset before summing. The rescaling
+    // cancels out of the z-score and keeps both signs in range.
+    let base = values[0];
+    for x in &mut values {
+        let d = *x - base;
+        *x = if d.is_finite() {
+            d / scale
+        } else {
+            *x / scale - base / scale
+        };
+    }
     let mean = values.iter().sum::<f64>() / n;
-    let variance = values
-        .iter()
-        .map(|value| {
-            let centered = *value - mean;
-            centered * centered
-        })
-        .sum::<f64>()
-        / n;
-    let std = variance.sqrt();
-    if std <= 1e-12 {
-        vec![0.0; values.len()]
-    } else {
-        values.iter().map(|value| (*value - mean) / std).collect()
+    let deviation = (values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt();
+    if deviation > 0. {
+        for x in &mut values {
+            *x = (*x - mean) / deviation;
+        }
     }
+    values
 }
 
-fn cb_project_capped_simplex(values: &[f64], target: f64, cap: f64) -> Vec<f64> {
-    if values.is_empty() || target <= 0.0 {
-        return vec![0.0; values.len()];
-    }
-    let maximum = values.len() as f64 * cap;
-    if target >= maximum {
-        return vec![cap; values.len()];
-    }
-    let mut lower = values
-        .iter()
-        .map(|value| *value - cap)
-        .fold(f64::INFINITY, f64::min);
-    let mut upper = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    for _ in 0..80 {
-        let midpoint = 0.5 * (lower + upper);
-        let sum = values
+#[derive(Default)]
+struct Industry {
+    benchmark: f64,
+    eligible: Vec<usize>,
+    lower: f64,
+    upper: f64,
+}
+
+// A global multiplier shifts every raw tilt. Each sector then clamps
+// its aggregate weight to its allowed interval. Only binding sectors
+// need a different multiplier, chosen to hit the corresponding endpoint.
+fn constrained_weights(
+    candidates: &[CbMultiFactorCandidateSpec],
+    config: &CbMultiFactorPortfolioConfig,
+    alpha: &[f64],
+    eligible: &[usize],
+    groups: &BTreeMap<usize, Industry>,
+) -> Vec<f64> {
+    let cap = config.max_single_bond_weight;
+    let weight = |i: usize, (origin, shift): (f64, f64)| {
+        let tilt = (alpha[i] - origin) / config.risk_aversion_lambda;
+        (candidates[i].benchmark_weight + tilt - shift).clamp(0., cap)
+    };
+    let solve = |indices: &[usize], target: f64, global: bool| {
+        let mass = |pivot| {
+            let sum = |ids: &[usize]| ids.iter().map(|&i| weight(i, pivot)).sum::<f64>();
+            if global {
+                groups
+                    .values()
+                    .map(|g| sum(&g.eligible).clamp(g.lower, g.upper))
+                    .sum::<f64>()
+            } else {
+                sum(indices)
+            }
+        };
+        // Represent the multiplier by an alpha plus a bounded offset.
+        // This keeps equal alphas distinct by benchmark even at tiny lambda.
+        let mut sorted = indices.to_vec();
+        sorted.sort_unstable_by(|&i, &j| alpha[i].total_cmp(&alpha[j]));
+        let k = sorted.partition_point(|&i| mass((alpha[i], 0.)) > target);
+        let mut origin = alpha[sorted[k.saturating_sub(1)]];
+        let mut lo = -cap;
+        let mut hi = indices
             .iter()
-            .map(|value| (*value - midpoint).clamp(0.0, cap))
+            .map(|&i| candidates[i].benchmark_weight)
+            .fold(0., f64::max);
+        if k < sorted.len() && mass((origin, hi)) > target {
+            origin = alpha[sorted[k]];
+        }
+        // At these offsets the pivot and all lower names have zero
+        // weight, or the pivot and all higher names are at the cap.
+        for _ in 0..64 {
+            let mid = lo.midpoint(hi);
+            if mid == lo || mid == hi {
+                break;
+            }
+            let amount = mass((origin, mid));
+            if amount == target {
+                return (origin, mid);
+            }
+            if amount > target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (origin, lo.midpoint(hi))
+    };
+    let global = solve(eligible, 1., true);
+    let mut weights = vec![0.; candidates.len()];
+    for group in groups.values().filter(|g| !g.eligible.is_empty()) {
+        let total = group
+            .eligible
+            .iter()
+            .map(|&i| weight(i, global))
             .sum::<f64>();
-        if sum > target {
-            lower = midpoint;
+        let target = total.clamp(group.lower, group.upper);
+        let shift = if target == total {
+            global
         } else {
-            upper = midpoint;
+            solve(&group.eligible, target, false)
+        };
+        for &i in &group.eligible {
+            weights[i] = weight(i, shift);
         }
     }
-    let shift = 0.5 * (lower + upper);
-    let mut projected = values
-        .iter()
-        .map(|value| (*value - shift).clamp(0.0, cap))
-        .collect::<Vec<_>>();
-    let residual = target - projected.iter().sum::<f64>();
-    if residual.abs() > 1e-14 {
-        if residual > 0.0 {
-            let mut remaining = residual;
-            for value in &mut projected {
-                let add = remaining.min(cap - *value);
-                *value += add;
-                remaining -= add;
-                if remaining <= 1e-14 {
-                    break;
-                }
-            }
-        } else {
-            let mut remaining = -residual;
-            for value in &mut projected {
-                let subtract = remaining.min(*value);
-                *value -= subtract;
-                remaining -= subtract;
-                if remaining <= 1e-14 {
-                    break;
-                }
-            }
-        }
-    }
-    projected
-}
-
-fn cb_allocate_bucket_targets(
-    raw_targets: &[f64],
-    lower: &[f64],
-    upper: &[f64],
-) -> Result<Vec<f64>, crate::errors::CbPricingError> {
-    let mut targets = raw_targets
-        .iter()
-        .zip(lower.iter().zip(upper.iter()))
-        .map(|(target, (lo, hi))| target.clamp(*lo, *hi))
-        .collect::<Vec<_>>();
-    let mut total = targets.iter().sum::<f64>();
-    if total < 1.0 {
-        let mut remaining = 1.0 - total;
-        for (target, hi) in targets.iter_mut().zip(upper.iter()) {
-            let add = remaining.min((*hi - *target).max(0.0));
-            *target += add;
-            remaining -= add;
-            if remaining <= 1e-14 {
-                break;
-            }
-        }
-        total = targets.iter().sum::<f64>();
-        if remaining > 1e-10 || total < 1.0 - 1e-10 {
-            return Err(crate::errors::CbPricingError::InvalidRequest(
-                "industry and single-bond caps cannot fund a unit portfolio".into(),
-            ));
-        }
-    } else if total > 1.0 {
-        let mut remaining = total - 1.0;
-        for (target, lo) in targets.iter_mut().zip(lower.iter()) {
-            let subtract = remaining.min((*target - *lo).max(0.0));
-            *target -= subtract;
-            remaining -= subtract;
-            if remaining <= 1e-14 {
-                break;
-            }
-        }
-        total = targets.iter().sum::<f64>();
-        if remaining > 1e-10 || total > 1.0 + 1e-10 {
-            return Err(crate::errors::CbPricingError::InvalidRequest(
-                "industry active bounds cannot be reconciled with unit portfolio".into(),
-            ));
-        }
-    }
-    // Put any sub-ulp residual on the first bucket with available room.
-    let residual = 1.0 - total;
-    if residual.abs() > 1e-15 {
-        for index in 0..targets.len() {
-            if residual > 0.0 && upper[index] - targets[index] >= residual {
-                targets[index] += residual;
-                break;
-            }
-            if residual < 0.0 && targets[index] - lower[index] >= -residual {
-                targets[index] += residual;
-                break;
-            }
-        }
-    }
-    if (targets.iter().sum::<f64>() - 1.0).abs() > 1e-10 {
-        return Err(crate::errors::CbPricingError::InvalidRequest(
-            "industry active bounds cannot be reconciled with unit portfolio".into(),
-        ));
-    }
-    Ok(targets)
+    weights
 }
 
 /// Build a standardized multi-factor CB alpha ranking and industry-constrained portfolio.
+/// Maximize `alpha · w − lambda/2 · ||w−benchmark||²` with full investment,
+/// zero weight on announced calls, individual caps and industry limits.
 pub fn build_cb_multifactor_alpha_portfolio(
     candidates: &[CbMultiFactorCandidateSpec],
     config: &CbMultiFactorPortfolioConfig,
@@ -228,14 +205,13 @@ pub fn build_cb_multifactor_alpha_portfolio(
             "at least two CB candidates are required".into(),
         ));
     }
-    let mut ids = std::collections::BTreeSet::<&str>::new();
-    let mut benchmark_sum = 0.0;
+    if !super::distinct_bonds(candidates.iter().map(|x| x.bond_id.as_str())) {
+        return Err(crate::errors::CbPricingError::InvalidRequest(
+            "bond identifiers must be non-empty and unique".into(),
+        ));
+    }
+    let mut benchmark_sum = 0.;
     for candidate in candidates {
-        if candidate.bond_id.is_empty() || !ids.insert(candidate.bond_id.as_str()) {
-            return Err(crate::errors::CbPricingError::InvalidRequest(
-                "bond identifiers must be non-empty and unique".into(),
-            ));
-        }
         let values = [
             candidate.clean_price_100,
             candidate.model_fair_price_100,
@@ -285,11 +261,13 @@ pub fn build_cb_multifactor_alpha_portfolio(
             "portfolio configuration is outside its domain".into(),
         ));
     }
-    let weight_sum = config.valuation_weight
-        + config.equity_momentum_weight
-        + config.clause_asymmetry_weight
-        + config.liquidity_flow_weight;
-    if !weight_sum.is_finite() || weight_sum <= 0.0 {
+    let mut factor_weights = [
+        config.valuation_weight,
+        config.equity_momentum_weight,
+        config.clause_asymmetry_weight,
+        config.liquidity_flow_weight,
+    ];
+    if factor_weights.iter().all(|&x| x == 0.) {
         return Err(crate::errors::CbPricingError::InvalidRequest(
             "at least one factor weight must be positive".into(),
         ));
@@ -307,41 +285,73 @@ pub fn build_cb_multifactor_alpha_portfolio(
         ));
     }
 
-    let raw_valuation = candidates
+    let mut raw_valuation = candidates
         .iter()
         .map(|candidate| {
             (candidate.model_fair_price_100 - candidate.clean_price_100) / candidate.clean_price_100
                 - 0.5 * candidate.conversion_premium_rate
         })
         .collect::<Vec<_>>();
-    if !all_finite(&raw_valuation) {
-        return Err(crate::errors::CbPricingError::NonFiniteResult);
+    let first = &candidates[0];
+    let offset = raw_valuation[0];
+    if !all_finite(&raw_valuation)
+        || (offset != 0.
+            && raw_valuation
+                .iter()
+                .all(|&x| (x - offset).abs() <= 1e-8 * offset.abs()))
+    {
+        use ql_ad::ScaledJetCoeff as Wide;
+        // Differences remove the intercept and any common premium before
+        // narrowing tiny or exceptionally large model/market ratios.
+        let ratio = |x: &CbMultiFactorCandidateSpec| {
+            Wide::from_f64(x.model_fair_price_100) / x.clean_price_100
+        };
+        let base = ratio(first);
+        let scores = candidates
+            .iter()
+            .map(|x| {
+                ratio(x)
+                    - base
+                    - Wide::from_f64(x.conversion_premium_rate - first.conversion_premium_rate)
+                        * 0.5
+            })
+            .collect::<Vec<_>>();
+        let exponent = scores
+            .iter()
+            .filter(|v| !v.is_zero())
+            .map(|v| v.exp2)
+            .max()
+            .unwrap_or_default();
+        for (z, v) in raw_valuation.iter_mut().zip(scores) {
+            *z = v.scale_exp2(-exponent).to_f64();
+        }
     }
-    let valuation_z = cb_standardize_factor(&raw_valuation);
+    let valuation_z = cb_standardize_factor(raw_valuation);
     let momentum_z = cb_standardize_factor(
-        &candidates
+        candidates
             .iter()
             .map(|candidate| candidate.equity_momentum_score)
             .collect::<Vec<_>>(),
     );
     let clause_z = cb_standardize_factor(
-        &candidates
+        candidates
             .iter()
             .map(|candidate| candidate.clause_asymmetry_score)
             .collect::<Vec<_>>(),
     );
     let liquidity_z = cb_standardize_factor(
-        &candidates
+        candidates
             .iter()
             .map(|candidate| candidate.liquidity_flow_score)
             .collect::<Vec<_>>(),
     );
-    let normalized_weights = [
-        config.valuation_weight / weight_sum,
-        config.equity_momentum_weight / weight_sum,
-        config.clause_asymmetry_weight / weight_sum,
-        config.liquidity_flow_weight / weight_sum,
-    ];
+    let mut total = factor_weights.iter().sum::<f64>();
+    if !total.is_finite() {
+        let scale = factor_weights.into_iter().fold(0., f64::max);
+        factor_weights = factor_weights.map(|x| x / scale);
+        total = factor_weights.iter().sum();
+    }
+    let normalized_weights = factor_weights.map(|x| x / total);
     let alpha = candidates
         .iter()
         .enumerate()
@@ -361,97 +371,35 @@ pub fn build_cb_multifactor_alpha_portfolio(
         return Err(crate::errors::CbPricingError::NonFiniteResult);
     }
 
-    let mut industry_buckets = BTreeMap::<usize, Vec<usize>>::new();
-    for (index, candidate) in candidates.iter().enumerate() {
-        industry_buckets
-            .entry(candidate.industry_bucket)
-            .or_default()
-            .push(index);
+    let mut industries = BTreeMap::<usize, Industry>::new();
+    for (i, candidate) in candidates.iter().enumerate() {
+        let group = industries.entry(candidate.industry_bucket).or_default();
+        group.benchmark += candidate.benchmark_weight;
+        if !candidate.call_redemption_announced {
+            group.eligible.push(i);
+        }
     }
-    let mut bucket_keys = Vec::with_capacity(industry_buckets.len());
-    let mut bucket_lower = Vec::with_capacity(industry_buckets.len());
-    let mut bucket_upper = Vec::with_capacity(industry_buckets.len());
-    let mut bucket_benchmark = Vec::with_capacity(industry_buckets.len());
-    let mut eligible_by_bucket = Vec::with_capacity(industry_buckets.len());
-    for (bucket, indices) in &industry_buckets {
-        let benchmark = indices
-            .iter()
-            .map(|index| candidates[*index].benchmark_weight)
-            .sum::<f64>();
-        let eligible = indices
-            .iter()
-            .copied()
-            .filter(|index| !candidates[*index].call_redemption_announced)
-            .collect::<Vec<_>>();
-        let lower = (benchmark - config.max_industry_active_deviation).max(0.0);
-        let upper = (benchmark + config.max_industry_active_deviation)
-            .min(eligible.len() as f64 * config.max_single_bond_weight);
-        if lower > upper + 1e-12 || (eligible.is_empty() && lower > 1e-12) {
+    let mut lower_sum = 0.;
+    let mut upper_sum = 0.;
+    for g in industries.values_mut() {
+        let lower = (g.benchmark - config.max_industry_active_deviation).max(0.);
+        g.upper = (g.benchmark + config.max_industry_active_deviation)
+            .min(g.eligible.len() as f64 * config.max_single_bond_weight);
+        if lower > g.upper + 1e-12 {
             return Err(crate::errors::CbPricingError::InvalidRequest(
                 "industry active bounds are infeasible for eligible bonds".into(),
             ));
         }
-        bucket_keys.push(*bucket);
-        bucket_lower.push(lower);
-        bucket_upper.push(upper);
-        bucket_benchmark.push(benchmark);
-        eligible_by_bucket.push(eligible);
+        g.lower = lower.min(g.upper);
+        lower_sum += g.lower;
+        upper_sum += g.upper;
     }
-    let lower_sum = bucket_lower.iter().sum::<f64>();
-    let upper_sum = bucket_upper.iter().sum::<f64>();
     if lower_sum > 1.0 + 1e-12 || upper_sum < 1.0 - 1e-12 {
         return Err(crate::errors::CbPricingError::InvalidRequest(
             "industry active bounds are mutually infeasible".into(),
         ));
     }
-
-    let mut weights = vec![0.0; candidates.len()];
-    for index in &eligible_indices {
-        weights[*index] = (candidates[*index].benchmark_weight
-            + alpha[*index] / config.risk_aversion_lambda)
-            .clamp(0.0, config.max_single_bond_weight);
-    }
-    for _ in 0..32 {
-        let raw_targets = eligible_by_bucket
-            .iter()
-            .map(|indices| indices.iter().map(|index| weights[*index]).sum::<f64>())
-            .collect::<Vec<_>>();
-        let targets = cb_allocate_bucket_targets(&raw_targets, &bucket_lower, &bucket_upper)?;
-        for (bucket_index, indices) in eligible_by_bucket.iter().enumerate() {
-            let values = indices
-                .iter()
-                .map(|index| weights[*index])
-                .collect::<Vec<_>>();
-            let projected = cb_project_capped_simplex(
-                &values,
-                targets[bucket_index],
-                config.max_single_bond_weight,
-            );
-            for (index, value) in indices.iter().zip(projected) {
-                weights[*index] = value;
-            }
-        }
-    }
-    let final_raw_targets = eligible_by_bucket
-        .iter()
-        .map(|indices| indices.iter().map(|index| weights[*index]).sum::<f64>())
-        .collect::<Vec<_>>();
-    let final_targets =
-        cb_allocate_bucket_targets(&final_raw_targets, &bucket_lower, &bucket_upper)?;
-    for (bucket_index, indices) in eligible_by_bucket.iter().enumerate() {
-        let values = indices
-            .iter()
-            .map(|index| weights[*index])
-            .collect::<Vec<_>>();
-        let projected = cb_project_capped_simplex(
-            &values,
-            final_targets[bucket_index],
-            config.max_single_bond_weight,
-        );
-        for (index, value) in indices.iter().zip(projected) {
-            weights[*index] = value;
-        }
-    }
+    let weights = constrained_weights(candidates, config, &alpha, &eligible_indices, &industries);
     let weight_total = weights.iter().sum::<f64>();
     if !weight_total.is_finite() {
         return Err(crate::errors::CbPricingError::NonFiniteResult);
@@ -486,27 +434,15 @@ pub fn build_cb_multifactor_alpha_portfolio(
             .iter()
             .map(|report| report.active_weight_vs_benchmark.abs())
             .sum::<f64>();
-    let max_observed_industry_active_deviation = bucket_keys
-        .iter()
-        .enumerate()
-        .map(|(bucket_index, bucket)| {
-            let actual = industry_buckets
-                .get(bucket)
-                .into_iter()
-                .flat_map(|indices| indices.iter())
-                .map(|index| weights[*index])
-                .sum::<f64>();
-            (actual - bucket_benchmark[bucket_index]).abs()
-        })
-        .fold(0.0, f64::max);
-    if [
+    let max_observed_industry_active_deviation = industries
+        .values()
+        .map(|g| (g.eligible.iter().map(|&i| weights[i]).sum::<f64>() - g.benchmark).abs())
+        .fold(0., f64::max);
+    if !all_finite(&[
         portfolio_expected_alpha,
         active_share,
         max_observed_industry_active_deviation,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CbPricingError::NonFiniteResult);
     }
     ranked_candidates.sort_by(|left, right| {
@@ -694,7 +630,7 @@ pub fn evaluate_fixed_income_plus_cb_core_satellite_allocation(
         twenty_day_va_r_99_pct,
         cushion_exhaustion_ratio,
     };
-    if [
+    if !all_finite(&[
         report.net_repo_leverage_carry_annual,
         report.available_safety_cushion_pct,
         report.cppi_target_cb_satellite_weight,
@@ -708,10 +644,7 @@ pub fn evaluate_fixed_income_plus_cb_core_satellite_allocation(
         report.portfolio_effective_rate_duration,
         report.twenty_day_va_r_99_pct,
         report.cushion_exhaustion_ratio,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidRequest(
             "fixed-income-plus result is non-finite".into(),
         ));
@@ -755,6 +688,8 @@ pub struct CbBarbellPortfolioAllocationReport {
     pub asymmetry_convexity_spread: f64,
 }
 
+/// Maximize the offensive share under the weighted sleeve drawdown budget.
+/// A fully invested mix is infeasible if both sleeves exceed the limit.
 pub fn evaluate_cb_barbell_defensive_offensive_allocation(
     spec: &CbBarbellPortfolioAllocationSpec,
 ) -> Result<CbBarbellPortfolioAllocationReport, crate::errors::CcbError> {
@@ -818,19 +753,21 @@ pub fn evaluate_cb_barbell_defensive_offensive_allocation(
     let (offensive_sleeve_bear_drawdown_ratio, offensive_sleeve_bull_return) =
         sleeve_outcomes(&spec.offensive_equity_sleeve);
 
-    let offensive_sleeve_weight = if offensive_sleeve_bear_drawdown_ratio
-        <= spec.max_acceptable_portfolio_drawdown_ratio
+    if defensive_sleeve_bear_drawdown_ratio.min(offensive_sleeve_bear_drawdown_ratio)
+        > spec.max_acceptable_portfolio_drawdown_ratio
     {
-        1.0
-    } else if defensive_sleeve_bear_drawdown_ratio >= spec.max_acceptable_portfolio_drawdown_ratio
-        || offensive_sleeve_bear_drawdown_ratio <= defensive_sleeve_bear_drawdown_ratio
-    {
-        0.0
-    } else {
-        ((spec.max_acceptable_portfolio_drawdown_ratio - defensive_sleeve_bear_drawdown_ratio)
-            / (offensive_sleeve_bear_drawdown_ratio - defensive_sleeve_bear_drawdown_ratio))
-            .clamp(0.0, 1.0)
-    };
+        return Err(crate::errors::CcbError::InvalidMarketData(
+            "neither barbell sleeve satisfies the drawdown budget".into(),
+        ));
+    }
+    let offensive_sleeve_weight =
+        if offensive_sleeve_bear_drawdown_ratio <= spec.max_acceptable_portfolio_drawdown_ratio {
+            1.0
+        } else {
+            ((spec.max_acceptable_portfolio_drawdown_ratio - defensive_sleeve_bear_drawdown_ratio)
+                / (offensive_sleeve_bear_drawdown_ratio - defensive_sleeve_bear_drawdown_ratio))
+                .clamp(0.0, 1.0)
+        };
     let defensive_sleeve_weight = 1.0 - offensive_sleeve_weight;
     let portfolio_weighted_delta = defensive_sleeve_weight
         * spec.defensive_debt_sleeve.equity_delta_ratio
@@ -863,7 +800,7 @@ pub fn evaluate_cb_barbell_defensive_offensive_allocation(
         downside_capture_ratio,
         asymmetry_convexity_spread,
     };
-    if [
+    if !all_finite(&[
         report.defensive_sleeve_bear_drawdown_ratio,
         report.offensive_sleeve_bear_drawdown_ratio,
         report.defensive_sleeve_bull_return,
@@ -877,10 +814,7 @@ pub fn evaluate_cb_barbell_defensive_offensive_allocation(
         report.upside_capture_ratio,
         report.downside_capture_ratio,
         report.asymmetry_convexity_spread,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "CB barbell allocation result is non-finite".into(),
         ));
@@ -928,6 +862,8 @@ pub struct CbSectorCreditCappedPortfolioReport {
     pub portfolio_weighted_double_low_score: f64,
 }
 
+/// Fill the highest ranked bond first, subject to funding a complete portfolio
+/// within all caps. Equal scores use the bond identifier in ascending order.
 pub fn evaluate_cb_sector_and_credit_capped_portfolio_allocation(
     spec: &CbSectorCreditCappedPortfolioSpec,
 ) -> Result<CbSectorCreditCappedPortfolioReport, crate::errors::CcbError> {
@@ -948,18 +884,15 @@ pub fn evaluate_cb_sector_and_credit_capped_portfolio_allocation(
             "sector, single-bond, and rating caps are outside their finite domains".into(),
         ));
     }
-    for (index, candidate) in spec.candidates.iter().enumerate() {
-        if candidate.bond_id.trim().is_empty() || candidate.sector_code.trim().is_empty() {
+    if !super::distinct_bonds(spec.candidates.iter().map(|x| x.bond_id.as_str())) {
+        return Err(crate::errors::CcbError::InvalidMarketData(
+            "bond identifiers must be non-empty and unique".into(),
+        ));
+    }
+    for candidate in &spec.candidates {
+        if candidate.sector_code.trim().is_empty() {
             return Err(crate::errors::CcbError::InvalidMarketData(
-                "bond_id and sector_code must be non-empty after trimming".into(),
-            ));
-        }
-        if spec.candidates[..index]
-            .iter()
-            .any(|previous| previous.bond_id.trim() == candidate.bond_id.trim())
-        {
-            return Err(crate::errors::CcbError::InvalidMarketData(
-                "bond_id values must be unique".into(),
+                "sector codes must be non-empty".into(),
             ));
         }
         if !candidate.alpha_ranking_score.is_finite()
@@ -1007,49 +940,51 @@ pub fn evaluate_cb_sector_and_credit_capped_portfolio_allocation(
         unconstrained_remaining -= weight;
     }
 
+    // Keep the existing rank order. Spending low-rating capacity in one
+    // sector may crowd out the high-grade names needed to fund other sectors.
+    #[derive(Default)]
+    struct Sector {
+        high_grade: usize,
+        used: f64,
+        uncapped: f64,
+    }
+    let mut sectors = BTreeMap::<&str, Sector>::new();
+    for (candidate, &weight) in spec.candidates.iter().zip(&unconstrained_weights) {
+        let sector = sectors.entry(candidate.sector_code.trim()).or_default();
+        sector.uncapped += weight;
+        sector.high_grade += usize::from(!candidate.is_sub_aa_low_rating_tier);
+    }
+    let room = |s: &Sector| (spec.max_single_sector_weight - s.used).max(0.);
+    let high_capacity = |s: &Sector| room(s).min(s.high_grade as f64 * spec.max_single_bond_weight);
     let mut capped_weights = vec![0.0; spec.candidates.len()];
-    let mut sector_weights: Vec<(String, f64)> = Vec::new();
     let mut capped_sub_aa_total_weight = 0.0;
     let mut rem_total: f64 = 1.0;
-    for index in &sorted_indices {
+    for &index in &sorted_indices {
         if rem_total <= 1e-12 {
-            rem_total = 0.0;
             break;
         }
-        let candidate = &spec.candidates[*index];
-        let mut current_sector_weight = 0.0;
-        for (sector_code, sector_weight) in &sector_weights {
-            if sector_code == &candidate.sector_code {
-                current_sector_weight = *sector_weight;
-                break;
-            }
-        }
-        let sector_room = (spec.max_single_sector_weight - current_sector_weight).max(0.0);
-        let rating_room = if candidate.is_sub_aa_low_rating_tier {
-            (spec.max_sub_aa_total_weight - capped_sub_aa_total_weight).max(0.0)
-        } else {
-            1.0
-        };
-        let weight = rem_total
-            .min(spec.max_single_bond_weight)
-            .min(sector_room)
-            .min(rating_room);
-        if weight <= 0.0 {
-            continue;
-        }
-        capped_weights[*index] = weight;
-        rem_total -= weight;
-        if let Some((_, sector_weight)) = sector_weights
-            .iter_mut()
-            .find(|(sector_code, _)| sector_code == &candidate.sector_code)
-        {
-            *sector_weight += weight;
-        } else {
-            sector_weights.push((candidate.sector_code.clone(), weight));
-        }
+        let candidate = &spec.candidates[index];
+        let code = candidate.sector_code.trim();
+        let sector = &sectors[code];
+        let mut weight = rem_total.min(spec.max_single_bond_weight).min(room(sector));
         if candidate.is_sub_aa_low_rating_tier {
+            let available = (spec.max_sub_aa_total_weight - capped_sub_aa_total_weight).max(0.);
+            let other_high = sectors
+                .iter()
+                .filter(|(k, _)| **k != code)
+                .map(|(_, s)| high_capacity(s))
+                .sum::<f64>();
+            // Unused room here and all remaining high-grade capacity elsewhere
+            // must still cover the weight that cannot come from sub-AA bonds.
+            let reserved = (rem_total - available - other_high).max(0.);
+            weight = weight.min(available).min((room(sector) - reserved).max(0.));
             capped_sub_aa_total_weight += weight;
         }
+        let sector = sectors.get_mut(code).unwrap();
+        sector.high_grade -= usize::from(!candidate.is_sub_aa_low_rating_tier);
+        sector.used += weight;
+        capped_weights[index] = weight;
+        rem_total -= weight;
     }
     if rem_total > 1e-9 {
         return Err(crate::errors::CcbError::InvalidMarketData(
@@ -1057,31 +992,9 @@ pub fn evaluate_cb_sector_and_credit_capped_portfolio_allocation(
                 .into(),
         ));
     }
-
-    let mut unconstrained_sector_weights: Vec<(String, f64)> = Vec::new();
-    for (index, candidate) in spec.candidates.iter().enumerate() {
-        if let Some((_, sector_weight)) = unconstrained_sector_weights
-            .iter_mut()
-            .find(|(sector_code, _)| sector_code == &candidate.sector_code)
-        {
-            *sector_weight += unconstrained_weights[index];
-        } else {
-            unconstrained_sector_weights
-                .push((candidate.sector_code.clone(), unconstrained_weights[index]));
-        }
-    }
-    let unconstrained_sector_hhi = unconstrained_sector_weights
-        .iter()
-        .map(|(_, weight)| weight * weight)
-        .sum::<f64>();
-    let capped_portfolio_sector_hhi = sector_weights
-        .iter()
-        .map(|(_, weight)| weight * weight)
-        .sum::<f64>();
-    let max_realized_sector_weight = sector_weights
-        .iter()
-        .map(|(_, weight)| *weight)
-        .fold(0.0, f64::max);
+    let unconstrained_sector_hhi = sectors.values().map(|s| s.uncapped * s.uncapped).sum();
+    let capped_portfolio_sector_hhi = sectors.values().map(|s| s.used * s.used).sum();
+    let max_realized_sector_weight = sectors.values().map(|s| s.used).fold(0., f64::max);
     let active_holdings_count = capped_weights
         .iter()
         .filter(|weight| **weight > 0.0)
@@ -1125,17 +1038,14 @@ pub fn evaluate_cb_sector_and_credit_capped_portfolio_allocation(
         portfolio_weighted_expected_return,
         portfolio_weighted_double_low_score,
     };
-    if [
+    if !all_finite(&[
         report.unconstrained_sector_hhi,
         report.capped_portfolio_sector_hhi,
         report.max_realized_sector_weight,
         report.capped_sub_aa_total_weight,
         report.portfolio_weighted_expected_return,
         report.portfolio_weighted_double_low_score,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "sector and credit capped allocation result is non-finite".into(),
         ));
@@ -1256,7 +1166,7 @@ pub fn evaluate_cb_fixed_income_plus_fund_look_through_attribution(
         total_scenario_nav_return,
         is_within_mandate_equity_beta_cap,
     };
-    if [
+    if !all_finite(&[
         report.fund_effective_rate_duration_years,
         report.fund_effective_credit_spread_duration_years,
         report.look_through_cb_equity_weight,
@@ -1266,10 +1176,7 @@ pub fn evaluate_cb_fixed_income_plus_fund_look_through_attribution(
         report.equity_delta_return_contribution,
         report.cb_gamma_convexity_return_contribution,
         report.total_scenario_nav_return,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "fixed-income-plus fund attribution result is non-finite".into(),
         ));
@@ -1403,8 +1310,7 @@ impl CbBarbellDriftRebalancingEngineSpec {
     /// volatility. Returns, defensive volatility, costs and correlation are
     /// illustrative assumptions, not observed portfolio history.
     pub fn try_from_context(ctx: &CbAnalyticsContext<'_>) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let spec = Self {
             target_offensive_weight: (0.5 * bridge.parity_per_100
                 / bridge.effective_dirty_price_per_100)
@@ -1421,7 +1327,7 @@ impl CbBarbellDriftRebalancingEngineSpec {
             sleeve_return_correlation: 0.20,
             one_way_transaction_cost_bps: 5.0,
         };
-        let _ = evaluate_cb_barbell_drift_rebalancing_and_volatility_harvesting(&spec)?;
+        evaluate_cb_barbell_drift_rebalancing_and_volatility_harvesting(&spec)?;
         Ok(spec)
     }
 }
@@ -1538,6 +1444,9 @@ pub struct CbCrossSectionalValuationAlphaSpec {
 }
 
 impl CbCrossSectionalValuationAlphaSpec {
+    /// Seed a single-name scenario with the observed volatility as its own
+    /// median. The floor and residual spread are input checks only. The
+    /// fourth coefficient supplies the haircut in this bounded proxy.
     pub fn try_from_context(
         ctx: &CbAnalyticsContext<'_>,
         pure_bond_floor_per_100: f64,
@@ -1547,8 +1456,7 @@ impl CbCrossSectionalValuationAlphaSpec {
         log_size_illiquidity_slope_beta3: f64,
         residual_cross_sectional_std: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let underlying_stock_annual_vol = ctx
             .market
             .equity_surface
@@ -1713,8 +1621,7 @@ impl CbFixedIncomePlusCppiAllocatorSpec {
         cb_credit_migration_stress_haircut_pct: f64,
         mandate_max_cb_weight_cap: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = portfolio_bridge(ctx)?;
         let spec = Self {
             current_portfolio_nav,
             rolling_high_watermark_nav,
@@ -1745,6 +1652,7 @@ pub struct CbFixedIncomePlusCppiAllocatorReport {
     pub implied_cppi_risk_multiplier: f64,
     pub optimal_cb_sleeve_weight: f64,
     pub optimal_straight_bond_weight: f64,
+    /// At a cushion of 1e−6 NAV units or less the entire sleeve goes to straight bonds.
     pub is_cash_lock_deleveraged: bool,
 }
 
@@ -1796,9 +1704,13 @@ pub fn evaluate_cb_fixed_income_plus_cppi_convexity_budget(
         .clamp(0.01, 0.80);
     let implied_cppi_risk_multiplier = 1.0 / worst_case_cb_sleeve_loss_pct;
     let raw_cb_weight = safety_cushion_pct_of_nav * implied_cppi_risk_multiplier;
-    let optimal_cb_sleeve_weight = raw_cb_weight.clamp(0.0, spec.mandate_max_cb_weight_cap);
-    let optimal_straight_bond_weight = 1.0 - optimal_cb_sleeve_weight;
     let is_cash_lock_deleveraged = available_safety_cushion_nav <= 1e-6;
+    let optimal_cb_sleeve_weight = if is_cash_lock_deleveraged {
+        0.
+    } else {
+        raw_cb_weight.clamp(0.0, spec.mandate_max_cb_weight_cap)
+    };
+    let optimal_straight_bond_weight = 1.0 - optimal_cb_sleeve_weight;
     let report = CbFixedIncomePlusCppiAllocatorReport {
         dynamic_tipp_floor_nav,
         present_value_bond_floor_nav,

@@ -1,8 +1,15 @@
 //! Initial margin (SIMM/MVA), checked vega/curvature IM registries, central clearing (CCP),
 //! default fund watermarks, SA-CCR/SA-CVA, Euler netting allocation, and KVA capital engines.
 
+use super::{
+    annuity, collateral_csa_mpor::exposure_intervals, default_probability, exposure_multiplier,
+    midpoints,
+};
 use ql_ad::Real;
-use ql_math::{norm_cdf, norm_pdf};
+use std::collections::{BTreeMap, BTreeSet};
+
+// Basel RBC20.1 total minimum capital per unit of RWA, excluding buffers.
+const PILLAR_ONE: f64 = 0.08;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TurlakovGreenKenyonWwrKvaSpec<T: Real = f64> {
@@ -16,6 +23,7 @@ pub struct TurlakovGreenKenyonWwrKvaSpec<T: Real = f64> {
     pub lgd: T,
     pub risk_free_rate: T,
     pub bank_hazard_rate: T,
+    /// Counterparty risk weight, e.g. 1.0 for 100% of EAD.
     pub ccr_risk_weight: T,
     pub shareholder_cost_of_capital: T,
     pub capital_return_offset_beta: T,
@@ -31,45 +39,49 @@ pub struct TurlakovGreenKenyonWwrKvaReport<T: Real = f64> {
     pub total_wwr_cva_plus_kva: T,
 }
 
+/// Each EPE and PFE amount applies to the interval ending on its date.
+/// The profiles must match the strictly increasing grid. The first pair
+/// also supplies the opening EAD, including when its date is zero.
+/// Capital uses the 8% total minimum. Only CVA receives the WWR tilt.
 #[inline]
 pub fn evaluate_turlakov_green_kenyon_wwr_and_kva<T: Real>(
     s: &TurlakovGreenKenyonWwrKvaSpec<T>,
 ) -> TurlakovGreenKenyonWwrKvaReport<T> {
+    let rows = exposure_intervals(&s.time_grid, &s.independent_epe_profile);
+    assert_eq!(
+        s.time_grid.len(),
+        s.pfe_addon_profile.len(),
+        "unpaired PFE profile"
+    );
     let lgd_haz = s.lgd * s.base_cpty_hazard;
     let rho_sig = s.wwr_correlation_rho * s.hazard_log_vol * s.exposure_vol;
     let rate_tot = s.risk_free_rate + s.base_cpty_hazard + s.bank_hazard_rate;
-    let ccr_alpha = s.ccr_risk_weight * T::from_f64(1.4);
+    let alpha = crate::sa_ccr_capital::RegulatoryProfileV15::BaselIII2023.alpha();
+    let capital_rate = s.ccr_risk_weight * PILLAR_ONE;
     let cap_spread =
         s.shareholder_cost_of_capital - s.capital_return_offset_beta * s.risk_free_rate;
-    let mut ic = T::zero();
-    let mut wc = T::zero();
+    let mut independent = T::zero();
+    let mut tilted = T::zero();
     let mut kva = T::zero();
-    for i in 0..s
-        .time_grid
-        .len()
-        .min(s.independent_epe_profile.len())
-        .min(s.pfe_addon_profile.len())
-    {
-        let t = s.time_grid[i];
-        let dt = if i == 0 { t } else { t - s.time_grid[i - 1] };
-        let df = (-rate_tot * t).exp();
-        let m = (rho_sig * t).exp();
-        let ic_step = dt * df * lgd_haz * s.independent_epe_profile[i];
-        ic += ic_step;
-        wc += ic_step * m;
-        let reg = ccr_alpha * (s.independent_epe_profile[i] + s.pfe_addon_profile[i]);
-        kva += dt * df * cap_spread * reg;
+    let mut opening_ead = T::zero();
+    for (i, ((start, end, epe), &addon)) in rows.zip(&s.pfe_addon_profile).enumerate() {
+        let ead = (epe + addon) * alpha;
+        if i == 0 {
+            opening_ead = ead;
+        }
+        let pv = |rate: T| (-rate * start).exp() * annuity(rate, end - start);
+        let weight = pv(rate_tot);
+        independent += weight * epe;
+        tilted += pv(rate_tot - rho_sig) * epe;
+        kva += weight * cap_spread * (capital_rate * ead);
     }
+    let ic = lgd_haz * independent;
+    let wc = lgd_haz * tilted;
     TurlakovGreenKenyonWwrKvaReport {
         independent_cva: ic,
         turlakov_wwr_cva: wc,
-        wwr_amplification_multiplier: wc / ic.max_val(T::from_f64(1e-8)),
-        ccr_sa_ead_t0: T::from_f64(1.4)
-            * (s.independent_epe_profile
-                .first()
-                .copied()
-                .unwrap_or(T::zero())
-                + s.pfe_addon_profile.first().copied().unwrap_or(T::zero())),
+        wwr_amplification_multiplier: exposure_multiplier(independent, tilted),
+        ccr_sa_ead_t0: opening_ead,
         green_kenyon_kva: kva,
         total_wwr_cva_plus_kva: wc + kva,
     }
@@ -83,6 +95,7 @@ pub struct GregorySaCvaEulerNettingSpec<T: Real = f64> {
     pub intra_bucket_corr_rho: T,
     pub cva_vega_sensitivity: T,
     pub vega_risk_weight: T,
+    /// Signed factor loadings. Each stand-alone exposure is its absolute norm.
     pub subportfolio_exposures: [T; 3],
     pub exposure_corr_3x3: [[T; 3]; 3],
     pub cpty_hazard_rate: T,
@@ -108,47 +121,76 @@ pub struct GregorySaCvaEulerNettingReport<T: Real = f64> {
 pub fn evaluate_gregory_sa_cva_and_euler_netting_allocation<T: Real>(
     s: &GregorySaCvaEulerNettingSpec<T>,
 ) -> GregorySaCvaEulerNettingReport<T> {
-    let ws0 =
-        s.delta_risk_weights[0] * (s.cva_delta_sensitivities[0] - s.cva_hedge_sensitivities[0]);
-    let ws1 =
-        s.delta_risk_weights[1] * (s.cva_delta_sensitivities[1] - s.cva_hedge_sensitivities[1]);
-    let h0 = s.delta_risk_weights[0] * s.cva_hedge_sensitivities[0];
-    let h1 = s.delta_risk_weights[1] * s.cva_hedge_sensitivities[1];
-    let kd = T::from_f64(1.25)
-        * (ws0 * ws0
-            + ws1 * ws1
-            + T::from_f64(2.0) * s.intra_bucket_corr_rho * ws0 * ws1
-            + T::from_f64(0.01) * (h0 * h0 + h1 * h1))
-            .sqrt();
-    let v_prod = s.vega_risk_weight * s.cva_vega_sensitivity;
-    let kv = T::from_f64(1.25) * (v_prod * v_prod + T::from_f64(1e-24)).sqrt();
-    let mut quad = T::zero();
-    let mut rows = [T::zero(); 3];
-    for i in 0..3 {
-        let mut row_i = T::zero();
-        for j in 0..3 {
-            row_i += s.exposure_corr_3x3[i][j] * s.subportfolio_exposures[j];
+    let kd = gregory_delta(s).map_or_else(|_| T::from_f64(f64::NAN), |(v, _)| v * 1.25);
+    let kv = crate::saccr::scaled_hypot(
+        s.vega_risk_weight * s.cva_vega_sensitivity,
+        T::from_f64(1e-12),
+    ) * 1.25;
+    let net = crate::sa_cva::norm_v16(&s.subportfolio_exposures, |i, j| s.exposure_corr_3x3[i][j])
+        .map_or_else(|_| T::from_f64(f64::NAN), |(v, _)| v);
+    let mut report = allocate_cva(s, net, kd, kv);
+    report.netting_set_euler_allocation_error = crate::saccr::scaled_hypot(
+        report.netting_set_euler_allocation_error,
+        T::from_f64(1e-15),
+    );
+    report
+}
+
+fn gregory_delta<T: Real>(
+    s: &GregorySaCvaEulerNettingSpec<T>,
+) -> Result<(T, bool), crate::SaCvaErrorV16> {
+    let h =
+        std::array::from_fn::<_, 2, _>(|i| s.delta_risk_weights[i] * s.cva_hedge_sensitivities[i]);
+    let w = std::array::from_fn::<_, 2, _>(|i| {
+        s.delta_risk_weights[i] * (s.cva_delta_sensitivities[i] - s.cva_hedge_sensitivities[i])
+    });
+    crate::sa_cva::norm_v16(&[w[0], w[1], h[0] * 0.1, h[1] * 0.1], |i, j| {
+        if i == j {
+            T::one()
+        } else if i < 2 && j < 2 {
+            s.intra_bucket_corr_rho
+        } else {
+            T::zero()
         }
-        rows[i] = row_i;
-        quad += s.subportfolio_exposures[i] * row_i;
-    }
-    let e_net = quad.max_val(T::from_f64(1e-12)).sqrt();
-    let alpha_cva = s.cpty_lgd * (T::one() - (-s.cpty_hazard_rate * s.horizon_years).exp());
-    let euler: [T; 3] =
-        std::array::from_fn(|i| alpha_cva * s.subportfolio_exposures[i] * rows[i] / e_net);
-    let cva_net = alpha_cva * e_net;
-    let cva_stand = alpha_cva
-        * (s.subportfolio_exposures[0] + s.subportfolio_exposures[1] + s.subportfolio_exposures[2]);
-    let diff = cva_net - (euler[0] + euler[1] + euler[2]);
+    })
+}
+
+fn allocate_cva<T: Real>(
+    s: &GregorySaCvaEulerNettingSpec<T>,
+    net: T,
+    kd: T,
+    kv: T,
+) -> GregorySaCvaEulerNettingReport<T> {
+    use ql_ad::{ScaledJetCoeff, sum_products};
+    let one = ScaledJetCoeff::from_f64(1.0);
+    let alpha = s.cpty_lgd * default_probability(s.cpty_hazard_rate, s.horizon_years);
+    let positions = s.subportfolio_exposures;
+    let cva = alpha * net;
+    let standalone = sum_products(&positions.map(|v| (one, [alpha, v.abs()])));
+    let euler = std::array::from_fn(|i| {
+        if net.val() == 0.0 {
+            return T::zero();
+        }
+        let row = sum_products(&std::array::from_fn::<_, 3, _>(|j| {
+            (one, [s.exposure_corr_3x3[i][j], positions[j]])
+        }));
+        alpha * positions[i] * (row / net)
+    });
+    let error = sum_products(&[
+        (one, [cva]),
+        (-one, [euler[0]]),
+        (-one, [euler[1]]),
+        (-one, [euler[2]]),
+    ]);
     GregorySaCvaEulerNettingReport {
         sa_cva_delta_capital: kd,
         sa_cva_vega_capital: kv,
         total_sa_cva_capital: kd + kv,
-        standalone_cva_sum: cva_stand,
-        netted_portfolio_cva: cva_net,
-        netting_cva_reduction_benefit: cva_stand - cva_net,
+        standalone_cva_sum: standalone,
+        netted_portfolio_cva: cva,
+        netting_cva_reduction_benefit: standalone - cva,
         euler_allocated_cva: euler,
-        netting_set_euler_allocation_error: (diff * diff + T::from_f64(1e-30)).sqrt(),
+        netting_set_euler_allocation_error: error.abs(),
     }
 }
 
@@ -181,41 +223,29 @@ pub struct GregoryKenyonSimmMvaFundingReport<T: Real = f64> {
 pub fn evaluate_gregory_kenyon_simm_mva_funding<T: Real>(
     spec: &GregoryKenyonSimmMvaFundingSpec<T>,
 ) -> GregoryKenyonSimmMvaFundingReport<T> {
-    let im0 = spec.initial_simm_margin_im0.max_val(T::from_f64(1e-4));
-    let ccp_ratio = spec
-        .ccp_cleared_margin_ratio
-        .max_val(T::from_f64(0.20))
-        .min_val(T::from_f64(1.20));
-    let s_f = spec.bank_funding_spread_s_f.max_val(T::from_f64(1e-4));
-    let s_c = spec.custodian_remuneration_spread_s_c;
-    let net_im_spread = (s_f - s_c).max_val(T::from_f64(1e-4));
-    let lb = spec.bank_hazard_rate_lambda_b.max_val(T::from_f64(1e-4));
-    let lc = spec
-        .counterparty_hazard_rate_lambda_c
-        .max_val(T::from_f64(1e-4));
-    let r = spec.ois_discount_rate_r.max_val(T::from_f64(1e-4));
-    let t_mat = spec.maturity_years_t.max_val(T::from_f64(0.5));
+    let im0 = spec.initial_simm_margin_im0.max_val(T::zero());
+    let ccp_ratio = spec.ccp_cleared_margin_ratio.max_val(T::zero());
+    let spread = spec.bank_funding_spread_s_f - spec.custodian_remuneration_spread_s_c;
+    let rate = spec.ois_discount_rate_r
+        + spec.bank_hazard_rate_lambda_b.max_val(T::zero())
+        + spec.counterparty_hazard_rate_lambda_c.max_val(T::zero());
+    let t = spec.maturity_years_t.max_val(T::zero());
 
-    // 4-step Gauss-midpoint integration of decaying SIMM profile EIM(t) = IM0 * sqrt((T - t)/T) * (1 + 0.15 t/T):
-    let dt = t_mat / T::from_f64(4.0);
-    let mut eim_pv = T::zero();
-    let mut static_im_pv = T::zero();
-    let eff_disc = r + lb + lc;
-
-    for k in 0..4 {
-        let tk = dt * (T::from_f64(k as f64) + T::from_f64(0.5));
-        let rem_frac = ((t_mat - tk) / t_mat).max_val(T::from_f64(0.01));
-        let profile_scale = rem_frac.sqrt() * (T::one() + T::from_f64(0.15) * (tk / t_mat));
-        let surv_df = (-eff_disc * tk).exp();
-        eim_pv += dt * surv_df * im0 * profile_scale;
-        static_im_pv += dt * surv_df * im0;
+    // Average discounted profile per unit of initial margin. This also
+    // defines annualized drag when IM or the horizon is zero.
+    let mut profile = T::zero();
+    let mut flat = T::zero();
+    for (_, remaining, df) in midpoints(rate, t) {
+        profile += df * (remaining.sqrt() * (1.0 + 0.15 * (1.0 - remaining)));
+        flat += df;
     }
-
-    let mva_bilat = eim_pv * net_im_spread;
-    let mva_ccp = eim_pv * ccp_ratio * net_im_spread;
-    let mva_saved = mva_bilat - mva_ccp;
-    let static_over = (static_im_pv - eim_pv) * net_im_spread;
-    let drag_bps = (mva_bilat / (im0 * t_mat)) * T::from_f64(10_000.0);
+    let scale = t * 0.25 * im0;
+    let eim_pv = scale * profile;
+    let mva_bilat = eim_pv * spread;
+    let mva_ccp = mva_bilat * ccp_ratio;
+    let mva_saved = mva_bilat * (T::one() - ccp_ratio);
+    let static_over = scale * (flat - profile) * spread;
+    let drag_bps = profile * spread * 2_500.0;
 
     GregoryKenyonSimmMvaFundingReport {
         bilateral_simm_expected_im_pv: eim_pv,
@@ -254,58 +284,73 @@ pub struct GregoryIncrementalMarginalNettingCvaReport<T: Real = f64> {
     pub bilateral_netting_benefit_ratio: T,
 }
 
+// Gaussian net EPE and the two Euler contributions E[V_i 1_{V_1 + V_2 > 0}].
+fn normal_net_epe<T: Real>(m1: T, m2: T, s1: T, s2: T, rho: T) -> (T, T, T) {
+    use ql_math::scaled_math::mul_ratio;
+    let mu = m1 + m2;
+    let sigma = ql_math::correlated_difference_std_dev(s1, s2, -rho);
+    if sigma.val() == 0. || mu.val().abs() >= 80. * sigma.val() {
+        return if mu.val() > 0.0 {
+            (mu, m1, m2)
+        } else {
+            (T::zero(), T::zero(), T::zero())
+        };
+    }
+    let net = crate::bachelier_pos_mean(mu, sigma);
+    let z = mu / sigma;
+    let p = z.norm_cdf();
+    let density = z.norm_pdf();
+    let (a, b) = if rho.val().abs() == 1. && !rho.has_nonzero_derivative_lanes() {
+        // A single fixed shock has a constant projection until the net sign flips.
+        let sign = (s1.val() + rho.val() * s2.val()).signum();
+        (s1 * sign, s2 * (sign * rho.val()))
+    } else {
+        (
+            mul_ratio(s1, rho.mul_add(s2, s1), sigma),
+            mul_ratio(s2, rho.mul_add(s1, s2), sigma),
+        )
+    };
+    let e1 = m1 * p + a * density;
+    let e2 = m2 * p + b * density;
+    (net, e1, e2)
+}
+
 #[inline]
 pub fn evaluate_gregory_incremental_marginal_netting_set_cva<T: Real>(
     spec: &GregoryIncrementalMarginalNettingCvaSpec<T>,
 ) -> GregoryIncrementalMarginalNettingCvaReport<T> {
     let m1 = spec.existing_portfolio_mtm_m1;
     let m2 = spec.new_trade_mtm_m2;
-    let sig1 = spec.existing_portfolio_vol_sigma1.max_val(T::from_f64(0.1));
-    let sig2 = spec.new_trade_vol_sigma2.max_val(T::from_f64(0.1));
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let sqrt_tau = (t * 0.5).sqrt();
+    let s1 = spec.existing_portfolio_vol_sigma1.max_val(T::zero()) * sqrt_tau;
+    let s2 = spec.new_trade_vol_sigma2.max_val(T::zero()) * sqrt_tau;
     let rho = spec
         .exposure_correlation_rho12
-        .max_val(T::from_f64(-0.98))
-        .min_val(T::from_f64(0.98));
-    let lam = spec
-        .counterparty_hazard_rate_lambda
-        .max_val(T::from_f64(1e-4));
+        .max_val(-T::one())
+        .min_val(T::one());
+    let lam = spec.counterparty_hazard_rate_lambda.max_val(T::zero());
     let rec = spec
         .counterparty_recovery_rate_r
         .max_val(T::zero())
-        .min_val(T::from_f64(0.95));
-    let r = spec.ois_discount_rate_r.max_val(T::from_f64(1e-4));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-
-    let sqrt_tau = (T::from_f64(0.5) * t).sqrt();
-    let s1 = sig1 * sqrt_tau;
-    let s2 = sig2 * sqrt_tau;
-    let rho_s1_s2 = rho * s1 * s2;
-    let cov1 = s1 * s1 + rho_s1_s2;
-    let cov2 = s2 * s2 + rho_s1_s2;
-    let s_net = (cov1 + cov2).max_val(T::from_f64(1e-6)).sqrt();
+        .min_val(T::one());
 
     let epe1 = crate::bachelier_pos_mean(m1, s1);
     let epe2 = crate::bachelier_pos_mean(m2, s2);
-    let m_net = m1 + m2;
-    let epe_net = crate::bachelier_pos_mean(m_net, s_net);
-
-    let r_lam = r + lam;
-    let rpv01 = (T::one() - (-r_lam * t).exp()) / r_lam;
-    let lgd_mult = (T::one() - rec) * lam * rpv01;
-
-    let cva1 = lgd_mult * epe1;
-    let cva2 = lgd_mult * epe2;
-    let cva_net = lgd_mult * epe_net;
+    let (epe_net, marginal1, marginal2) = normal_net_epe(m1, m2, s1, s2, rho);
+    let loss = (T::one() - rec) * lam * annuity(spec.ois_discount_rate_r + lam, t);
+    let cva1 = loss * epe1;
+    let cva2 = loss * epe2;
+    let cva_net = loss * epe_net;
     let inc_cva2 = cva_net - cva1;
-
-    // Euler homogeneous allocation: CVA_1^Euler + CVA_2^Euler == CVA_net
-    let z_net = m_net / s_net;
-    let cdf_net = norm_cdf(z_net);
-    let pdf_net = norm_pdf(z_net);
-    let euler1 = lgd_mult * (m1 * cdf_net + (cov1 / s_net) * pdf_net);
-    let euler2 = lgd_mult * (m2 * cdf_net + (cov2 / s_net) * pdf_net);
-
-    let nbr = T::one() - epe_net / (epe1 + epe2).max_val(T::from_f64(1e-6));
+    let euler1 = loss * marginal1;
+    let euler2 = loss * marginal2;
+    let gross = epe1 + epe2;
+    let nbr = if gross.val() == 0.0 {
+        T::zero()
+    } else {
+        T::one() - epe_net / gross
+    };
 
     GregoryIncrementalMarginalNettingCvaReport {
         standalone_existing_portfolio_cva: cva1,
@@ -329,7 +374,7 @@ pub struct AlbaneseCrepeySaCcrKvaSpec<T: Real> {
     pub trade_notional: T,
     /// Current mark-to-market value $V_0$.
     pub current_mtm_value_v0: T,
-    /// Posted variation/initial collateral balance $C_0$.
+    /// Collateral held $C_0$, positive for receipts.
     pub collateral_balance_c0: T,
     /// Supervisory risk weight $w_{\text{CCR}}$ for counterparty default risk capital.
     pub counterparty_risk_weight_w: T,
@@ -346,67 +391,52 @@ pub struct AlbaneseCrepeySaCcrKvaSpec<T: Real> {
 /// Analytics returned by [`evaluate_albanese_crepey_sa_ccr_kadd_capital_xva`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlbaneseCrepeySaCcrKvaAnalytics<T: Real> {
-    /// Initial SA-CCR Replacement Cost $RC_0$ plus Potential Future Exposure $PFE_0$.
+    /// Initial SA-CCR exposure, 1.4 times replacement cost plus PFE.
     pub initial_sa_ccr_exposure_at_default: T,
     /// Initial SA-CCR over-collateralization multiplier $m_0 \in [0.05, 1]$.
     pub sa_ccr_pfe_multiplier: T,
-    /// Initial Pillar 1 CCR regulatory capital requirement $K_{\text{reg}}(0)$.
+    /// Initial CCR capital target including a 2.5% conservation buffer.
     pub initial_regulatory_capital_k0: T,
     /// Lifetime discounted Capital Valuation Adjustment $KVA$.
     pub lifetime_sa_ccr_kva: T,
 }
 
 /// Evaluates Basel III SA-CCR Exposure-at-Default ($EAD = 1.4 \cdot (RC + m \cdot \text{AddOn})$)
-/// and integrates Capital Valuation Adjustment ($KVA$) across a 4-point midpoint grid over $[0, T]$.
+/// for one unmargined linear IR position and integrates KVA over four equal periods.
+/// The exposure proxy decays the initial mark with the square root of remaining
+/// maturity, holds collateral fixed and applies an 8% minimum plus a 2.5% buffer.
 #[inline]
 pub fn evaluate_albanese_crepey_sa_ccr_kadd_capital_xva<T: Real>(
     spec: &AlbaneseCrepeySaCcrKvaSpec<T>,
 ) -> AlbaneseCrepeySaCcrKvaAnalytics<T> {
-    let alpha_saccr = T::from_f64(1.4);
-    let sf_ir = T::from_f64(0.005);
-    let floor_f = T::from_f64(0.05);
-    let tier1_ratio = T::from_f64(0.105);
-    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let one_minus_f = T::one() - floor_f;
-    let two_one_minus_f = T::from_f64(2.0) * one_minus_f;
-    let sf_notional = sf_ir * spec.trade_notional;
-    let k_reg_scale = spec.counterparty_risk_weight_w * tier1_ratio;
-
-    let smooth_pos = |x: T| -> T {
-        let eps = T::from_f64(0.05);
-        T::from_f64(0.5) * (x + (x * x + eps * eps).sqrt())
+    use crate::sa_ccr_capital::{
+        RegulatoryProfileV15, SaCcrAssetClassV15, exposure_components_v15,
     };
-
-    let eval_saccr_at = |rem_tau: T, scale_v: T| -> (T, T, T) {
-        // Supervisory duration SD(tau) = (1 - exp(-0.05 * tau)) / 0.05
-        let sd = (T::one() - (-T::from_f64(0.05) * rem_tau).exp()) / T::from_f64(0.05);
-        let addon = (sf_notional * sd).max_val(T::from_f64(1e-6));
-        let net_v = spec.current_mtm_value_v0 * scale_v - spec.collateral_balance_c0;
-        let rc = smooth_pos(net_v);
-        // SA-CCR multiplier m = min(1, f + (1 - f) * exp(net_v / (2*(1-f)*AddOn)))
-        // Smooth saturation below 1.0 when net_v < 0
-        let neg_net_v = -smooth_pos(-net_v);
-        let mult = floor_f + one_minus_f * (neg_net_v / (two_one_minus_f * addon)).exp();
-        let pfe = mult * addon;
-        let ead = alpha_saccr * (rc + pfe);
-        let k_reg = ead * k_reg_scale;
-        (ead, mult, k_reg)
+    let profile = RegulatoryProfileV15::BaselIII2023;
+    let sf = profile.supervisory_factor(SaCcrAssetClassV15::InterestRate, 0);
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let k_reg_scale = spec.counterparty_risk_weight_w * (PILLAR_ONE + 0.025);
+    let exposure = |remaining: f64| {
+        let tau = t * remaining;
+        let addon = if tau.val() == 0.0 {
+            T::zero()
+        } else {
+            let sd = crate::saccr::supervisory_duration(T::zero(), tau);
+            let mf = tau
+                .max_val(T::from_f64(10.0 / 250.0))
+                .min_val(T::one())
+                .sqrt();
+            spec.trade_notional.abs() * sf * sd * mf
+        };
+        let net = spec.current_mtm_value_v0 * remaining.sqrt() - spec.collateral_balance_c0;
+        let (_, mult, _, ead, _) = exposure_components_v15(profile, net, None, addon);
+        (ead, mult, ead * k_reg_scale)
     };
-
-    let (ead0, mult0, k0) = eval_saccr_at(t_mat, T::one());
-
-    const STEPS: usize = 4;
-    let dt = t_mat / T::from_f64(STEPS as f64);
-    let disc_rate = spec.ois_discount_rate_r + spec.joint_hazard_rate_lambda;
+    let (ead0, mult0, k0) = exposure(1.0);
+    let rate = spec.ois_discount_rate_r + spec.joint_hazard_rate_lambda;
     let mut kva = T::zero();
-
-    for m in 0..STEPS {
-        let t_mid = (T::from_f64(m as f64) + T::from_f64(0.5)) * dt;
-        let rem_tau = (t_mat - t_mid).max_val(T::from_f64(1e-4));
-        let scale_v = (rem_tau / t_mat).sqrt();
-        let (_ead_t, _mult_t, k_reg_t) = eval_saccr_at(rem_tau, scale_v);
-        let df = (-disc_rate * t_mid).exp();
-        kva += dt * df * spec.capital_hurdle_rate_h * k_reg_t;
+    for (_, remaining, df) in midpoints(rate, t) {
+        kva += t * 0.25 * df * spec.capital_hurdle_rate_h * exposure(remaining).2;
     }
 
     AlbaneseCrepeySaCcrKvaAnalytics {
@@ -463,47 +493,25 @@ pub struct BrigoPallaviciniCcpXvaAnalytics<T: Real> {
 pub fn evaluate_brigo_pallavicini_ccp_default_fund_cva_mva<T: Real>(
     spec: &BrigoPallaviciniCcpXvaSpec<T>,
 ) -> BrigoPallaviciniCcpXvaAnalytics<T> {
-    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let mpor = spec.margin_period_of_risk_years.max_val(T::from_f64(1e-5));
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let mpor = spec.margin_period_of_risk_years.max_val(T::zero());
     let alpha = spec
         .im_confidence_alpha
         .max_val(T::from_f64(0.80))
         .min_val(T::from_f64(0.9999));
-
-    // Exact AD-propagating inverse normal quantile q_IM = Phi^{-1}(alpha)
-    let q_im = ql_math::inv_norm_cdf(alpha);
-
-    let phi_q = q_im.norm_pdf();
-    let tail_exceedance_mult =
-        (phi_q - q_im * (T::one() - norm_cdf(q_im))).max_val(T::from_f64(1e-8));
-    let mpor_vol_0 = spec.portfolio_mtm_volatility_sigma_v * mpor.sqrt();
-
-    const STEPS: usize = 4;
-    let dt = t_mat / T::from_f64(STEPS as f64);
-    let disc_rate = spec.ois_discount_rate_r + spec.clearing_member_hazard_lambda_cm;
-    let lgd_ccp = T::from_f64(0.60);
-    let dt_s_im = dt * spec.im_funding_spread_s_im;
-    let dt_cva_mult = dt * lgd_ccp * spec.clearing_member_hazard_lambda_cm;
-    let dt_df_mult =
-        dt * spec.default_fund_mutualization_spread_s_df * spec.default_fund_scaling_theta_df;
-
-    let mut mva = T::zero();
-    let mut cva_ccp = T::zero();
-    let mut dfva = T::zero();
-
-    for m in 0..STEPS {
-        let t_mid = (T::from_f64(m as f64) + T::from_f64(0.5)) * dt;
-        let rem_fraction = ((t_mat - t_mid) / t_mat).max_val(T::from_f64(1e-4)).sqrt();
-        let sigma_mpor_t = mpor_vol_0 * rem_fraction;
-        let im_t = q_im * sigma_mpor_t;
-        let epe_breach_t = sigma_mpor_t * tail_exceedance_mult;
-        let df_t = spec.default_fund_scaling_theta_df * im_t;
-
-        let df_disc = (-disc_rate * t_mid).exp();
-        mva += df_disc * dt_s_im * im_t;
-        cva_ccp += df_disc * dt_cva_mult * epe_breach_t;
-        dfva += df_disc * dt_df_mult * df_t;
+    let q = ql_math::inv_norm_cdf(alpha);
+    let breach = crate::bachelier_pos_mean(-q, T::one());
+    let rate = spec.ois_discount_rate_r + spec.clearing_member_hazard_lambda_cm;
+    let mut exposure = T::zero();
+    for (_, remaining, df) in midpoints(rate, t) {
+        exposure += df * remaining.sqrt();
     }
+    exposure = exposure * (t * 0.25) * spec.portfolio_mtm_volatility_sigma_v * mpor.sqrt();
+    let im = exposure * q;
+    let mva = im * spec.im_funding_spread_s_im;
+    let cva_ccp = exposure * breach * spec.clearing_member_hazard_lambda_cm * 0.60;
+    let dfva =
+        im * spec.default_fund_scaling_theta_df * spec.default_fund_mutualization_spread_s_df;
 
     BrigoPallaviciniCcpXvaAnalytics {
         initial_margin_mva: mva,
@@ -521,11 +529,12 @@ pub struct GreenBaselLeverageRatioKvaSpec<T: Real> {
     pub initial_sa_ccr_ead0: T,
     /// Gross trade notional $N_{\text{gross}} > 0$ subject to SA-CCR leverage add-on.
     pub gross_trade_notional: T,
-    /// Regulatory SA-CCR PFE add-on factor $\psi_{\text{addon}} > 0$.
+    /// Incremental leverage exposure per unit of gross notional, beyond EAD.
     pub sa_ccr_addon_factor_psi: T,
-    /// Counterparty risk weight $w_{\text{cpty}} > 0$ under Standardized/IRB CCR.
+    /// Counterparty risk weight under Standardized/IRB CCR, e.g. 0.50 for 50%.
+    /// An IRB capital charge K must already have been converted to RW = 12.5 K.
     pub counterparty_risk_weight_w: T,
-    /// Pillar 1 CET1 + buffers capital ratio requirement $k_{\text{cet1}}$ (e.g. 0.105).
+    /// Supplied capital target including any buffers (e.g. 0.105).
     pub cet1_capital_ratio_k: T,
     /// Basel III Tier 1 Leverage Ratio requirement $\gamma_{\text{LR}}$ (e.g. 0.035).
     pub leverage_ratio_requirement_gamma: T,
@@ -557,59 +566,38 @@ pub struct GreenBaselLeverageRatioKvaAnalytics<T: Real> {
 }
 
 /// Evaluates the Green (2015) / Albanese-Andersen (2015) Capital Valuation Adjustment (KVA)
-/// under the smooth binding maximum of RWA capital and Basel III Leverage Ratio capital.
+/// using the binding capital target at each midpoint. The leverage input
+/// adds only exposure omitted from the supplied EAD.
 #[inline]
 pub fn evaluate_green_basel_leverage_ratio_rwa_hurdle_kva<T: Real>(
     spec: &GreenBaselLeverageRatioKvaSpec<T>,
 ) -> GreenBaselLeverageRatioKvaAnalytics<T> {
-    const PERIODS: usize = 4;
-    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let dt = t_mat / T::from_f64(PERIODS as f64);
-    let net_hurdle = (spec.capital_hurdle_rate_h
-        - spec.capital_funding_offset_phi * spec.ois_discount_rate_r)
-        .max_val(T::from_f64(1e-4));
-
-    let rwa_base = spec.cet1_capital_ratio_k * T::from_f64(12.5) * spec.counterparty_risk_weight_w;
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let net_hurdle =
+        spec.capital_hurdle_rate_h - spec.capital_funding_offset_phi * spec.ois_discount_rate_r;
+    let rwa_base = spec.cet1_capital_ratio_k * spec.counterparty_risk_weight_w;
     let lr_addon = spec.sa_ccr_addon_factor_psi * spec.gross_trade_notional;
-    let eff_disc = spec.ois_discount_rate_r
+    let rate = spec.ois_discount_rate_r
         + spec.counterparty_hazard_rate_lambda
         + spec.capital_hurdle_rate_h;
-
     let mut rwa_kva = T::zero();
     let mut lr_kva = T::zero();
-    let mut dual_kva = T::zero();
-    // Use a capital-scale smoothing width so the leverage constraint remains
-    // differentiable even when the RWA leg is materially dominant.
-    let eps = T::from_f64(1.0);
-
-    for m in 1..=PERIODS {
-        let tm = (T::from_f64(m as f64) - T::from_f64(0.5)) * dt;
-        let rem_tau = t_mat - tm;
-        let rem_frac = rem_tau / t_mat;
-        let ead_m = spec.initial_sa_ccr_ead0 * rem_frac;
-
-        let k_rwa = rwa_base * ead_m * (T::one() + spec.cva_capital_loading_beta * rem_tau);
-
-        let lr_exposure = ead_m + lr_addon * rem_frac;
-        let k_lr = spec.leverage_ratio_requirement_gamma * lr_exposure;
-        let diff_k = k_rwa - k_lr;
-
-        // Smooth maximum of RWA capital and Leverage Ratio capital
-        let k_bind = T::from_f64(0.5) * (k_rwa + k_lr + (diff_k * diff_k + eps * eps).sqrt());
-
-        let df_surv = (-(eff_disc * tm)).exp();
-        let weight = dt * df_surv * net_hurdle;
-
+    let mut surcharge = T::zero();
+    for (_, remaining, df) in midpoints(rate, t) {
+        let ead = spec.initial_sa_ccr_ead0 * remaining;
+        let k_rwa = rwa_base * ead * (T::one() + spec.cva_capital_loading_beta * (t * remaining));
+        let k_lr = spec.leverage_ratio_requirement_gamma * (ead + lr_addon * remaining);
+        let weight = t * 0.25 * df * net_hurdle;
         rwa_kva += weight * k_rwa;
         lr_kva += weight * k_lr;
-        dual_kva += weight * k_bind;
+        surcharge += weight * (k_lr - k_rwa).max_val(T::zero());
     }
 
     GreenBaselLeverageRatioKvaAnalytics {
         rwa_only_kva_charge: rwa_kva,
         leverage_ratio_only_kva_charge: lr_kva,
-        leverage_ratio_binding_surcharge: dual_kva - rwa_kva,
-        total_dual_constraint_kva: dual_kva,
+        leverage_ratio_binding_surcharge: surcharge,
+        total_dual_constraint_kva: rwa_kva + surcharge,
     }
 }
 
@@ -657,39 +645,23 @@ pub struct GregoryIsdaSimmMvaAnalytics<T: Real> {
 pub fn evaluate_gregory_isda_simm_dynamic_initial_margin_mva<T: Real>(
     spec: &GregoryIsdaSimmMvaSpec<T>,
 ) -> GregoryIsdaSimmMvaAnalytics<T> {
-    const PERIODS: usize = 4;
-    let w0 = spec.trade_notional_dv01_w0.max_val(T::from_f64(1e-4));
-    let sig_im = spec
-        .simm_calibrated_volatility_sigma_im
-        .max_val(T::from_f64(1e-5));
-    let mpor_years = spec.margin_period_of_risk_days_mpor.max_val(T::one()) / T::from_f64(250.0);
-    let s_im = spec.im_funding_spread_s_im.max_val(T::from_f64(1e-5));
-    let t_mat = spec.maturity_years_t.max_val(T::from_f64(0.25));
-    let dt = t_mat / T::from_f64(PERIODS as f64);
-
-    // 99% one-tailed normal quantile z_0.99 = 2.3263478740408408
-    let z99 = T::from_f64(2.326_347_874_040_840_8);
-    let im0 = z99 * w0 * sig_im * mpor_years.sqrt();
-
-    let r_tot = spec.ois_discount_rate_r
+    let w0 = spec.trade_notional_dv01_w0.max_val(T::zero());
+    let sig_im = spec.simm_calibrated_volatility_sigma_im.max_val(T::zero());
+    let mpor_years = spec.margin_period_of_risk_days_mpor.max_val(T::zero()) / 250.0;
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let im0 = T::from_f64(2.326_347_874_040_840_8) * w0 * sig_im * mpor_years.sqrt();
+    let rate = spec.ois_discount_rate_r
         + spec.counterparty_hazard_rate_lambda_c
         + spec.bank_hazard_rate_lambda_b;
-
     let mut sum_im = T::zero();
     let mut disc_im_int = T::zero();
-
-    for m in 1..=PERIODS {
-        let tm = (T::from_f64(m as f64) - T::from_f64(0.5)) * dt;
-        let rem_fraction = T::one() - tm / t_mat;
-        let disp_factor = T::one() + T::from_f64(2.5) * sig_im * tm;
-        let e_im_m = im0 * rem_fraction * disp_factor;
-
-        sum_im += e_im_m;
-        disc_im_int += dt * (-r_tot * tm).exp() * e_im_m;
+    for (u, remaining, df) in midpoints(rate, t) {
+        let im = im0 * remaining * (T::one() + sig_im * 2.5 * u);
+        sum_im += im;
+        disc_im_int += t * 0.25 * df * im;
     }
-
-    let avg_im = sum_im / T::from_f64(PERIODS as f64);
-    let mva = s_im * disc_im_int;
+    let avg_im = sum_im * 0.25;
+    let mva = spec.im_funding_spread_s_im * disc_im_int;
 
     GregoryIsdaSimmMvaAnalytics {
         inception_simm_initial_margin: im0,
@@ -741,38 +713,20 @@ pub struct PykhtinRosenMarginalCvaAnalytics<T: Real> {
 pub fn evaluate_pykhtin_rosen_euler_marginal_cva_netting_allocation<T: Real>(
     spec: &PykhtinRosenMarginalCvaSpec<T>,
 ) -> PykhtinRosenMarginalCvaAnalytics<T> {
-    let mu1 = spec.subportfolio_1_expected_mtm_mu1;
-    let mu2 = spec.subportfolio_2_expected_mtm_mu2;
-    let s1 = spec.subportfolio_1_volatility_sigma1;
-    let s2 = spec.subportfolio_2_volatility_sigma2;
-    let rho = spec.mtm_correlation_rho12;
-
-    let mu_p = mu1 + mu2;
-    let rho_s1_s2 = rho * s1 * s2;
-    let cov_1_p = s1 * s1 + rho_s1_s2;
-    let cov_2_p = s2 * s2 + rho_s1_s2;
-    let var_p = cov_1_p + cov_2_p;
-    let sig_p = var_p.sqrt();
-
-    let z = mu_p / sig_p;
-    let phi_cdf = z.norm_cdf();
-    let phi_pdf = z.norm_pdf();
-
-    let epe_1_marg = mu1 * phi_cdf + (cov_1_p / sig_p) * phi_pdf;
-    let epe_2_marg = mu2 * phi_cdf + (cov_2_p / sig_p) * phi_pdf;
-    let epe_p = epe_1_marg + epe_2_marg;
-
-    // 5-year risky default discount weight (1 - R_C) * (lambda_C / (r + lambda_C)) * (1 - exp(-(r + lambda_C)*5))
-    let lgd_c = T::one() - spec.counterparty_recovery_rate_rc;
-    let lam_c = spec.counterparty_hazard_lambda_c;
-    let r = spec.risk_free_rate_r;
-    let horizon = T::from_f64(5.0);
-    let r_lam_c = r + lam_c;
-    let cva_mult = lgd_c * (lam_c / r_lam_c) * (T::one() - (-r_lam_c * horizon).exp());
-
+    let (epe_p, epe_1_marg, epe_2_marg) = normal_net_epe(
+        spec.subportfolio_1_expected_mtm_mu1,
+        spec.subportfolio_2_expected_mtm_mu2,
+        spec.subportfolio_1_volatility_sigma1,
+        spec.subportfolio_2_volatility_sigma2,
+        spec.mtm_correlation_rho12,
+    );
+    let lam = spec.counterparty_hazard_lambda_c;
+    let cva_mult = (T::one() - spec.counterparty_recovery_rate_rc)
+        * lam
+        * annuity(spec.risk_free_rate_r + lam, T::from_f64(5.0));
     let cva_1 = cva_mult * epe_1_marg;
     let cva_2 = cva_mult * epe_2_marg;
-    let cva_tot = cva_1 + cva_2;
+    let cva_tot = cva_mult * epe_p;
 
     PykhtinRosenMarginalCvaAnalytics {
         netting_set_epe: epe_p,
@@ -790,7 +744,7 @@ pub fn evaluate_pykhtin_rosen_euler_marginal_cva_netting_allocation<T: Real>(
 pub struct AlbaneseCaenazzoCrepeyBilateralKvaMvaSpec<T: Real> {
     /// SA-CCR Exposure at Default $\text{EAD}_0 > 0$.
     pub regulatory_capital_ead: T,
-    /// Counterparty credit risk weight $w_{\text{RW}} > 0$.
+    /// Counterparty risk weight, e.g. 1.0 for 100% of EAD.
     pub counterparty_risk_weight_rw: T,
     /// Standalone CVA regulatory capital charge $K_{\text{CVA}} > 0$.
     pub cva_capital_charge_k_cva: T,
@@ -800,7 +754,7 @@ pub struct AlbaneseCaenazzoCrepeyBilateralKvaMvaSpec<T: Real> {
     pub initial_margin_posted_im0: T,
     /// Initial margin funding spread $s_{\text{IM}} > 0$.
     pub im_funding_spread_s_im: T,
-    /// Portfolio capital amortization / survival decay rate $\lambda_K > 0$.
+    /// Common capital and posted-margin amortization / survival decay rate.
     pub capital_decay_rate_lambda_k: T,
     /// Portfolio horizon in years $T > 0$.
     pub horizon_years_t: T,
@@ -820,28 +774,23 @@ pub struct AlbaneseCaenazzoCrepeyBilateralKvaMvaAnalytics<T: Real> {
 }
 
 /// Evaluates the Albanese, Caenazzo & Crépey (2017) bilateral cost-of-capital
-/// KVA and initial-margin MVA with recursive retained-earnings capital discounting.
+/// KVA and initial-margin MVA. The 8% minimum applies to CCR risk-weighted
+/// assets. The CVA charge is already capital. With zero base discount rate,
+/// only KVA includes the shareholder hurdle in its discount rate (eqs. 7, 19).
 #[inline]
 pub fn evaluate_albanese_caenazzo_crepey_bilateral_kva_mva<T: Real>(
     spec: &AlbaneseCaenazzoCrepeyBilateralKvaMvaSpec<T>,
 ) -> AlbaneseCaenazzoCrepeyBilateralKvaMvaAnalytics<T> {
-    let one = T::one();
-    let ead = spec.regulatory_capital_ead.max_val(T::from_f64(1e-4));
-    let rw = spec.counterparty_risk_weight_rw.max_val(T::from_f64(1e-4));
+    let ead = spec.regulatory_capital_ead.max_val(T::zero());
+    let rw = spec.counterparty_risk_weight_rw.max_val(T::zero());
     let kcva = spec.cva_capital_charge_k_cva.max_val(T::zero());
-    let h_sh = spec.shareholder_hurdle_rate_h.max_val(T::from_f64(1e-4));
-    let im0 = spec.initial_margin_posted_im0.max_val(T::from_f64(1e-4));
-    let s_im = spec.im_funding_spread_s_im.max_val(T::from_f64(1e-5));
-    let lam_k = spec.capital_decay_rate_lambda_k.max_val(T::from_f64(1e-4));
-    let t = spec.horizon_years_t.max_val(T::from_f64(0.1));
-
-    let k_req = rw * ead + kcva;
-    let eff_rate = h_sh + lam_k;
-    let a_k = (one - (-eff_rate * t).exp()) / eff_rate;
-
-    let mva = s_im * im0 * a_k;
-    let im_offset = one - T::from_f64(0.15) * (im0 / (ead + im0));
-    let kva = h_sh * k_req * a_k * im_offset;
+    let h = spec.shareholder_hurdle_rate_h.max_val(T::zero());
+    let im = spec.initial_margin_posted_im0.max_val(T::zero());
+    let decay = spec.capital_decay_rate_lambda_k.max_val(T::zero());
+    let t = spec.horizon_years_t.max_val(T::zero());
+    let k_req = (rw * PILLAR_ONE) * ead + kcva;
+    let mva = spec.im_funding_spread_s_im * im * annuity(decay, t);
+    let kva = h * k_req * annuity(h + decay, t);
     let total_kmva = kva + mva;
 
     AlbaneseCaenazzoCrepeyBilateralKvaMvaAnalytics {
@@ -866,9 +815,9 @@ pub struct DuffieZhuCentralClearingNettingEfficiencySpec<T: Real> {
     pub cleared_class_share_alpha: T,
     /// Standalone per-counterparty per-class bilateral exposure volatility $\sigma_X > 0$.
     pub bilateral_exposure_volatility_sigma: T,
-    /// Cross-asset-class exposure correlation $\rho_K \in (-1, 1)$.
+    /// Equicorrelation across classes, bounded below by −1/(K−1).
     pub cross_asset_correlation_rho: T,
-    /// Critical dealer count threshold $N^* = K / (K - 1)$ comparison scale.
+    /// Default fund mutualization weight in the illustrative CCP adjustment.
     pub default_fund_mutualization_weight_phi: T,
 }
 
@@ -881,55 +830,45 @@ pub struct DuffieZhuCentralClearingNettingEfficiencyAnalytics<T: Real> {
     pub fragmented_single_ccp_plus_bilateral_epe: T,
     /// Fully unified multi-class CCP multilateral expected exposure $\text{EPE}_{\text{multi-CCP}}$.
     pub unified_multilateral_ccp_epe: T,
-    /// Netting efficiency ratio $\text{EPE}_{\text{multi-CCP}} / \text{EPE}_{\text{bilat}} < 1$.
+    /// Unified to bilateral exposure ratio, continuous at zero portfolio volatility.
     pub multilateral_netting_efficiency_ratio: T,
 }
 
 /// Evaluates the Duffie & Zhu (2011, *RAPS* 1(1)) central clearing vs. bilateral
 /// netting theorem: for normal zero-mean exposures with $\mathbb{E}[\max(X, 0)] = \sigma / \sqrt{2\pi}$,
-/// multilateral netting across $N$ dealers scales variance by $N/(N-1)$ vs. $(N-1)$
-/// bilateral links, while carving out a single asset class into a standalone CCP
-/// fragments cross-asset netting unless $N$ is sufficiently large.
+/// netting across $N-1$ independent links scales volatility by $\sqrt{N-1}$.
+/// Following Eqs. 11–12, a fraction α of class one clears at the single CCP.
+/// The mutualization discounts are additional proxy assumptions.
 #[inline(always)]
 pub fn evaluate_duffie_zhu_central_clearing_netting_efficiency<T: Real>(
     spec: &DuffieZhuCentralClearingNettingEfficiencySpec<T>,
 ) -> DuffieZhuCentralClearingNettingEfficiencyAnalytics<T> {
     let one = T::one();
-    let inv_sqrt_2pi = T::from_f64(0.3989422804014327);
-
-    let n = spec.clearing_member_count_n.max_val(T::from_f64(2.1));
+    let n = spec.clearing_member_count_n.max_val(T::from_f64(2.0));
     let k = spec.asset_class_count_k.max_val(T::from_f64(2.0));
     let alpha = spec
         .cleared_class_share_alpha
-        .min_val(one)
-        .max_val(T::from_f64(0.05));
-    let sig = spec
-        .bilateral_exposure_volatility_sigma
-        .max_val(T::from_f64(1e-3));
+        .max_val(T::zero())
+        .min_val(one);
     let rho = spec
         .cross_asset_correlation_rho
-        .min_val(T::from_f64(0.95))
-        .max_val(T::from_f64(-0.40));
+        .min_val(one)
+        .max_val(-one / (k - one));
     let phi = spec
         .default_fund_mutualization_weight_phi
         .max_val(T::zero());
-
-    let n_links = n - one;
-    // Cross-asset variance factor across K classes with equicorrelation rho
-    let k_var = (k + k * (k - one) * rho).max_val(T::from_f64(0.1));
-    let epe_bilat = inv_sqrt_2pi * sig * n_links * k_var.sqrt();
-
-    // Carving out fraction alpha of 1 class into a standalone CCP + (K - alpha) residual bilateral
-    let k_rem = (k - alpha).max_val(one);
-    let rem_var = (k_rem + k_rem * (k_rem - one) * rho).max_val(T::from_f64(0.1));
-    let epe_ccp_single =
-        inv_sqrt_2pi * sig * alpha * n_links.sqrt() * (one - T::from_f64(0.1) * phi);
-    let epe_frag = epe_ccp_single + inv_sqrt_2pi * sig * n_links * rem_var.sqrt();
-
-    // Unified multilateral clearing across all N members and all K asset classes
-    let epe_multi_ccp =
-        inv_sqrt_2pi * sig * (n_links * k_var).sqrt() * (one - T::from_f64(0.15) * phi * alpha);
-    let eff_ratio = epe_multi_ccp / epe_bilat;
+    let unit =
+        spec.bilateral_exposure_volatility_sigma.max_val(T::zero()) * 0.398_942_280_401_432_7;
+    let links = n - one;
+    let root = links.sqrt();
+    let row = (one + (k - one) * rho).max_val(T::zero());
+    let epe_bilat = unit * links * (k * row).sqrt();
+    // Residual weights (1−α,1,…,1) under the same equicorrelation matrix.
+    let rem_var = (k - alpha * 2.0) * row + alpha * alpha;
+    let epe_ccp_single = unit * alpha * root * (one - phi * 0.1);
+    let epe_frag = epe_ccp_single + unit * links * rem_var.sqrt();
+    let eff_ratio = (one - phi * 0.15 * alpha) / root;
+    let epe_multi_ccp = epe_bilat * eff_ratio;
 
     DuffieZhuCentralClearingNettingEfficiencyAnalytics {
         bilateral_cross_asset_epe: epe_bilat,
@@ -983,32 +922,25 @@ pub struct GhamamiGlassermanClearingIncentiveMvaAnalytics<T: Real> {
 pub fn evaluate_ghamami_glasserman_clearing_incentive_mva<T: Real>(
     spec: &GhamamiGlassermanClearingIncentiveMvaSpec<T>,
 ) -> GhamamiGlassermanClearingIncentiveMvaAnalytics<T> {
-    let z_99 = T::from_f64(2.3263478740408408);
-    let inv_days = T::from_f64(1.0 / 252.0);
-
-    let sig_b = spec
-        .bilateral_netting_set_volatility_sigma_b
-        .max_val(T::from_f64(1e-3));
-    let sig_c = spec
-        .ccp_multilateral_volatility_sigma_c
-        .max_val(T::from_f64(1e-3));
-    let m_b = spec.bilateral_mpor_days_m_b.max_val(T::one());
-    let m_c = spec.ccp_mpor_days_m_c.max_val(T::one());
-    let s_im = spec.im_funding_spread_s_im.max_val(T::from_f64(1e-5));
-    let c_df = spec
-        .ccp_default_fund_cost_rate_c_df
-        .max_val(T::from_f64(1e-5));
-    let c_kva = spec
-        .bilateral_capital_surcharge_c_kva
-        .max_val(T::from_f64(1e-5));
-
-    let im_bilat = z_99 * sig_b * (m_b * inv_days).sqrt();
-    let im_ccp = z_99 * sig_c * (m_c * inv_days).sqrt();
-
-    let cost_bilat = (s_im + c_kva) * im_bilat;
-    let cost_ccp = (s_im + c_df) * im_ccp;
+    let initial_margin = |sigma: T, days: T| {
+        sigma.max_val(T::zero())
+            * 2.326_347_874_040_840_8
+            * (days.max_val(T::zero()) / 252.0).sqrt()
+    };
+    let im_bilat = initial_margin(
+        spec.bilateral_netting_set_volatility_sigma_b,
+        spec.bilateral_mpor_days_m_b,
+    );
+    let im_ccp = initial_margin(
+        spec.ccp_multilateral_volatility_sigma_c,
+        spec.ccp_mpor_days_m_c,
+    );
+    let funding = spec.im_funding_spread_s_im.max_val(T::zero());
+    let cost_bilat =
+        (funding + spec.bilateral_capital_surcharge_c_kva.max_val(T::zero())) * im_bilat;
+    let cost_ccp = (funding + spec.ccp_default_fund_cost_rate_c_df.max_val(T::zero())) * im_ccp;
     let saving = cost_bilat - cost_ccp;
-    let ratio = cost_ccp / cost_bilat;
+    let ratio = exposure_multiplier(cost_bilat, cost_ccp);
 
     GhamamiGlassermanClearingIncentiveMvaAnalytics {
         total_bilateral_uncleared_cost: cost_bilat,
@@ -1018,15 +950,13 @@ pub fn evaluate_ghamami_glasserman_clearing_incentive_mva<T: Real>(
     }
 }
 
-/// Input specification for the Capponi & Cheng (2018, *Journal of Financial
-/// Economics* 128(3), "Clearinghouse Margin Requirements") Optimal CCP Initial
-/// Margin vs. Default-Fund Skin-in-the-Game Welfare & Clearing Member Incentives
-/// engine.
+/// Exponential-loss proxy inspired by Capponi & Cheng (2018, *Operations
+/// Research* 66(6), "Clearinghouse Margin Requirements").
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CapponiChengClearinghouseMarginSpec<T: Real> {
     /// Clearing member portfolio exposure scale $\sigma_{\text{pos}} > 0$.
     pub member_position_volatility_sigma: T,
-    ///Exponential tail loss decay rate $\alpha_{\text{tail}} > 0$ of defaulted member exposure.
+    /// Exponential tail loss decay rate $\alpha_{\text{tail}} > 0$ of defaulted member exposure.
     pub tail_loss_decay_alpha: T,
     /// Clearing member default probability $\pi_{\text{def}} \in (0, 1)$.
     pub member_default_probability_pi: T,
@@ -1051,8 +981,9 @@ pub struct CapponiChengClearinghouseMarginAnalytics<T: Real> {
     pub total_clearing_social_cost: T,
 }
 
-/// Evaluates the Capponi & Cheng (2018, *JFE* 128(3)) clearinghouse optimal
-/// initial margin requirement:
+/// Minimize funding plus expected waterfall losses over nonnegative margin.
+/// The proxy weights the loss penalty by 1 + 0.5 times the CCP share.
+/// The interior solution is
 /// $$IM^* = \frac{\sigma_{\text{pos}}}{\alpha_{\text{tail}}} \ln\!\left(\frac{\pi_{\text{def}}\,\gamma_{\text{def}}(1 + 0.5\,s_{\text{SITG}})}{\lambda_{\text{coll}}}\right),$$
 /// where higher default deadweight cost $\gamma_{\text{def}}$, higher default
 /// probability $\pi_{\text{def}}$, and higher CCP skin-in-the-game $s_{\text{SITG}}$
@@ -1061,31 +992,35 @@ pub struct CapponiChengClearinghouseMarginAnalytics<T: Real> {
 pub fn evaluate_capponi_cheng_clearinghouse_margin_skin_in_game<T: Real>(
     spec: &CapponiChengClearinghouseMarginSpec<T>,
 ) -> CapponiChengClearinghouseMarginAnalytics<T> {
-    let one = T::one();
-    let sig = spec
-        .member_position_volatility_sigma
-        .max_val(T::from_f64(1.0));
-    let alpha = spec.tail_loss_decay_alpha.max_val(T::from_f64(0.1));
+    let sig = spec.member_position_volatility_sigma.max_val(T::zero());
     let pi_d = spec
         .member_default_probability_pi
-        .max_val(T::from_f64(1e-4));
-    let lam_c = spec
-        .collateral_funding_cost_lambda_c
-        .max_val(T::from_f64(1e-4));
-    let gam_d = spec
-        .default_waterfall_penalty_gamma_d
-        .max_val(T::from_f64(1e-3));
-    let s_sitg = spec.ccp_skin_in_the_game_share_s.max_val(T::from_f64(0.01));
+        .max_val(T::zero())
+        .min_val(T::one());
+    let gam_d = spec.default_waterfall_penalty_gamma_d.max_val(T::zero());
+    let s_sitg = spec
+        .ccp_skin_in_the_game_share_s
+        .max_val(T::zero())
+        .min_val(T::one());
+    // Retain the legacy fallback only for nonpositive scale parameters.
+    let alpha = if spec.tail_loss_decay_alpha.val() <= 0.0 {
+        T::from_f64(0.1)
+    } else {
+        spec.tail_loss_decay_alpha
+    };
+    let lam_c = if spec.collateral_funding_cost_lambda_c.val() <= 0.0 {
+        T::from_f64(1e-4)
+    } else {
+        spec.collateral_funding_cost_lambda_c
+    };
 
-    let hazard_ratio =
-        (pi_d * gam_d * (one + T::from_f64(0.5) * s_sitg) / lam_c).max_val(T::from_f64(1.05));
+    let penalty = gam_d * (T::one() + s_sitg * 0.5);
+    let ratio = (pi_d * penalty / lam_c).max_val(T::one());
     let scale = sig / alpha;
-    let im_star = scale * hazard_ratio.ln();
-
-    // Expected tail shortfall E[(L - IM*)^+] = pi_def * (sigma / alpha) * exp(-alpha * IM* / sigma)
-    let tail_shortfall = pi_d * scale * (-im_star / scale).exp();
+    let im_star = scale * ratio.ln();
+    let tail_shortfall = pi_d * scale / ratio;
     let sitg_exp = s_sitg * tail_shortfall;
-    let total_cost = lam_c * im_star + gam_d * tail_shortfall;
+    let total_cost = lam_c * im_star + penalty * tail_shortfall;
 
     CapponiChengClearinghouseMarginAnalytics {
         optimal_initial_margin_requirement: im_star,
@@ -1136,33 +1071,22 @@ pub struct CrepeySabbaghSongCapitalFundingXvaAnalytics<T: Real> {
 pub fn evaluate_crepey_sabbagh_song_capital_funding_kva_fva_overlap<T: Real>(
     spec: &CrepeySabbaghSongCapitalFundingXvaSpec<T>,
 ) -> CrepeySabbaghSongCapitalFundingXvaAnalytics<T> {
-    let one = T::one();
     let r = T::from_f64(0.035);
-
-    let m_need = spec
-        .uncollateralized_funding_need_m
-        .max_val(T::from_f64(1.0));
-    let ec = spec.economic_capital_at_risk_ec.max_val(T::from_f64(0.5));
+    let need = spec.uncollateralized_funding_need_m.max_val(T::zero());
+    let ec = spec.economic_capital_at_risk_ec.max_val(T::zero());
     let phi = spec
         .capital_fungibility_fraction_phi
-        .max_val(T::from_f64(0.01))
-        .min_val(one);
-    let lam_f = spec
-        .unsecured_funding_spread_lambda_f
-        .max_val(T::from_f64(1e-4));
-    let h_hurdle = spec.shareholder_hurdle_rate_h.max_val(T::from_f64(0.01));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-    let r_lam_f = r + lam_f;
-    let r_h = r + h_hurdle;
-
-    let disc_f = (one - (-(r_lam_f * t)).exp()) / r_lam_f;
-    let disc_k = (one - (-(r_h * t)).exp()) / r_h;
-
-    let fva_naive = lam_f * m_need * disc_f;
-    let net_borrowing = (m_need - phi * ec).max_val(T::from_f64(0.1));
-    let fva_css = lam_f * net_borrowing * disc_f;
-    let fva_deduction = fva_naive - fva_css;
-    let kva_css = h_hurdle * ec * disc_k;
+        .max_val(T::zero())
+        .min_val(T::one());
+    let funding = spec.unsecured_funding_spread_lambda_f.max_val(T::zero());
+    let hurdle = spec.shareholder_hurdle_rate_h.max_val(T::zero());
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let unit = funding * annuity(r + funding, t);
+    let offset = (phi * ec).min_val(need);
+    let fva_naive = unit * need;
+    let fva_css = unit * (need - offset);
+    let fva_deduction = unit * offset;
+    let kva_css = hurdle * ec * annuity(r + hurdle, t);
     let tot_css = fva_css + kva_css;
 
     CrepeySabbaghSongCapitalFundingXvaAnalytics {
@@ -1201,7 +1125,7 @@ pub struct DuffieScheicherVuillemeyCollateralDemandAnalytics<T: Real> {
     pub ccp_initial_margin_demand: T,
     /// Net system-wide initial margin change (% of baseline bilateral demand).
     pub net_collateral_saving_ratio: T,
-    /// Implied Margin Valuation Adjustment (MVA) in basis points.
+    /// Margin Valuation Adjustment in basis points of gross exposure.
     pub clearing_adjusted_mva_bps: T,
 }
 
@@ -1211,33 +1135,26 @@ pub struct DuffieScheicherVuillemeyCollateralDemandAnalytics<T: Real> {
 pub fn evaluate_duffie_scheicher_vuillemey_ccp_collateral_demand<T: Real>(
     spec: &DuffieScheicherVuillemeyCollateralDemandSpec<T>,
 ) -> DuffieScheicherVuillemeyCollateralDemandAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let v_gross = spec.gross_bilateral_exposure_vol.max_val(T::from_f64(1.0));
-    let n_d = spec.dealer_network_count.max_val(T::from_f64(2.0));
-    let alpha = spec
-        .central_clearing_share
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.98));
-    let rho_cross = spec
+    let one = T::one();
+    let gross = spec.gross_bilateral_exposure_vol.max_val(T::zero());
+    let links = (spec.dealer_network_count.max_val(T::from_f64(2.0)) - one).sqrt();
+    let cleared = spec.central_clearing_share.max_val(T::zero()).min_val(one);
+    let bilateral = one - cleared;
+    let rho = spec
         .cross_asset_netting_correlation
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.95));
-    let s_mva = spec.collateral_funding_spread_bps.max_val(T::from_f64(1.0));
+        .max_val(-one)
+        .min_val(one);
+    let spread = spec.collateral_funding_spread_bps.max_val(T::zero());
 
-    // Bilateral cross-asset netted margin across (N_D - 1) counterparties
-    let sqrt_nd_m1 = (n_d - one).sqrt();
-    let c_rho = T::from_f64(0.45) * rho_cross;
-    let cross_netting_factor = (one - c_rho * (one - alpha)).sqrt();
-    let bilat_im = v_gross * (one - alpha) * sqrt_nd_m1 * cross_netting_factor;
-
-    // Multilateral CCP netting compresses sqrt(N_D - 1) into 1 central node + un-netted cross-asset fragmentation
-    let frag_penalty = one + T::from_f64(0.32) * rho_cross * alpha * (one - alpha);
-    let ccp_im = v_gross * alpha * frag_penalty * T::from_f64(1.35);
-
-    let baseline_unv_im = v_gross * sqrt_nd_m1 * (one - c_rho).sqrt();
-    let total_im = bilat_im + ccp_im;
-    let saving_ratio = (baseline_unv_im - total_im) / baseline_unv_im.max_val(T::from_f64(1e-6));
-    let mva_bps = (total_im / (v_gross + one)) * s_mva * T::from_f64(0.42);
+    // Compute ratios per unit of gross exposure before scaling cash amounts.
+    let base = links * (one - rho * 0.45).sqrt();
+    let bilateral_ratio = bilateral * links * (one - rho * 0.45 * bilateral).sqrt();
+    let ccp_ratio = cleared * (one + rho * 0.32 * cleared * bilateral) * 1.35;
+    let bilat_im = gross * bilateral_ratio;
+    let ccp_im = gross * ccp_ratio;
+    let total = bilateral_ratio + ccp_ratio;
+    let saving_ratio = (base - total) / base;
+    let mva_bps = total * spread * 0.42;
 
     DuffieScheicherVuillemeyCollateralDemandAnalytics {
         bilateral_initial_margin_demand: bilat_im,
@@ -1367,22 +1284,14 @@ pub struct ArmentiCrepeyCcpDefaultFundReport<S> {
 pub fn evaluate_armenti_crepey_ccp_default_fund_mva_kva<S: Real>(
     cfg: &ArmentiCrepeyCcpDefaultFundSpec<S>,
 ) -> ArmentiCrepeyCcpDefaultFundReport<S> {
-    let im = cfg.member_initial_margin.max_val(S::from_f64(0.5));
-    let es_tail = cfg
-        .tail_expected_shortfall_beyond_im
-        .max_val(S::from_f64(0.1));
-    let s_im_bps = cfg
-        .initial_margin_funding_spread_bps
-        .max_val(S::from_f64(1.0));
-    let gam_k = cfg
-        .default_fund_capital_hurdle_rate
-        .max_val(S::from_f64(0.01));
+    let im = cfg.member_initial_margin.max_val(S::zero());
+    let es_tail = cfg.tail_expected_shortfall_beyond_im.max_val(S::zero());
+    let s_im_bps = cfg.initial_margin_funding_spread_bps.max_val(S::zero());
+    let gam_k = cfg.default_fund_capital_hurdle_rate.max_val(S::zero());
     let w_df = cfg
         .mutualized_default_fund_share
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95));
-
-    // Multi-year annuity multiplier ~ 3.6 years for cleared portfolio
+        .max_val(S::zero())
+        .min_val(S::one());
     let mva = im * (s_im_bps * S::from_f64(1e-4)) * S::from_f64(3.6);
     let df_req = S::from_f64(0.55) * es_tail * (S::one() + S::from_f64(1.8) * w_df);
     let kva_ccva = df_req * gam_k * S::from_f64(3.6) + S::from_f64(0.12) * w_df * es_tail;
@@ -1434,15 +1343,14 @@ pub struct KenyonGreenSimmMvaMetrics<S> {
 pub fn evaluate_kenyon_green_simm_mva_replication<S: Real>(
     spec: &KenyonGreenSimmMvaSpec<S>,
 ) -> KenyonGreenSimmMvaMetrics<S> {
-    let eim = spec.expected_initial_margin_bps.max_val(S::from_f64(10.0));
-    let s_fund = spec.hedger_funding_spread_bps.max_val(S::from_f64(5.0));
+    let eim = spec.expected_initial_margin_bps.max_val(S::zero());
+    let s_fund = spec.hedger_funding_spread_bps.max_val(S::zero());
     let s_cust = spec.im_custodian_haircut_bps;
     let s_joint = spec
         .joint_survival_probability
-        .max_val(S::from_f64(0.10))
-        .min_val(S::from_f64(0.995));
-    let t_eff = spec.effective_duration_years.max_val(S::from_f64(0.25));
-
+        .max_val(S::zero())
+        .min_val(S::one());
+    let t_eff = spec.effective_duration_years.max_val(S::zero());
     let net_im_carrying_spread_bps = s_fund + s_cust;
     let replicated_simm_mva_bps =
         eim * (net_im_carrying_spread_bps / S::from_f64(10_000.0)) * s_joint * t_eff;
@@ -1587,16 +1495,50 @@ pub struct CheckedVegaCurvatureImResult<T: Real> {
     pub scope: MarginDerivativeScope,
 }
 
+fn pair_key(ids: &[String; 2]) -> [&str; 2] {
+    let mut key = [ids[0].as_str(), ids[1].as_str()];
+    key.sort_unstable();
+    key
+}
+
+// Registry keys are unique. Once the length and membership match, a
+// vacant slot means some other input key was supplied more than once.
+fn ordered_inputs<'a, X, K: Ord>(
+    keys: impl ExactSizeIterator<Item = K>,
+    inputs: Option<&'a [X]>,
+    input_key: impl Fn(&'a X) -> K,
+) -> Result<Vec<&'a X>, VegaCurvatureRegistryError> {
+    use VegaCurvatureRegistryError::*;
+    if keys.len() == 0 {
+        return if inputs.is_some() {
+            Err(UnknownFactor)
+        } else {
+            Ok(Vec::new())
+        };
+    }
+    let inputs = inputs.ok_or(MissingFactor)?;
+    if keys.len() != inputs.len() {
+        return Err(MissingFactor);
+    }
+    let slots: BTreeMap<_, _> = keys.zip(0..).collect();
+    let mut ordered = vec![None; inputs.len()];
+    for x in inputs {
+        let i = slots.get(&input_key(x)).ok_or(UnknownFactor)?;
+        ordered[*i] = Some(x);
+    }
+    ordered
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or(DuplicateFactor)
+}
+
 impl CheckedVegaCurvatureImModel {
-    fn factor_ids(model: Option<&crate::CheckedCrossClassImModel>) -> Vec<String> {
+    fn factor_ids(model: Option<&crate::CheckedCrossClassImModel>) -> impl Iterator<Item = &str> {
         model
-            .map(|m| {
-                m.classes()
-                    .iter()
-                    .flat_map(|c| c.factors().iter().map(|f| f.id.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|m| m.classes())
+            .flat_map(|c| c.factors())
+            .map(|f| f.id.as_str())
     }
 
     /// Bind named quote descriptors without changing the legacy struct shape.
@@ -1604,40 +1546,31 @@ impl CheckedVegaCurvatureImModel {
         self,
         registry: CheckedVegaCurvatureFactorRegistry,
     ) -> Result<CheckedVegaCurvatureImModelBinding, VegaCurvatureRegistryError> {
-        let expected_vega = Self::factor_ids(self.vega.as_ref());
-        if registry.vega.len() != expected_vega.len()
-            || registry.vega.iter().any(|d| d.quote_id.trim().is_empty())
+        let mut quotes = BTreeSet::new();
+        if registry.vega.len() != Self::factor_ids(self.vega.as_ref()).count()
             || registry
                 .vega
                 .iter()
-                .enumerate()
-                .any(|(i, d)| registry.vega[..i].iter().any(|p| p.quote_id == d.quote_id))
+                .any(|d| d.quote_id.trim().is_empty() || !quotes.insert(&d.quote_id))
         {
             return Err(VegaCurvatureRegistryError::MissingFactor);
         }
-        let expected_curvature = Self::factor_ids(self.curvature.as_ref());
-        let mut pairs = std::collections::BTreeSet::new();
         if self.curvature.is_none() && !registry.curvature.is_empty() {
             return Err(VegaCurvatureRegistryError::UnknownFactor);
         }
-        if registry.curvature.len() != expected_curvature.len() && self.curvature.is_some() {
+        if registry.curvature.len() != Self::factor_ids(self.curvature.as_ref()).count()
+            || self.curvature.is_some() && registry.curvature.is_empty()
+        {
             return Err(VegaCurvatureRegistryError::MissingFactor);
         }
+        let mut pairs = BTreeSet::new();
         for d in &registry.curvature {
             if d.factor_ids.iter().any(|x| x.trim().is_empty()) {
                 return Err(VegaCurvatureRegistryError::InvalidDescriptor);
             }
-            let key = if d.factor_ids[0] <= d.factor_ids[1] {
-                (d.factor_ids[0].clone(), d.factor_ids[1].clone())
-            } else {
-                (d.factor_ids[1].clone(), d.factor_ids[0].clone())
-            };
-            if !pairs.insert(key) {
+            if !pairs.insert(pair_key(&d.factor_ids)) {
                 return Err(VegaCurvatureRegistryError::DuplicateFactor);
             }
-        }
-        if self.curvature.is_some() && registry.curvature.is_empty() {
-            return Err(VegaCurvatureRegistryError::MissingFactor);
         }
         Ok(CheckedVegaCurvatureImModelBinding {
             model: self,
@@ -1652,17 +1585,12 @@ impl CheckedVegaCurvatureImModel {
         registry: CheckedVegaCurvatureFactorRegistry,
         curvature_slot_ids: &[String],
     ) -> Result<CheckedVegaCurvatureImModelBinding, VegaCurvatureRegistryError> {
+        let mut seen = BTreeSet::new();
         if Self::factor_ids(self.vega.as_ref())
-            != registry
-                .vega
-                .iter()
-                .map(|d| d.quote_id.clone())
-                .collect::<Vec<_>>()
-            || Self::factor_ids(self.curvature.as_ref()) != curvature_slot_ids
-            || curvature_slot_ids
-                .iter()
-                .enumerate()
-                .any(|(i, id)| curvature_slot_ids[..i].contains(id))
+            .ne(registry.vega.iter().map(|d| d.quote_id.as_str()))
+            || Self::factor_ids(self.curvature.as_ref())
+                .ne(curvature_slot_ids.iter().map(String::as_str))
+            || curvature_slot_ids.iter().any(|id| !seen.insert(id))
         {
             return Err(VegaCurvatureRegistryError::UnknownFactor);
         }
@@ -1698,9 +1626,10 @@ impl CheckedVegaCurvatureImModel {
         let delta = self.delta.evaluate_netted(delta)?;
         let vega = match (&self.vega, vega) {
             (Some(model), Some(xs)) if !xs.is_empty() => {
-                if xs.iter().enumerate().any(|(i, x)| {
+                let mut ids = BTreeSet::new();
+                if xs.iter().any(|x| {
                     x.quote_id.trim().is_empty()
-                        || xs[..i].iter().any(|p| p.quote_id == x.quote_id)
+                        || !ids.insert(&x.quote_id)
                         || !x.shock.is_finite()
                         || x.shock <= 0.0
                         || !x.sensitivity.finite()
@@ -1730,7 +1659,12 @@ impl CheckedVegaCurvatureImModel {
                 Some(
                     model.evaluate_netted(
                         &xs.iter()
-                            .map(|x| x.hessian * 0.5 * x.shocks[0] * x.shocks[1])
+                            .map(|x| {
+                                let weight = ql_ad::ScaledJetCoeff::from_f64(0.5)
+                                    * x.shocks[0]
+                                    * x.shocks[1];
+                                ql_ad::sum_products(&[(weight, [x.hessian])])
+                            })
                             .collect::<Vec<_>>(),
                     )?,
                 )
@@ -1772,119 +1706,58 @@ impl CheckedVegaCurvatureImModelBinding {
         curvature: Option<&[NamedCurvatureMarginProxy<T>]>,
         scope: MarginDerivativeScope,
     ) -> Result<CheckedVegaCurvatureImResult<T>, VegaCurvatureRegistryError> {
-        let old_vega = match (vega, self.registry.vega.is_empty()) {
-            (None, true) => None,
-            (None, false) => return Err(VegaCurvatureRegistryError::MissingFactor),
-            (Some(xs), false) => {
-                if xs.len() != self.registry.vega.len() {
-                    return Err(VegaCurvatureRegistryError::MissingFactor);
-                }
-                if xs
-                    .iter()
-                    .any(|x| !self.registry.vega.iter().any(|d| d.quote_id == x.quote_id))
-                {
-                    return Err(VegaCurvatureRegistryError::UnknownFactor);
-                }
-                let mut seen = std::collections::BTreeSet::new();
-                let mut ordered = Vec::with_capacity(xs.len());
-                for descriptor in &self.registry.vega {
-                    let Some(x) = xs.iter().find(|x| x.quote_id == descriptor.quote_id) else {
-                        return Err(VegaCurvatureRegistryError::MissingFactor);
-                    };
-                    if !seen.insert(x.quote_id.clone()) {
-                        return Err(VegaCurvatureRegistryError::DuplicateFactor);
-                    }
-                    if x.unit != descriptor.unit {
-                        return Err(VegaCurvatureRegistryError::MismatchedUnit);
-                    }
-                    if x.shock <= 0.0 || !x.shock.is_finite() || !x.sensitivity.finite() {
-                        return Err(VegaCurvatureRegistryError::InvalidDescriptor);
-                    }
-                    ordered.push(VolatilityQuoteSensitivity {
-                        quote_id: x.quote_id.clone(),
-                        sensitivity: x.sensitivity,
-                        shock: x.shock,
-                    });
-                }
-                if xs.iter().any(|x| !seen.contains(&x.quote_id)) {
-                    return Err(VegaCurvatureRegistryError::UnknownFactor);
-                }
-                Some(ordered)
+        use VegaCurvatureRegistryError::{InvalidDescriptor, MismatchedUnit};
+        let quotes = &self.registry.vega;
+        let inputs = ordered_inputs(quotes.iter().map(|d| d.quote_id.as_str()), vega, |x| {
+            x.quote_id.as_str()
+        })?;
+        let mut ordered_vega = Vec::with_capacity(inputs.len());
+        for (d, x) in quotes.iter().zip(inputs) {
+            if x.unit != d.unit {
+                return Err(MismatchedUnit);
             }
-            (Some(_), true) => return Err(VegaCurvatureRegistryError::UnknownFactor),
-        };
-        let old_curvature = match (curvature, self.registry.curvature.is_empty()) {
-            (None, true) => None,
-            (None, false) => return Err(VegaCurvatureRegistryError::MissingFactor),
-            (Some(xs), false) => {
-                if xs.len() != self.registry.curvature.len() {
-                    return Err(VegaCurvatureRegistryError::MissingFactor);
-                }
-                let canonical = |ids: &[String; 2]| {
-                    if ids[0] <= ids[1] {
-                        (ids[0].clone(), ids[1].clone())
-                    } else {
-                        (ids[1].clone(), ids[0].clone())
-                    }
-                };
-                if xs.iter().any(|x| {
-                    !self
-                        .registry
-                        .curvature
-                        .iter()
-                        .any(|d| canonical(&d.factor_ids) == canonical(&x.factor_ids))
-                }) {
-                    return Err(VegaCurvatureRegistryError::UnknownFactor);
-                }
-                let mut input_pairs = std::collections::BTreeSet::new();
-                for x in xs {
-                    if !input_pairs.insert(canonical(&x.factor_ids)) {
-                        return Err(VegaCurvatureRegistryError::DuplicateFactor);
-                    }
-                }
-                let mut seen = std::collections::BTreeSet::new();
-                let mut ordered = Vec::with_capacity(xs.len());
-                for descriptor in &self.registry.curvature {
-                    let key = canonical(&descriptor.factor_ids);
-                    let Some(x) = xs.iter().find(|x| canonical(&x.factor_ids) == key) else {
-                        return Err(VegaCurvatureRegistryError::MissingFactor);
-                    };
-                    if !seen.insert(canonical(&x.factor_ids)) {
-                        return Err(VegaCurvatureRegistryError::DuplicateFactor);
-                    }
-                    let reversed = x.factor_ids != descriptor.factor_ids;
-                    let units = if reversed {
-                        [x.units[1], x.units[0]]
-                    } else {
-                        x.units
-                    };
-                    let shocks = if reversed {
-                        [x.shocks[1], x.shocks[0]]
-                    } else {
-                        x.shocks
-                    };
-                    if units != descriptor.units {
-                        return Err(VegaCurvatureRegistryError::MismatchedUnit);
-                    }
-                    if x.shocks.iter().any(|s| !s.is_finite() || *s <= 0.0) || !x.hessian.finite() {
-                        return Err(VegaCurvatureRegistryError::InvalidDescriptor);
-                    }
-                    ordered.push(CurvatureMarginProxy {
-                        factor_ids: descriptor.factor_ids.clone(),
-                        units,
-                        shocks,
-                        hessian: x.hessian,
-                    });
-                }
-                if xs.iter().any(|x| !seen.contains(&canonical(&x.factor_ids))) {
-                    return Err(VegaCurvatureRegistryError::UnknownFactor);
-                }
-                Some(ordered)
+            if x.shock <= 0.0 || !x.shock.is_finite() || !x.sensitivity.finite() {
+                return Err(InvalidDescriptor);
             }
-            (Some(_), true) => return Err(VegaCurvatureRegistryError::UnknownFactor),
-        };
+            ordered_vega.push(VolatilityQuoteSensitivity {
+                quote_id: x.quote_id.clone(),
+                sensitivity: x.sensitivity,
+                shock: x.shock,
+            });
+        }
+        let pairs = &self.registry.curvature;
+        let inputs = ordered_inputs(
+            pairs.iter().map(|d| pair_key(&d.factor_ids)),
+            curvature,
+            |x| pair_key(&x.factor_ids),
+        )?;
+        let mut ordered_curvature = Vec::with_capacity(inputs.len());
+        for (d, x) in pairs.iter().zip(inputs) {
+            let (mut units, mut shocks) = (x.units, x.shocks);
+            if x.factor_ids != d.factor_ids {
+                units.reverse();
+                shocks.reverse();
+            }
+            if units != d.units {
+                return Err(MismatchedUnit);
+            }
+            if shocks.iter().any(|s| !s.is_finite() || *s <= 0.0) || !x.hessian.finite() {
+                return Err(InvalidDescriptor);
+            }
+            ordered_curvature.push(CurvatureMarginProxy {
+                factor_ids: d.factor_ids.clone(),
+                units,
+                shocks,
+                hessian: x.hessian,
+            });
+        }
         self.model
-            .evaluate(delta, old_vega.as_deref(), old_curvature.as_deref(), scope)
+            .evaluate(
+                delta,
+                vega.map(|_| ordered_vega.as_slice()),
+                curvature.map(|_| ordered_curvature.as_slice()),
+                scope,
+            )
             .map_err(|_| VegaCurvatureRegistryError::InvalidDescriptor)
     }
 }
@@ -1944,66 +1817,35 @@ pub fn try_evaluate_gregory_sa_cva_and_euler_netting_allocation<T: Real>(
             .collect::<Vec<_>>();
         crate::frtb::psd_symmetric(&matrix, "exposure correlation")
             .map_err(|e| E::InvalidParameter(e.to_string()))?;
-        let h = std::array::from_fn::<_, 2, _>(|i| {
-            s.delta_risk_weights[i] * s.cva_hedge_sensitivities[i]
-        });
-        let w = std::array::from_fn::<_, 2, _>(|i| {
-            s.delta_risk_weights[i] * (s.cva_delta_sensitivities[i] - s.cva_hedge_sensitivities[i])
-        });
-        let (kd, dk) = crate::sa_cva::norm_v16(&[w[0], w[1], h[0] * 0.1, h[1] * 0.1], |i, j| {
-            if i == j {
-                T::one()
-            } else if i < 2 && j < 2 {
-                s.intra_bucket_corr_rho
-            } else {
-                T::zero()
-            }
-        })?;
+        let (kd, dk) = gregory_delta(s)?;
         let (kv, vk) =
             crate::sa_cva::norm_v16(&[s.vega_risk_weight * s.cva_vega_sensitivity], |_, _| {
                 T::one()
             })?;
         let (e_net, ek) =
             crate::sa_cva::norm_v16(&s.subportfolio_exposures, |i, j| s.exposure_corr_3x3[i][j])?;
-        let alpha = s.cpty_lgd * (-(-s.cpty_hazard_rate * s.horizon_years).exp_m1());
-        let euler = std::array::from_fn(|i| {
-            if e_net.val() == 0.0 {
-                T::zero()
-            } else {
-                let row = s.exposure_corr_3x3[i]
-                    .iter()
-                    .zip(&s.subportfolio_exposures)
-                    .fold(T::zero(), |a, (&r, &x)| a + r * x);
-                alpha * s.subportfolio_exposures[i] * (row / e_net)
-            }
-        });
-        let cva = alpha * e_net;
-        let standalone = alpha
-            * s.subportfolio_exposures
-                .iter()
-                .copied()
-                .fold(T::zero(), |a, x| a + x);
-        let error = cva - euler.iter().copied().fold(T::zero(), |a, x| a + x);
-        let report = GregorySaCvaEulerNettingReport {
-            sa_cva_delta_capital: kd,
-            sa_cva_vega_capital: kv,
-            total_sa_cva_capital: kd + kv,
-            standalone_cva_sum: standalone,
-            netted_portfolio_cva: cva,
-            netting_cva_reduction_benefit: standalone - cva,
-            euler_allocated_cva: euler,
-            netting_set_euler_allocation_error: error.abs(),
-        };
-        if [kd + kv, standalone, cva, standalone - cva, error]
-            .iter()
-            .chain(&euler)
-            .any(|x| !x.all_lanes_finite())
+        let report = allocate_cva(s, e_net, kd, kv);
+        if [
+            report.total_sa_cva_capital,
+            report.standalone_cva_sum,
+            report.netted_portfolio_cva,
+            report.netting_cva_reduction_benefit,
+            report.netting_set_euler_allocation_error,
+        ]
+        .iter()
+        .chain(&report.euler_allocated_cva)
+        .any(|x| !x.all_lanes_finite())
         {
             return Err(E::Numerical("CVA/Euler output".into()));
         }
         Ok(GregorySaCvaEulerDiagnosticsV16 {
             report,
-            non_differentiable: dk || vk || ek,
+            non_differentiable: dk
+                || vk
+                || ek
+                || s.subportfolio_exposures
+                    .iter()
+                    .any(|x| x.val() == 0. && x.has_nonzero_derivative_lanes()),
         })
     })
 }

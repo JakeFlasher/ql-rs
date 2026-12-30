@@ -123,6 +123,95 @@ fn a_small_call_spread_has_a_sign_even_on_identical_supports() {
 }
 
 #[test]
+fn contact_uses_signed_prices_and_active_strikes_in_the_same_units() {
+    use ql_ad::MartingaleContact;
+    let x = [-3., -2., -1.5, 1.];
+    let p = [0.125, 0.75, 0., 0.125];
+    let q = [0.3125, 0.5, 0., 0.1875];
+    let contact =
+        |p: &[f64], q: &[f64], j, scale| MartingaleContact::at_strike((&x, p), (&x, q), j, scale);
+    let gap = contact(&p, &q, 1, 4.).unwrap();
+    assert_eq!(gap.delta(-2.), 0.75);
+    assert_eq!(gap.payoff(-2., -3.), 0.1875);
+    assert_eq!(gap.payoff(-2., 1.), 0.1875);
+    assert_eq!(gap.price(), 0.046875);
+    assert_eq!(contact(&q, &p, 1, 4.).unwrap().price(), -gap.price());
+    assert_eq!(contact(&p, &p, 1, 4.).unwrap().price(), 0.);
+    for bad in [
+        contact(&p, &q, 1, 0.),
+        contact(&p, &q, 1, f64::INFINITY),
+        contact(&p, &q, 2, 1.),
+        contact(&p, &q, 4, 1.),
+        contact(&[], &q, 1, 1.),
+        contact(&p, &q[..3], 1, 1.),
+        contact(&[0.; 4], &q, 1, 1.),
+        contact(&p, &[0., 1., -1., 1.], 1, 1.),
+        MartingaleContact::at_strike((&[f64::NAN], &[1.]), (&x, &q), 1, 1.),
+    ] {
+        assert!(matches!(bad, Err(TransportError::InvalidInput(_))));
+    }
+}
+
+#[test]
+fn opposite_support_extremes_keep_the_contact_width_and_scaled_payoff() {
+    let contact = ql_ad::MartingaleContact::at_strike(
+        (&[-1e308], &[1.]),
+        (&[-1.6e308, -1e308, 1.4e308], &[0.4, 0.5, 0.1]),
+        1,
+        1e308,
+    )
+    .unwrap();
+    close(contact.delta(-1e308), 0.8);
+    close(contact.price(), 0.24);
+    close(contact.payoff(-1e308, -1.6e308), 0.48);
+    close(contact.payoff(-1e308, 1.4e308), 0.48);
+    close(contact.payoff(-1.6e308, 1.4e308), 2.4);
+    assert_eq!(contact.payoff(1e308, 1.4e308), 0.);
+}
+
+#[test]
+fn absorbing_contact_excludes_one_sided_moves_in_a_small_component() {
+    // At 2, the call prices agree. X=2 has to stay at 2, so the two
+    // extra tail atoms can only be supplied by the middle row.
+    let grid = [0., 1., 2., 3.];
+    let payoff = [vec![0.; 4], vec![1., 0., 1., 2.], vec![0.; 4], vec![0.; 4]];
+    for a in [2_f64.powi(-7), 2_f64.powi(-27), 2_f64.powi(-52)] {
+        let e = a * f64::EPSILON;
+        let p = [a, 2. * a, a, 1. - 4. * a];
+        let q = [a + e, 2. * (a - e), a + e, p[3]];
+        let b = try_transport_bounds(&p, &q, &payoff, Some((&grid, &grid))).unwrap();
+        for opt in [b.lower, b.upper] {
+            assert_eq!(opt.value, 2. * e);
+            assert_eq!(opt.coupling[1], [e, q[1], e, 0.]);
+            assert_eq!(opt.coupling[2], [0., 0., a, 0.]);
+        }
+    }
+}
+
+#[test]
+fn entropy_converges_on_the_conditional_mean_of_a_rare_row() {
+    use ql_ad::{Dual2, try_entropy_martingale};
+    let c = Dual2::<1>::from_value;
+    let x = Dual2::variable(0.1, 0);
+    for mass in [1e-160, 1e-200, 1e-300] {
+        let tilt = (x - 0.5) * mass;
+        let law = try_entropy_martingale(
+            &[c(mass), c(1. - mass)],
+            &[c(0.5) - tilt, c(0.5) + tilt],
+            &[x, c(0.5)],
+            &[c(0.), c(1.)],
+            80,
+        )
+        .unwrap();
+        // A binary target has the unique conditional up probability x.
+        let up = law.coupling[0][1] / mass;
+        close(up.val, x.val);
+        close(up.d1[0], 1.);
+        close(up.d2[0][0], 0.);
+    }
+}
+
+#[test]
 fn entropy_resolves_crossing_price_and_sensitivity_near_contact() {
     use ql_ad::{Dual, try_entropy_martingale};
     let c = Dual::<1>::from_value;
@@ -239,13 +328,185 @@ fn finite_transport_with_signed_costs_zero_masses_and_different_scales() {
 }
 
 #[test]
+fn ordinary_bounds_keep_the_small_loss_and_its_dual_hedge() {
+    let p = [0.5; 2];
+    for (high, low) in [(1e300, 1e180), (1e308, 1e-300)] {
+        for i in [0, 1] {
+            let mut costs = [vec![high, 0.], vec![low, 0.]];
+            costs.swap(0, i);
+            let b = try_transport_bounds(&p, &p, &costs, None).unwrap();
+            for (bound, k, sign) in [(b.lower, 1 - i, 1.), (b.upper, i, -1.)] {
+                assert_eq!(bound.value, 0.5 * costs[k][0]);
+                assert_eq!(bound.coupling[k], [0.5, 0.]);
+                assert_eq!(bound.coupling[1 - k], [0., 0.5]);
+                for (i, row) in costs.iter().enumerate() {
+                    for (j, &cost) in row.iter().enumerate() {
+                        let hedge = bound.source_potentials[i] + bound.target_potentials[j];
+                        assert!(sign * (cost - hedge) >= 0.);
+                        if bound.coupling[i][j] > 0. {
+                            assert_eq!(hedge, cost);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rare_default_preserves_the_cheapest_path_in_either_orientation() {
+    let p = [1. / 3.; 3];
+    for pd in [1e-14, 1e-200] {
+        let q = [pd, 1. - pd];
+        for mut loss in [[1e30, 1e-90, 2e-90], [-1e30, -1e-90, -2e-90]] {
+            for _ in 0..3 {
+                let costs = loss.map(|v| vec![v, 0.]);
+                let transposed = [loss.to_vec(), vec![0.; 3]];
+                for b in [
+                    try_transport_bounds(&p, &q, &costs, None),
+                    try_transport_bounds(&q, &p, &transposed, None),
+                ] {
+                    let b = b.unwrap();
+                    let lo = loss.into_iter().fold(f64::INFINITY, f64::min);
+                    let hi = loss.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                    assert_eq!((b.lower.value, b.upper.value), (pd * lo, pd * hi));
+                }
+                loss.rotate_left(1);
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_path_masses_do_not_erase_a_rare_default() {
+    let p = [1. / 185.; 185];
+    let q = [1e-14, 1. - 1e-14];
+    let costs: Vec<_> = (1..=185).map(|i| vec![f64::from(i), 0.]).collect();
+    let b = try_transport_bounds(&p, &q, &costs, None).unwrap();
+    assert_eq!(b.lower.value, q[0]);
+    assert_eq!(b.upper.value, 185. * q[0]);
+}
+
+#[test]
+fn sub_tolerance_bucket_preserves_its_allocation_and_value() {
+    let p = [0.25, 0.25, 0.5];
+    let q = [1e-200, 0.25, 0.75];
+    let costs = [
+        vec![1e200, 4., 0.],
+        vec![2e200, 3., 0.],
+        vec![3e200, 2., 0.],
+    ];
+    let b = try_transport_bounds(&p, &q, &costs, None).unwrap();
+    // Both first choices fit. The small probability still accounts for
+    // one unit at the minimum and three units at the maximum.
+    assert_eq!(b.lower.coupling[0][0], q[0]);
+    assert_eq!(b.upper.coupling[2][0], q[0]);
+    close(b.lower.value, 1.5);
+    close(b.upper.value, 4.);
+}
+
+#[test]
+fn binary_transport_resolves_differences_in_cost_and_mass_before_rounding() {
+    let costs = [vec![1e30, 1.], vec![1e30, 2.]];
+    let b = try_transport_bounds(&[0.5; 2], &[0.5; 2], &costs, None).unwrap();
+    assert_eq!(b.lower.coupling[0], [0., 0.5]);
+    assert_eq!(b.upper.coupling[0], [0.5, 0.]);
+
+    // The cheap prefix exceeds half the law by less than one ulp.
+    let tail = 2_f64.powi(-80);
+    let bridge = 2_f64.powi(-27);
+    let p = [0.25, tail, 0.25, bridge - tail, 0.5 - bridge];
+    let costs = [0., 1., 2., 3., 4.].map(|v| vec![v, 0.]);
+    let b = try_transport_bounds(&p, &[0.5; 2], &costs, None).unwrap();
+    assert_eq!(b.lower.coupling[2][1], tail);
+    assert_eq!(b.upper.coupling[2][0], tail);
+}
+
+#[test]
+fn cancelling_fixed_legs_cannot_hide_a_choice_between_smaller_payoffs() {
+    let p = [0.25; 4];
+    for (cash, unit) in [(1e30, 1.), (1e300, 1e-300)] {
+        let row = [unit, 2. * unit, 3. * unit, 4. * unit];
+        let mut backwards = row;
+        backwards.reverse();
+        let costs = [[cash; 4], [-cash; 4], row, backwards];
+        for table in [
+            costs.map(Vec::from),
+            std::array::from_fn(|j| costs.map(|r| r[j]).to_vec()),
+        ] {
+            // Each fixed payment has weight 1/4. The two remaining rows
+            // can simultaneously take their first or their last choice.
+            let b = try_transport_bounds(&p, &p, &table, None).unwrap();
+            assert_eq!(b.lower.value, 0.5 * unit);
+            assert_eq!(b.upper.value, 2. * unit);
+        }
+    }
+}
+
+#[test]
+fn a_cycle_exchange_recovers_the_small_increment_between_large_signed_legs() {
+    // Both third marginals are one half, so the mass in cell (2,2)
+    // equals the total mass in the top-left 2x2 square. Large payments
+    // can at best cancel. Pair the first two rows with column 2 to earn
+    // the unit payoff on the full first row.
+    let p = [0.25, 0.25, 0.5];
+    let costs = [vec![1e30, 0., 1.], vec![0.; 3], vec![0., 0., -1e30]];
+    let b = try_transport_bounds(&p, &p, &costs, None).unwrap();
+    assert_eq!(b.lower.value, -5e29);
+    assert_eq!(b.upper.value, 0.25);
+    assert_eq!(b.upper.coupling[0][2], 0.25);
+
+    // Every cell is large. The first fixed cashflow differs by one tick
+    // in just one state, which can be assigned all or none of its row.
+    let h = 2_f64.powi(100);
+    let mut fixed = [vec![h; 4], vec![-h; 4], vec![h; 4], vec![-h; 4]];
+    fixed[0][0] = h.next_up();
+    let b = try_transport_bounds(&[0.25; 4], &[0.25; 4], &fixed, None).unwrap();
+    assert_eq!(b.lower.value, 0.);
+    assert_eq!(b.upper.value, 0.25 * (h.next_up() - h));
+}
+
+#[test]
+fn a_fixed_payment_preserves_ordinary_and_martingale_digital_bounds() {
+    let p = [0.5, 0.5, 0.];
+    let q = [0.375, 0.25, 0.375];
+    let x = [0.5, 1.5, 1.];
+    let y = [0., 1., 2.];
+    // At X = 1/2 the martingale row is (t, 3/4 - 2t, t - 1/4).
+    // The column masses then give 1/4 <= t <= 3/8.
+    for (martingale, lo) in [(true, 0.25), (false, 0.)] {
+        for cash in [1e11, -1e11, 1e14, -1e14] {
+            let mut table = [vec![cash; 3], vec![cash; 3], vec![cash; 3]];
+            table[0][0] += 1.;
+            table[2][2] = -1e19;
+            let b = try_transport_bounds(&p, &q, &table, martingale.then_some((&x, &y))).unwrap();
+            for (opt, expected, sign) in [(b.lower, lo, -1.), (b.upper, q[0], 1.)] {
+                close(opt.value - cash, expected);
+                close(opt.coupling[0][0], expected);
+                for (i, &s) in x.iter().enumerate() {
+                    for (j, &t) in y.iter().enumerate() {
+                        let hedge = opt.source_potentials[i]
+                            + opt.target_potentials[j]
+                            + opt.delta[i] * (t - s);
+                        assert!(sign * (hedge - table[i][j]) >= 0.);
+                        if opt.coupling[i][j] > 0. {
+                            assert_eq!(hedge, table[i][j]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn reject_invalid_masses_and_impossible_martingales() {
     let v = [vec![0.; 2], vec![1.; 2]];
     let q = [0.5; 2];
     let solve = |p: &[f64], x: &[f64]| try_transport_bounds(p, &q, &v, Some((x, &[1., 2.])));
     assert_eq!(solve(&q, &[0., 3.]), Err(TransportError::Infeasible));
     assert_eq!(solve(&q, &[1., 3.]), Err(TransportError::Infeasible));
-    for p in [[-0.1, 1.1], [f64::NAN, 0.], [0.2; 2]] {
+    for p in [[-0.1, 1.1], [f64::NAN, 0.], [0.2; 2], [f64::MAX; 2]] {
         assert!(solve(&p, &[1., 2.]).is_err());
     }
     assert!(solve(&q, &[1.]).is_err());
@@ -315,6 +576,50 @@ fn entropy_enforces_row_means_contacts_and_ift() {
 }
 
 #[test]
+fn nested_entropy_and_forward_hedges_obey_their_defining_equations() {
+    use ql_ad::{
+        Dual2, Jet1, MotSuperReplicationIftSpec, Real, try_entropy_martingale,
+        try_solve_mot_super_replication_bounds_and_ift,
+    };
+    type J = Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let a = J::variable(Dual2::variable(0.35, 0));
+    let law = try_entropy_martingale(
+        &[c(0.5); 2],
+        &[a, c(1.) - a * 2., a],
+        &[0.5, 1.5].map(c),
+        &[0., 1., 2.].map(c),
+        100,
+    )
+    .unwrap();
+    // Reflection and the conditional mean fix P(X=0.5,Y=2) = (a−1/4)/2.
+    let mass = law.coupling[0][2];
+    close(mass.val(), 0.05);
+    close(mass.dv.val, 0.5);
+    close(mass.dv.d2[0][0], 0.);
+
+    let h = J::variable(Dual2::variable(0.2, 0));
+    let market = try_solve_mot_super_replication_bounds_and_ift(&MotSuperReplicationIftSpec {
+        support_grid: vec![c(1.) - h, c(1.), c(1.) + h],
+        marginal_t1_probs: [0.2, 0.6, 0.2].map(c).to_vec(),
+        marginal_t2_probs: [0.25, 0.5, 0.25].map(c).to_vec(),
+        forward_start_strike: c(1.1),
+        entropic_regularization_eps: c(0.002),
+    })
+    .unwrap();
+    // All three cells in the middle row have positive weight. The hedge
+    // must replicate the piecewise-linear payoff on each of them.
+    for (j, sign) in [-1., 0., 1.].into_iter().enumerate() {
+        let hedge = market.dual_static_potentials_u[1]
+            + market.dual_static_potentials_v[j]
+            + market.martingale_delta_hedge_h[1] * h * sign;
+        close(hedge.val(), (sign * 0.2 - 0.1).max(0.));
+        close(hedge.dv.val, sign.max(0.));
+        close(hedge.dv.d2[0][0], 0.);
+    }
+}
+
+#[test]
 fn forward_start_checked_price_hedge_and_mixed_risk() {
     use ql_ad::{
         Dual2, MotSuperReplicationIftSpec, try_solve_mot_super_replication_bounds_and_ift,
@@ -351,6 +656,34 @@ fn forward_start_checked_price_hedge_and_mixed_risk() {
     }
     s.marginal_t1_probs = vec![c(0.2), c(0.5), c(0.3)];
     assert!(try_solve_mot_super_replication_bounds_and_ift(&s).is_err());
+}
+
+#[test]
+fn forward_start_keeps_the_one_tick_payoff_and_common_shift_risk() {
+    use ql_ad::{
+        Dual2, MotSuperReplicationIftSpec, try_solve_mot_super_replication_bounds_and_ift,
+    };
+    let c = Dual2::<1>::from_value;
+    let x = Dual2::variable(7., 0);
+    let tick = 2_f64.powi(-50);
+    let expected = c(0.5 * tick) / x;
+    let s = MotSuperReplicationIftSpec {
+        support_grid: vec![x - tick, x, x + tick],
+        marginal_t1_probs: vec![c(0.), c(1.), c(0.)],
+        marginal_t2_probs: vec![c(0.5), c(0.), c(0.5)],
+        forward_start_strike: c(1.),
+        entropic_regularization_eps: c(0.002),
+    };
+    let r = try_solve_mot_super_replication_bounds_and_ift(&s).unwrap();
+    for a in [
+        r.super_replication_upper_bound,
+        r.sub_replication_lower_bound,
+        r.entropic_mot_price,
+    ] {
+        close(a.val / expected.val, 1.);
+        close(a.d1[0] / expected.d1[0], 1.);
+        close(a.d2[0][0] / expected.d2[0][0], 1.);
+    }
 }
 
 #[test]

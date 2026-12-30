@@ -1,5 +1,7 @@
-use crate::analytics::common::all_finite;
-use crate::analytics::{CbAnalyticsContext, evaluate_cb_unified_contract_analytics_bridge};
+use crate::analytics::CbAnalyticsContext;
+use crate::analytics::common::{all_finite, cash_products, validated_bridge};
+use crate::state::whole_share_entitlement;
+use ql_ad::{Real, ScaledJetCoeff as Wide};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -31,17 +33,7 @@ pub struct CbBlockTradeDiscountBridgeArbReport {
 pub fn evaluate_cb_block_trade_discount_bridge_arbitrage(
     spec: &CbBlockTradeDiscountBridgeArbSpec,
 ) -> Result<CbBlockTradeDiscountBridgeArbReport, crate::errors::CcbError> {
-    let valid = spec.secondary_market_close_price_yuan.is_finite()
-        && spec.block_trade_negotiated_discount_rate.is_finite()
-        && spec.block_notional_par_million_yuan.is_finite()
-        && spec
-            .average_daily_secondary_turnover_million_yuan
-            .is_finite()
-        && spec.overnight_funding_rate_annualized.is_finite()
-        && spec.round_trip_fee_and_tax_bps.is_finite()
-        && spec.market_impact_bps_per_ten_pct_adv.is_finite()
-        && spec.overnight_unhedged_gap_std_bps.is_finite()
-        && (70.0..=400.0).contains(&spec.secondary_market_close_price_yuan)
+    let valid = (70.0..=400.0).contains(&spec.secondary_market_close_price_yuan)
         && (0.002..=0.15).contains(&spec.block_trade_negotiated_discount_rate)
         && spec.block_notional_par_million_yuan >= 1.0
         && spec.block_notional_par_million_yuan <= 5_000.0
@@ -127,7 +119,7 @@ impl CbFractionalShareConversionRoundingArbSpec {
         single_lot_par_yuan: f64,
         max_lot_search_multiple: usize,
     ) -> Result<Self, crate::errors::CcbError> {
-        let _bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        validated_bridge(ctx)?;
         let conversion_price_yuan = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date)
@@ -161,14 +153,7 @@ pub struct CbFractionalShareConversionRoundingArbReport {
 pub fn evaluate_cb_fractional_share_conversion_rounding_arbitrage(
     spec: &CbFractionalShareConversionRoundingArbSpec,
 ) -> Result<CbFractionalShareConversionRoundingArbReport, crate::errors::CcbError> {
-    let valid = [
-        spec.stock_price_yuan,
-        spec.conversion_price_yuan,
-        spec.single_lot_par_yuan,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (2.0..=1_000.0).contains(&spec.stock_price_yuan)
+    let valid = (2.0..=1_000.0).contains(&spec.stock_price_yuan)
         && (1.0..=500.0).contains(&spec.conversion_price_yuan)
         && spec.stock_price_yuan > spec.conversion_price_yuan
         && (100.0..=10_000.0).contains(&spec.single_lot_par_yuan)
@@ -179,40 +164,40 @@ pub fn evaluate_cb_fractional_share_conversion_rounding_arbitrage(
         ));
     }
 
+    let entitlement = |lots: usize| {
+        whole_share_entitlement(
+            lots as f64,
+            spec.single_lot_par_yuan,
+            spec.conversion_price_yuan,
+        )
+        .ok_or_else(|| {
+            crate::errors::CcbError::InvalidMarketData(
+                "CB fractional share entitlement overflow".into(),
+            )
+        })
+    };
     let single_lot_exact_shares = spec.single_lot_par_yuan / spec.conversion_price_yuan;
-    let single_lot_integer_shares_credited = (single_lot_exact_shares + 1e-12).floor();
+    let (whole, single_lot_cash_refund_yuan) = entitlement(1)?;
+    let single_lot_integer_shares_credited = whole as f64;
     let single_lot_fractional_share_remainder =
-        (single_lot_exact_shares - single_lot_integer_shares_credited).max(0.0);
-    let single_lot_cash_refund_yuan =
-        single_lot_fractional_share_remainder * spec.conversion_price_yuan;
+        single_lot_cash_refund_yuan / spec.conversion_price_yuan;
     let single_lot_effective_conversion_value_yuan =
         single_lot_integer_shares_credited * spec.stock_price_yuan + single_lot_cash_refund_yuan;
-    let single_lot_fractional_leakage_yuan = single_lot_fractional_share_remainder
-        * (spec.stock_price_yuan - spec.conversion_price_yuan);
+    let premium = spec.stock_price_yuan - spec.conversion_price_yuan;
+    let single_lot_fractional_leakage_yuan = single_lot_fractional_share_remainder * premium;
 
-    let mut min_per_lot_fractional_leakage_yuan = f64::INFINITY;
-    for k in 1..=spec.max_lot_search_multiple {
-        let exact_k = (k as f64) * single_lot_exact_shares;
-        let integer_shares_k = (exact_k + 1e-12).floor();
-        let fractional_residual_shares_k = (exact_k - integer_shares_k).max(0.0);
-        let per_lot_leakage_k = (fractional_residual_shares_k
-            * (spec.stock_price_yuan - spec.conversion_price_yuan))
-            / (k as f64);
-        if per_lot_leakage_k < min_per_lot_fractional_leakage_yuan {
-            min_per_lot_fractional_leakage_yuan = per_lot_leakage_k;
+    // With positive premium, minimizing remainder per lot is equivalent
+    // to maximizing whole shares per lot. Strict comparison keeps the first tie.
+    let mut best = (1, whole, single_lot_cash_refund_yuan);
+    for lots in 2..=spec.max_lot_search_multiple {
+        let (shares, refund) = entitlement(lots)?;
+        if shares * best.0 as u64 > best.1 * lots as u64 {
+            best = (lots, shares, refund);
         }
     }
-    let optimal_lot_multiple_minimizing_per_lot_leakage = (1..=spec.max_lot_search_multiple)
-        .find(|k| {
-            let exact_k = (*k as f64) * single_lot_exact_shares;
-            let integer_shares_k = (exact_k + 1e-12).floor();
-            let fractional_residual_shares_k = (exact_k - integer_shares_k).max(0.0);
-            let per_lot_leakage_k = (fractional_residual_shares_k
-                * (spec.stock_price_yuan - spec.conversion_price_yuan))
-                / (*k as f64);
-            per_lot_leakage_k <= min_per_lot_fractional_leakage_yuan + 1e-12
-        })
-        .unwrap_or(1);
+    let optimal_lot_multiple_minimizing_per_lot_leakage = best.0;
+    let min_per_lot_fractional_leakage_yuan =
+        best.2 / spec.conversion_price_yuan * premium / best.0 as f64;
     let report = CbFractionalShareConversionRoundingArbReport {
         single_lot_exact_shares,
         single_lot_integer_shares_credited,
@@ -268,17 +253,7 @@ pub struct CbCallRedemptionTradingHaltWindowReport {
 pub fn evaluate_cb_call_redemption_r3_trading_halt_and_conversion_freeze(
     spec: &CbCallRedemptionTradingHaltWindowSpec,
 ) -> Result<CbCallRedemptionTradingHaltWindowReport, crate::errors::CcbError> {
-    let finite_fields = [
-        spec.current_stock_price_yuan,
-        spec.conversion_price_yuan,
-        spec.current_cb_price_yuan,
-        spec.call_redemption_clean_price_yuan,
-        spec.accrued_interest_per_note_yuan,
-        spec.daily_stock_volatility,
-        spec.unconverted_retail_dormant_ratio,
-    ];
-    let valid = all_finite(&finite_fields)
-        && (2.0..=500.0).contains(&spec.current_stock_price_yuan)
+    let valid = (2.0..=500.0).contains(&spec.current_stock_price_yuan)
         && (1.0..=500.0).contains(&spec.conversion_price_yuan)
         && (100.0..=400.0).contains(&spec.current_cb_price_yuan)
         && (100.0..=103.0).contains(&spec.call_redemption_clean_price_yuan)
@@ -371,8 +346,7 @@ impl CbGammaScalpingHedgeBasisSpec {
         stock_to_index_beta: f64,
         stock_index_r_squared: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             cb_dirty_price_per_100: bridge.effective_dirty_price_per_100,
             parity_per_100: bridge.parity_per_100,
@@ -411,6 +385,7 @@ pub struct CbGammaScalpingHedgeBasisReport {
     pub expected_annual_net_gamma_pnl_direct_short_per_100: f64,
     pub expected_annual_net_gamma_pnl_futures_per_100: f64,
     pub unhedged_idiosyncratic_annual_vol_per_100: f64,
+    /// Net futures PnL divided by residual volatility. Zero at exact replication.
     pub information_ratio_futures_vs_idiosyncratic_risk: f64,
     pub optimal_hedge_channel_is_direct_short: bool,
 }
@@ -468,46 +443,41 @@ pub fn evaluate_cb_gamma_scalping_hedge_basis(
     spec: &CbGammaScalpingHedgeBasisSpec,
 ) -> Result<CbGammaScalpingHedgeBasisReport, crate::errors::CcbError> {
     validate_cb_gamma_scalping_hedge_basis_spec(spec)?;
-    let equity_hedge_notional_per_100 = spec.parity_delta * spec.parity_per_100;
-    let annual_direct_short_hedge_cost_per_100 = equity_hedge_notional_per_100
-        * (spec.single_stock_borrow_fee_rate + spec.short_margin_opportunity_cost_rate);
-    let annual_futures_cross_hedge_cost_per_100 = spec.stock_to_index_beta
-        * equity_hedge_notional_per_100
-        * spec.index_futures_annualized_discount_rate.max(0.0);
+    let exposure = Wide::from_f64(spec.parity_delta) * spec.parity_per_100;
+    let fee = spec.single_stock_borrow_fee_rate;
+    let margin = spec.short_margin_opportunity_cost_rate;
+    let beta = spec.stock_to_index_beta;
+    let discount = spec.index_futures_annualized_discount_rate.max(0.);
+    let direct = exposure * cash_products([[fee], [margin]]);
+    let futures = exposure * beta * discount;
+    let implied = Wide::from_f64(spec.cb_implied_volatility);
+    let realized = Wide::from_f64(spec.expected_realized_stock_volatility);
     let gamma = spec.parity_dollar_gamma_per_100;
-    let cb_implied_variance = spec.cb_implied_volatility * spec.cb_implied_volatility;
-    let realized_variance =
-        spec.expected_realized_stock_volatility * spec.expected_realized_stock_volatility;
-    let breakeven_realized_vol_direct_short =
-        (cb_implied_variance + 2.0 * annual_direct_short_hedge_cost_per_100 / gamma).sqrt();
-    let breakeven_realized_vol_futures_cross_hedge =
-        (cb_implied_variance + 2.0 * annual_futures_cross_hedge_cost_per_100 / gamma).sqrt();
-    let gross_gamma_pnl = 0.5 * gamma * (realized_variance - cb_implied_variance);
-    let expected_annual_net_gamma_pnl_direct_short_per_100 =
-        gross_gamma_pnl - annual_direct_short_hedge_cost_per_100;
-    let expected_annual_net_gamma_pnl_futures_per_100 =
-        gross_gamma_pnl - annual_futures_cross_hedge_cost_per_100;
-    let unhedged_idiosyncratic_annual_vol_per_100 = equity_hedge_notional_per_100
-        * spec.expected_realized_stock_volatility
-        * (1.0 - spec.stock_index_r_squared).max(0.0).sqrt();
-    let information_ratio_futures_vs_idiosyncratic_risk =
-        if unhedged_idiosyncratic_annual_vol_per_100 > 1e-12 {
-            expected_annual_net_gamma_pnl_futures_per_100
-                / unhedged_idiosyncratic_annual_vol_per_100
-        } else {
-            0.0
-        };
+    // The volatility can fit in f64 even when its square cannot.
+    let breakeven = |cost: Wide| {
+        ql_math::scaled_math::scaled_sqrt(implied * implied + cost * 2. / gamma).to_f64()
+    };
+    let gross = (realized - implied) * (realized + implied) * gamma * 0.5;
+    let residual = exposure * realized * (1. - spec.stock_index_r_squared).sqrt();
+    let information_ratio_futures_vs_idiosyncratic_risk = if residual.is_zero() {
+        0.
+    } else {
+        ((gross - futures) / residual).to_f64()
+    };
     let report = CbGammaScalpingHedgeBasisReport {
-        annual_direct_short_hedge_cost_per_100,
-        annual_futures_cross_hedge_cost_per_100,
-        breakeven_realized_vol_direct_short,
-        breakeven_realized_vol_futures_cross_hedge,
-        expected_annual_net_gamma_pnl_direct_short_per_100,
-        expected_annual_net_gamma_pnl_futures_per_100,
-        unhedged_idiosyncratic_annual_vol_per_100,
+        annual_direct_short_hedge_cost_per_100: direct.to_f64(),
+        annual_futures_cross_hedge_cost_per_100: futures.to_f64(),
+        breakeven_realized_vol_direct_short: breakeven(direct),
+        breakeven_realized_vol_futures_cross_hedge: breakeven(futures),
+        expected_annual_net_gamma_pnl_direct_short_per_100: (gross - direct).to_f64(),
+        expected_annual_net_gamma_pnl_futures_per_100: (gross - futures).to_f64(),
+        unhedged_idiosyncratic_annual_vol_per_100: residual.to_f64(),
         information_ratio_futures_vs_idiosyncratic_risk,
-        optimal_hedge_channel_is_direct_short: expected_annual_net_gamma_pnl_direct_short_per_100
-            >= expected_annual_net_gamma_pnl_futures_per_100,
+        optimal_hedge_channel_is_direct_short: cash_products([
+            [fee, 1.],
+            [margin, 1.],
+            [-beta, discount],
+        ]) <= 0.,
     };
     let outputs = [
         report.annual_direct_short_hedge_cost_per_100,
@@ -557,8 +527,7 @@ impl CbPriceCageAndSuitabilitySpec {
         baseline_unrestricted_turnover_rate: f64,
         threshold_decay_sensitivity: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let candidate = Self {
             reference_price: bridge.effective_clean_price_per_100.max(1.0),
             previous_close_price: bridge.effective_clean_price_per_100.max(1.0),
@@ -590,14 +559,18 @@ pub struct CbPriceCageAndSuitabilityReport {
     pub triggers_thirty_pct_suspension: bool,
     pub suitability_participation_factor: f64,
     pub adjusted_expected_turnover_rate: f64,
+    /// Number of fixed half-width increments to the daily-clipped target,
+    /// including the initial order. A target at the first edge needs one.
     pub required_cage_slices_to_reach_target: usize,
 }
 
-/// Evaluate the continuous-auction price cage, daily limits and suitability attenuation.
+/// Configurable scenario using a continuous reference and the supplied
+/// tick floor, width and participation model. For the venue-specific
+/// listing-day order test, see [`crate::evaluate_chinese_cb_trading_microstructure`].
 pub fn evaluate_cb_price_cage_and_suitability_microstructure(
     spec: &CbPriceCageAndSuitabilitySpec,
 ) -> Result<CbPriceCageAndSuitabilityReport, crate::errors::CcbError> {
-    let finite = [
+    let finite = all_finite(&[
         spec.reference_price,
         spec.previous_close_price,
         spec.tick_size,
@@ -606,9 +579,7 @@ pub fn evaluate_cb_price_cage_and_suitability_microstructure(
         spec.board_asset_threshold_wan,
         spec.baseline_unrestricted_turnover_rate,
         spec.threshold_decay_sensitivity,
-    ]
-    .iter()
-    .all(|value| value.is_finite());
+    ]);
     if !finite
         || spec.reference_price <= 0.0
         || spec.previous_close_price <= 0.0
@@ -626,25 +597,25 @@ pub fn evaluate_cb_price_cage_and_suitability_microstructure(
             "invalid Chinese convertible-bond price-cage and suitability input".into(),
         ));
     }
-    let cage_half_width =
-        (spec.reference_price * spec.cage_pct).max(spec.cage_min_ticks as f64 * spec.tick_size);
-    let daily_lower_limit_price = if spec.is_listing_day {
-        spec.previous_close_price * 0.57
+    let band = |factor: f64| cash_products([[spec.previous_close_price, factor]]);
+    let (daily_lower_limit_price, daily_upper_limit_price) = if spec.is_listing_day {
+        (band(0.567), band(1.573))
     } else {
-        spec.previous_close_price * 0.80
-    };
-    let daily_upper_limit_price = if spec.is_listing_day {
-        spec.previous_close_price * 1.573
-    } else {
-        spec.previous_close_price * 1.20
+        (band(0.8), band(1.2))
     };
     let effective_ref = spec
         .reference_price
         .clamp(daily_lower_limit_price, daily_upper_limit_price);
-    let cage_lower_price = (effective_ref - cage_half_width).max(daily_lower_limit_price);
-    let cage_upper_price = (effective_ref + cage_half_width).min(daily_upper_limit_price);
-    let is_order_within_price_cage = spec.target_order_price >= cage_lower_price - 1e-12
-        && spec.target_order_price <= cage_upper_price + 1e-12;
+    let cage_half_width = cash_products([[effective_ref, spec.cage_pct]]).max(cash_products([[
+        spec.cage_min_ticks as f64,
+        spec.tick_size,
+    ]]));
+    let cage_lower_price =
+        cash_products([[effective_ref], [-cage_half_width]]).max(daily_lower_limit_price);
+    let cage_upper_price =
+        cash_products([[effective_ref], [cage_half_width]]).min(daily_upper_limit_price);
+    let is_order_within_price_cage =
+        (cage_lower_price..=cage_upper_price).contains(&spec.target_order_price);
     let cumulative_return_from_prev_close =
         (spec.reference_price - spec.previous_close_price) / spec.previous_close_price;
     let triggers_twenty_pct_suspension =
@@ -654,12 +625,13 @@ pub fn evaluate_cb_price_cage_and_suitability_microstructure(
     let clamped_target = spec
         .target_order_price
         .clamp(daily_lower_limit_price, daily_upper_limit_price);
-    let price_distance = (clamped_target - spec.reference_price).abs();
-    let required_cage_slices_to_reach_target = if price_distance <= 1e-12 {
-        1
-    } else {
-        (price_distance / cage_half_width).ceil().max(1.0) as usize
-    };
+    // Check the remainder against the quoted endpoints before taking the
+    // ceiling. A binary subtraction can add a slice at an exact boundary.
+    let upper = clamped_target.max(effective_ref);
+    let lower = clamped_target.min(effective_ref);
+    let whole = ((upper - lower) / cage_half_width) as usize;
+    let more = cash_products([[upper, 1.], [-lower, 1.], [-cage_half_width, whole as f64]]) > 0.;
+    let required_cage_slices_to_reach_target = whole.saturating_add(usize::from(more)).max(1);
     let suitability_participation_factor = (-spec.threshold_decay_sensitivity
         * (spec.board_asset_threshold_wan / 10.0))
         .exp()
@@ -680,7 +652,7 @@ pub fn evaluate_cb_price_cage_and_suitability_microstructure(
         adjusted_expected_turnover_rate,
         required_cage_slices_to_reach_target,
     };
-    if [
+    if !all_finite(&[
         report.cage_half_width,
         report.cage_lower_price,
         report.cage_upper_price,
@@ -689,10 +661,7 @@ pub fn evaluate_cb_price_cage_and_suitability_microstructure(
         report.cumulative_return_from_prev_close,
         report.suitability_participation_factor,
         report.adjusted_expected_turnover_rate,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidInput(
             "Chinese convertible-bond price-cage and suitability result is non-finite".into(),
         ));
@@ -730,8 +699,7 @@ impl CbSzseSseBlockTradeAndOvernightVwapArbSpec {
         next_day_twap_impact_coeff_bps: f64,
         round_trip_exchange_and_broker_fee_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let annual_vol = ctx
             .market
             .equity_surface
@@ -783,7 +751,7 @@ pub struct CbSzseSseBlockTradeAndOvernightVwapArbReport {
 }
 
 fn cb_szse_sse_block_trade_inputs_valid(spec: &CbSzseSseBlockTradeAndOvernightVwapArbSpec) -> bool {
-    [
+    all_finite(&[
         spec.previous_close_dirty_price_per_100,
         spec.closing_continuous_dirty_price_per_100,
         spec.negotiated_block_discount_rate,
@@ -793,10 +761,7 @@ fn cb_szse_sse_block_trade_inputs_valid(spec: &CbSzseSseBlockTradeAndOvernightVw
         spec.cb_average_daily_turnover_million_yuan,
         spec.next_day_twap_impact_coeff_bps,
         spec.round_trip_exchange_and_broker_fee_bps,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-        && (100..=5_000_000).contains(&spec.block_trade_lots)
+    ]) && (100..=5_000_000).contains(&spec.block_trade_lots)
         && (50.0..=500.0).contains(&spec.previous_close_dirty_price_per_100)
         && (50.0..=500.0).contains(&spec.closing_continuous_dirty_price_per_100)
         && (0.0..=0.25).contains(&spec.negotiated_block_discount_rate)
@@ -867,7 +832,7 @@ pub fn evaluate_cb_szse_sse_block_trade_and_overnight_vwap_arb(
         risk_adjusted_net_block_arb_pnl_yuan,
         is_executable_profitable_block_arb,
     };
-    if [
+    if !all_finite(&[
         report.block_par_notional_yuan,
         report.negotiated_block_execution_price_per_100,
         report.block_transaction_notional_yuan,
@@ -876,10 +841,7 @@ pub fn evaluate_cb_szse_sse_block_trade_and_overnight_vwap_arb(
         report.next_day_twap_market_impact_cost_yuan,
         report.total_fee_and_execution_friction_yuan,
         report.risk_adjusted_net_block_arb_pnl_yuan,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "CB SSE/SZSE block trade and overnight VWAP arb result is non-finite".into(),
         ));
@@ -921,7 +883,7 @@ impl CbSecuritiesFirmMarketMakerInventorySpreadAndQuoteObligationSpec {
         adverse_selection_informed_flow_cost_bps: f64,
         exchange_handling_fee_rebate_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let cb_mid_price_per_100 = bridge.effective_dirty_price_per_100.clamp(70.0, 300.0);
         Ok(Self {
             cb_mid_price_per_100,
@@ -1012,7 +974,7 @@ pub fn evaluate_cb_securities_firm_market_maker_inventory_spread_and_quote_oblig
         (spec.cb_mid_price_per_100 * (1.0 + reservation_mid_price_skew_bps * 1e-4)).max(1.0);
     let liquidity_component_bps = 10_000.0
         * (2.0 / spec.inventory_risk_aversion_gamma)
-        * (1.0 + spec.inventory_risk_aversion_gamma / spec.order_arrival_intensity_kappa).ln();
+        * (spec.inventory_risk_aversion_gamma / spec.order_arrival_intensity_kappa).ln_1p();
     let unconstrained_optimal_spread_bps =
         10_000.0 * spec.inventory_risk_aversion_gamma * daily_var
             + liquidity_component_bps
@@ -1048,7 +1010,10 @@ pub fn evaluate_cb_securities_firm_market_maker_inventory_spread_and_quote_oblig
         - daily_inventory_and_adverse_selection_cost_yuan;
     let triggers_spread_cap_binding_or_exemption_request = unconstrained_optimal_spread_bps
         > spec.exchange_max_allowed_bid_ask_spread_bps
-        || inventory_utilization_ratio.abs() >= 0.90;
+        || cash_products([
+            [spec.net_inventory_par_million_yuan.abs(), 1.],
+            [-spec.max_inventory_limit_par_million_yuan, 0.90],
+        ]) >= 0.;
     let report = CbSecuritiesFirmMarketMakerInventorySpreadAndQuoteObligationReport {
         inventory_utilization_ratio,
         reservation_mid_price_skew_bps,
@@ -1063,7 +1028,7 @@ pub fn evaluate_cb_securities_firm_market_maker_inventory_spread_and_quote_oblig
         qualifies_for_exchange_fee_rebate_tier,
         triggers_spread_cap_binding_or_exemption_request,
     };
-    if [
+    if !all_finite(&[
         report.inventory_utilization_ratio,
         report.reservation_mid_price_skew_bps,
         report.reservation_mid_price_per_100,
@@ -1074,10 +1039,7 @@ pub fn evaluate_cb_securities_firm_market_maker_inventory_spread_and_quote_oblig
         report.daily_gross_spread_and_rebate_revenue_yuan,
         report.daily_inventory_and_adverse_selection_cost_yuan,
         report.expected_daily_net_market_making_pnl_yuan,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(crate::errors::CcbError::InvalidMarketData(
             "CB market-maker inventory and quote obligation result is non-finite".into(),
         ));
@@ -1137,7 +1099,7 @@ pub fn evaluate_cb_securities_firm_market_maker_bilateral_quote_inventory_and_sp
                 .into(),
         )
     };
-    if [
+    if !all_finite(&[
         spec.cb_mid_price_100,
         spec.cb_effective_delta,
         spec.underlying_stock_daily_volatility,
@@ -1152,10 +1114,7 @@ pub fn evaluate_cb_securities_firm_market_maker_bilateral_quote_inventory_and_sp
         spec.toxic_informed_flow_share,
         spec.adverse_selection_loss_per_toxic_100,
         spec.exchange_fee_rebate_bps,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || spec.cb_mid_price_100 <= 0.0
+    ]) || spec.cb_mid_price_100 <= 0.0
         || !(0.0..=1.0).contains(&spec.cb_effective_delta)
         || spec.underlying_stock_daily_volatility <= 0.0
         || spec.max_inventory_limit_lots <= 0.0
@@ -1174,14 +1133,15 @@ pub fn evaluate_cb_securities_firm_market_maker_bilateral_quote_inventory_and_sp
         return Err(invalid());
     }
 
-    let daily_cb_price_variance_100 =
-        (spec.cb_mid_price_100 * spec.cb_effective_delta * spec.underlying_stock_daily_volatility)
-            .powi(2);
-    let normalized_inventory_utilization_ratio =
-        spec.current_inventory_lots / spec.max_inventory_limit_lots;
-    let inventory_reservation_price_skew_100 = -normalized_inventory_utilization_ratio
-        * spec.inventory_risk_aversion_gamma
-        * daily_cb_price_variance_100;
+    let move_size = Wide::from_f64(spec.cb_mid_price_100)
+        * spec.cb_effective_delta
+        * spec.underlying_stock_daily_volatility;
+    let variance = move_size * move_size;
+    let utilization = Wide::from_f64(spec.current_inventory_lots) / spec.max_inventory_limit_lots;
+    let daily_cb_price_variance_100 = variance.to_f64();
+    let normalized_inventory_utilization_ratio = utilization.to_f64();
+    let inventory_reservation_price_skew_100 =
+        (-utilization * spec.inventory_risk_aversion_gamma * variance).to_f64();
     let reservation_mid_price_100 = spec.cb_mid_price_100 + inventory_reservation_price_skew_100;
     let effective_quoted_spread_100 = spec
         .unconstrained_optimal_spread_100
@@ -1192,24 +1152,23 @@ pub fn evaluate_cb_securities_firm_market_maker_bilateral_quote_inventory_and_sp
     let quoted_ask_price_100 = reservation_mid_price_100 + 0.5 * effective_quoted_spread_100;
     let meets_exchange_presence_obligation =
         spec.actual_presence_time_ratio >= spec.required_min_presence_time_ratio;
-    let gross_spread_capture_thousand_cny = spec.daily_matched_turnover_million_cny
-        * 1000.0
-        * (0.5 * effective_quoted_spread_100 / spec.cb_mid_price_100)
-        * (1.0 - spec.toxic_informed_flow_share);
-    let toxic_flow_adverse_selection_cost_thousand_cny = spec.daily_matched_turnover_million_cny
-        * 1000.0
-        * spec.toxic_informed_flow_share
-        * ((spec.adverse_selection_loss_per_toxic_100 - 0.5 * effective_quoted_spread_100)
-            .max(0.0)
-            / spec.cb_mid_price_100);
-    let earned_exchange_fee_rebate_thousand_cny = if meets_exchange_presence_obligation {
-        spec.daily_matched_turnover_million_cny * 1000.0 * (spec.exchange_fee_rebate_bps * 1e-4)
+    // Per-100 spread and adverse selection use traded units. Rebates
+    // use traded cash. Apply the million-to-thousand conversion only once.
+    let cash = Wide::from_f64(spec.daily_matched_turnover_million_cny) * 1000.;
+    let units = cash / spec.cb_mid_price_100;
+    let half = Wide::from_f64(effective_quoted_spread_100) * 0.5;
+    let capture = units * half * (1. - spec.toxic_informed_flow_share);
+    let markout = Wide::from_f64(spec.adverse_selection_loss_per_toxic_100) - half;
+    let loss = if markout.hi > 0. {
+        units * spec.toxic_informed_flow_share * markout
     } else {
-        0.0
+        Wide::ZERO
     };
-    let net_daily_market_making_pnl_thousand_cny = gross_spread_capture_thousand_cny
-        - toxic_flow_adverse_selection_cost_thousand_cny
-        + earned_exchange_fee_rebate_thousand_cny;
+    let rebate = if meets_exchange_presence_obligation {
+        cash * spec.exchange_fee_rebate_bps / 10000.
+    } else {
+        Wide::ZERO
+    };
     let report = CbSecuritiesFirmMarketMakerBilateralQuoteInventoryAndSpreadObligationReport {
         daily_cb_price_variance_100,
         normalized_inventory_utilization_ratio,
@@ -1220,12 +1179,12 @@ pub fn evaluate_cb_securities_firm_market_maker_bilateral_quote_inventory_and_sp
         quoted_bid_price_100,
         quoted_ask_price_100,
         meets_exchange_presence_obligation,
-        gross_spread_capture_thousand_cny,
-        toxic_flow_adverse_selection_cost_thousand_cny,
-        earned_exchange_fee_rebate_thousand_cny,
-        net_daily_market_making_pnl_thousand_cny,
+        gross_spread_capture_thousand_cny: capture.to_f64(),
+        toxic_flow_adverse_selection_cost_thousand_cny: loss.to_f64(),
+        earned_exchange_fee_rebate_thousand_cny: rebate.to_f64(),
+        net_daily_market_making_pnl_thousand_cny: (capture - loss + rebate).to_f64(),
     };
-    if [
+    if !all_finite(&[
         report.daily_cb_price_variance_100,
         report.normalized_inventory_utilization_ratio,
         report.inventory_reservation_price_skew_100,
@@ -1238,10 +1197,7 @@ pub fn evaluate_cb_securities_firm_market_maker_bilateral_quote_inventory_and_sp
         report.toxic_flow_adverse_selection_cost_thousand_cny,
         report.earned_exchange_fee_rebate_thousand_cny,
         report.net_daily_market_making_pnl_thousand_cny,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
@@ -1274,6 +1230,9 @@ pub struct CbBrokerageQuantitativeDmaCoLocationLatencyAndPriceCageRejectRateRepo
     pub expected_net_t0_alpha_per_100: f64,
 }
 
+/// Reduced-form DMA scenario with a 2% / 0.10 price offset, logistic
+/// rejection noise and independent exponential queue survival. These are
+/// scenario assumptions, separate from the dated exchange order rules.
 pub fn evaluate_cb_brokerage_quantitative_dma_co_location_latency_and_price_cage_reject_rate(
     spec: &CbBrokerageQuantitativeDmaCoLocationLatencyAndPriceCageRejectRateSpec,
 ) -> Result<
@@ -1285,7 +1244,7 @@ pub fn evaluate_cb_brokerage_quantitative_dma_co_location_latency_and_price_cage
             "DMA latency and price-cage execution inputs or results are invalid".into(),
         )
     };
-    if [
+    if !all_finite(&[
         spec.cb_reference_price_100,
         spec.target_breakout_move_100,
         spec.breakout_price_velocity_100_per_sec,
@@ -1294,10 +1253,7 @@ pub fn evaluate_cb_brokerage_quantitative_dma_co_location_latency_and_price_cage
         spec.queue_decay_half_life_ms,
         spec.price_dispersion_noise_std_100,
         spec.round_trip_commission_and_slippage_100,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || spec.cb_reference_price_100 <= 0.0
+    ]) || spec.cb_reference_price_100 <= 0.0
         || spec.target_breakout_move_100 <= 0.0
         || spec.breakout_price_velocity_100_per_sec <= 0.0
         || !(0.0..=5_000.0).contains(&spec.dma_tick_to_trade_latency_ms)
@@ -1310,26 +1266,40 @@ pub fn evaluate_cb_brokerage_quantitative_dma_co_location_latency_and_price_cage
         return Err(invalid());
     }
 
-    let exchange_price_cage_max_offset_100 = (0.02 * spec.cb_reference_price_100).max(0.10);
+    let exchange_price_cage_max_offset_100 =
+        cash_products([[spec.cb_reference_price_100, 0.02]]).max(0.10);
     let exchange_price_cage_upper_limit_100 =
         spec.cb_reference_price_100 + exchange_price_cage_max_offset_100;
-    let latency_price_drift_100 =
-        spec.breakout_price_velocity_100_per_sec * (spec.dma_tick_to_trade_latency_ms / 1000.0);
+    let latency_price_drift_100 = cash_products([[
+        spec.breakout_price_velocity_100_per_sec,
+        spec.dma_tick_to_trade_latency_ms,
+        0.001,
+    ]]);
     let effective_arrival_price_100 = spec.cb_reference_price_100 + latency_price_drift_100;
-    let price_cage_headroom_at_arrival_100 = exchange_price_cage_max_offset_100
-        - (spec.order_submission_price_offset_100 - latency_price_drift_100);
-    let price_cage_order_rejection_probability = 1.0
-        / (1.0 + (price_cage_headroom_at_arrival_100 / spec.price_dispersion_noise_std_100).exp());
-    let fifo_queue_fill_probability = (-core::f64::consts::LN_2
-        * (spec.dma_tick_to_trade_latency_ms / spec.queue_decay_half_life_ms))
-        .exp();
-    let effective_execution_probability =
-        (1.0 - price_cage_order_rejection_probability) * fifo_queue_fill_probability;
+    let price_cage_headroom_at_arrival_100 = cash_products([
+        [exchange_price_cage_max_offset_100],
+        [-spec.order_submission_price_offset_100],
+        [latency_price_drift_100],
+    ]);
+    let z = price_cage_headroom_at_arrival_100 / spec.price_dispersion_noise_std_100;
+    let small = (-z.abs()).exp();
+    let rejection = if z >= 0. { small } else { 1. };
+    let price_cage_order_rejection_probability = rejection / (1. + small);
+    let log_fill = -core::f64::consts::LN_2
+        * (spec.dma_tick_to_trade_latency_ms / spec.queue_decay_half_life_ms);
+    let fifo_queue_fill_probability = log_fill.exp();
+    // Log acceptance is min(z, 0) - log(1 + exp(-|z|)). Carry the tail
+    // through the payoff even if execution alone underflows.
+    let execution = Wide::from_log_product(1. / (1. + small), log_fill + z.min(0.));
+    let effective_execution_probability = execution.to_f64();
     let uncaptured_move_due_to_latency_100 =
         spec.target_breakout_move_100.min(latency_price_drift_100);
-    let remaining_move = (spec.target_breakout_move_100 - latency_price_drift_100).max(0.0);
-    let expected_net_t0_alpha_per_100 = effective_execution_probability
-        * (remaining_move - spec.round_trip_commission_and_slippage_100);
+    let net_move = cash_products([
+        [spec.target_breakout_move_100],
+        [-uncaptured_move_due_to_latency_100],
+        [-spec.round_trip_commission_and_slippage_100],
+    ]);
+    let expected_net_t0_alpha_per_100 = (execution * net_move).to_f64();
     let report = CbBrokerageQuantitativeDmaCoLocationLatencyAndPriceCageRejectRateReport {
         exchange_price_cage_max_offset_100,
         exchange_price_cage_upper_limit_100,
@@ -1342,7 +1312,7 @@ pub fn evaluate_cb_brokerage_quantitative_dma_co_location_latency_and_price_cage
         uncaptured_move_due_to_latency_100,
         expected_net_t0_alpha_per_100,
     };
-    if [
+    if !all_finite(&[
         report.exchange_price_cage_max_offset_100,
         report.exchange_price_cage_upper_limit_100,
         report.latency_price_drift_100,
@@ -1353,10 +1323,7 @@ pub fn evaluate_cb_brokerage_quantitative_dma_co_location_latency_and_price_cage
         report.effective_execution_probability,
         report.uncaptured_move_due_to_latency_100,
         report.expected_net_t0_alpha_per_100,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-    {
+    ]) {
         return Err(invalid());
     }
     Ok(report)
@@ -1384,8 +1351,7 @@ impl CbFractionalShareCashInLieuAndOddLotConversionOptimizationSpec {
         min_commission_floor_yuan: f64,
         max_batch_search_lots: usize,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let effective_conversion_price_yuan = ctx
             .contract
             .current_conversion_price_on(ctx.contract.valuation_date)
@@ -1421,22 +1387,21 @@ pub struct CbFractionalShareCashInLieuAndOddLotConversionOptimizationReport {
     pub friction_saved_by_optimal_batch_bps: f64,
 }
 
-/// Search the bounded batch range, retaining the smallest batch on equal costs.
+/// Search the bounded batch range, retaining the smallest batch on equal
+/// costs. The cash leg refunds unconverted principal at the strike. No
+/// accrued coupon on that residual principal is supplied in this scenario.
 pub fn evaluate_cb_fractional_share_cash_in_lieu_and_odd_lot_conversion_optimization(
     spec: &CbFractionalShareCashInLieuAndOddLotConversionOptimizationSpec,
 ) -> Result<CbFractionalShareCashInLieuAndOddLotConversionOptimizationReport, crate::errors::CcbError>
 {
-    if [
+    if !all_finite(&[
         spec.stock_spot_price_yuan,
         spec.effective_conversion_price_yuan,
         spec.cb_dirty_price_per_100,
         spec.odd_lot_liquidation_slippage_bps,
         spec.standard_equity_sell_fee_bps,
         spec.min_commission_floor_yuan,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || !(1..=100_000).contains(&spec.cb_lots_to_convert)
+    ]) || !(1..=100_000).contains(&spec.cb_lots_to_convert)
         || !(1.0..=500.0).contains(&spec.stock_spot_price_yuan)
         || !(1.0..=500.0).contains(&spec.effective_conversion_price_yuan)
         || !(70.0..=500.0).contains(&spec.cb_dirty_price_per_100)
@@ -1457,13 +1422,18 @@ pub fn evaluate_cb_fractional_share_cash_in_lieu_and_odd_lot_conversion_optimiza
         forfeited_gain: f64,
         gross_equity: f64,
         drag: f64,
-        friction_per_100: f64,
+        lots: usize,
+        floor_binds: bool,
     }
-    let batch = |lots: usize| {
+    let batch = |lots: usize| -> Result<Batch, crate::errors::CcbError> {
         let raw_shares = (1000.0 * lots as f64) / spec.effective_conversion_price_yuan;
-        let whole_shares = raw_shares.floor() as usize;
-        let fractional_remainder = raw_shares - whole_shares as f64;
-        let cash_in_lieu = fractional_remainder * spec.effective_conversion_price_yuan;
+        let (whole, cash_in_lieu) =
+            whole_share_entitlement(lots as f64, 1000., spec.effective_conversion_price_yuan)
+                .ok_or_else(|| {
+                    crate::errors::CcbError::InvalidSpec("odd-lot entitlement overflow".into())
+                })?;
+        let whole_shares = whole as usize;
+        let fractional_remainder = cash_in_lieu / spec.effective_conversion_price_yuan;
         let forfeited_gain = fractional_remainder
             * (spec.stock_spot_price_yuan - spec.effective_conversion_price_yuan);
         let gross_equity = whole_shares as f64 * spec.stock_spot_price_yuan;
@@ -1473,8 +1443,9 @@ pub fn evaluate_cb_fractional_share_cash_in_lieu_and_odd_lot_conversion_optimiza
             + spec
                 .min_commission_floor_yuan
                 .max(gross_equity * (spec.standard_equity_sell_fee_bps * 1e-4));
-        let friction_per_100 = (forfeited_gain.max(0.0) + drag) / (10.0 * lots as f64);
-        Batch {
+        let floor_binds = gross_equity * spec.standard_equity_sell_fee_bps
+            <= spec.min_commission_floor_yuan * 10_000.;
+        Ok(Batch {
             raw_shares,
             whole_shares,
             fractional_remainder,
@@ -1482,17 +1453,45 @@ pub fn evaluate_cb_fractional_share_cash_in_lieu_and_odd_lot_conversion_optimiza
             forfeited_gain,
             gross_equity,
             drag,
-            friction_per_100,
-        }
+            lots,
+            floor_binds,
+        })
     };
-    let current = batch(spec.cb_lots_to_convert);
-    let mut optimal_batch_conversion_lots = 1;
-    let mut optimal_friction = batch(1).friction_per_100;
+    // Per-lot conversion loss has a common 1000 * (S-K)⁺ / K term.
+    // Compare the remaining whole-share and fee legs by cross multiplication.
+    let gap = |a: &Batch, b: &Batch| {
+        let count = |q: fn(&Batch) -> usize| {
+            Wide::from_f64((q(a) * b.lots) as f64 - (q(b) * a.lots) as f64)
+        };
+        let spot = spec.stock_spot_price_yuan;
+        f64::sum_products(&[
+            (
+                count(|v| v.whole_shares % 100),
+                [spot, spec.odd_lot_liquidation_slippage_bps],
+            ),
+            (
+                count(|v| if v.floor_binds { 0 } else { v.whole_shares }),
+                [spot, spec.standard_equity_sell_fee_bps],
+            ),
+            (
+                count(|v| usize::from(v.floor_binds)),
+                [spec.min_commission_floor_yuan, 10000.],
+            ),
+            (
+                -count(|v| v.whole_shares),
+                [
+                    (spot - spec.effective_conversion_price_yuan).max(0.),
+                    10000.,
+                ],
+            ),
+        ])
+    };
+    let current = batch(spec.cb_lots_to_convert)?;
+    let mut best = batch(1)?;
     for lots in 2..=spec.max_batch_search_lots {
-        let friction = batch(lots).friction_per_100;
-        if friction < optimal_friction {
-            optimal_friction = friction;
-            optimal_batch_conversion_lots = lots;
+        let trial = batch(lots)?;
+        if gap(&trial, &best) < 0. {
+            best = trial;
         }
     }
     Ok(
@@ -1508,11 +1507,9 @@ pub fn evaluate_cb_fractional_share_cash_in_lieu_and_odd_lot_conversion_optimiza
             net_realized_conversion_proceeds_per_100: (current.gross_equity + current.cash_in_lieu
                 - current.drag)
                 / (10.0 * spec.cb_lots_to_convert as f64),
-            optimal_batch_conversion_lots,
-            friction_saved_by_optimal_batch_bps: ((current.friction_per_100 - optimal_friction)
-                .max(0.0)
-                / spec.cb_dirty_price_per_100)
-                * 10_000.0,
+            optimal_batch_conversion_lots: best.lots,
+            friction_saved_by_optimal_batch_bps: gap(&current, &best).max(0.)
+                / (10. * current.lots as f64 * best.lots as f64 * spec.cb_dirty_price_per_100),
         },
     )
 }
@@ -1555,7 +1552,7 @@ pub struct CbHybridCampisiOptionGreeksAndClauseAttributionReport {
 pub fn evaluate_cb_hybrid_campisi_option_greeks_and_clause_attribution(
     spec: &CbHybridCampisiOptionGreeksAndClauseAttributionSpec,
 ) -> Result<CbHybridCampisiOptionGreeksAndClauseAttributionReport, crate::errors::CcbError> {
-    if [
+    if !all_finite(&[
         spec.start_cb_dirty_price_per_100,
         spec.end_cb_dirty_price_per_100,
         spec.period_coupon_cash_received_per_100,
@@ -1572,10 +1569,7 @@ pub fn evaluate_cb_hybrid_campisi_option_greeks_and_clause_attribution(
         spec.option_vega_per_vol_point_100,
         spec.implied_volatility_change_vol_points,
         spec.option_theta_annual_per_100,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || !(60.0..=400.0).contains(&spec.start_cb_dirty_price_per_100)
+    ]) || !(60.0..=400.0).contains(&spec.start_cb_dirty_price_per_100)
         || !(60.0..=400.0).contains(&spec.end_cb_dirty_price_per_100)
         || !(0.0..=10.0).contains(&spec.period_coupon_cash_received_per_100)
         || !(50.0..=140.0).contains(&spec.start_bond_floor_per_100)
@@ -1666,8 +1660,7 @@ impl CbMandatoryConversionSuspensionWindowAndArbitrageLockSpec {
         resumption_day_stock_impact_coeff: f64,
         round_trip_execution_cost_bps: f64,
     ) -> Result<Self, crate::errors::CcbError> {
-        ctx.validate()?;
-        let bridge = evaluate_cb_unified_contract_analytics_bridge(ctx)?;
+        let bridge = validated_bridge(ctx)?;
         let underlying_stock_annual_volatility = ctx
             .market
             .equity_surface
@@ -1706,7 +1699,7 @@ pub struct CbMandatoryConversionSuspensionWindowAndArbitrageLockReport {
 pub fn evaluate_cb_mandatory_conversion_suspension_window_and_arbitrage_lock(
     spec: &CbMandatoryConversionSuspensionWindowAndArbitrageLockSpec,
 ) -> Result<CbMandatoryConversionSuspensionWindowAndArbitrageLockReport, crate::errors::CcbError> {
-    if [
+    if !all_finite(&[
         spec.current_cb_dirty_price_per_100,
         spec.current_conversion_parity_per_100,
         spec.underlying_stock_annual_volatility,
@@ -1715,10 +1708,7 @@ pub fn evaluate_cb_mandatory_conversion_suspension_window_and_arbitrage_lock(
         spec.expected_resumption_day_conversion_rush_pct,
         spec.resumption_day_stock_impact_coeff,
         spec.round_trip_execution_cost_bps,
-    ]
-    .iter()
-    .any(|value| !value.is_finite())
-        || !(80.0..=400.0).contains(&spec.current_cb_dirty_price_per_100)
+    ]) || !(80.0..=400.0).contains(&spec.current_cb_dirty_price_per_100)
         || !(80.0..=450.0).contains(&spec.current_conversion_parity_per_100)
         || !(1..=15).contains(&spec.suspension_remaining_trading_days)
         || !(0.05..=1.50).contains(&spec.underlying_stock_annual_volatility)

@@ -16,12 +16,12 @@
 //!   deterministically via [`SimdAdjointResult::reduce_lanes_to_f64`].
 
 use crate::cam_amc_cube::{
-    BermudanSettlement, CamAmcCubeError, CamVanillaSwap, XccyLegKind, nearest_time_index,
+    BermudanSettlement, CamAmcCubeError, CamVanillaSwap, FloatingCurve, XccyLegKind,
+    nearest_time_index,
 };
 use crate::cg_xva_checkpoint::{
-    CgXvaParPullback, CgXvaParQuoteSensitivities, PropagatorVolJacobians, date_window_lo,
-    lookup_ir_reset_state, lookup_state_at_time, run_cg_xva_pass1_ext,
-    try_pullback_report_gradients_to_par_quotes,
+    CgXvaParPullback, CgXvaParQuoteSensitivities, PropagatorVolJacobians, lookup_ir_reset_state,
+    lookup_state_at_time, run_cg_xva_pass1_ext, try_pullback_report_gradients_to_par_quotes,
 };
 use crate::cg_xva_extensions::{
     CgXvaExtendedGradientBundle, CgXvaExtendedSimdAadReport, CgXvaIrLgmGridSpec,
@@ -30,12 +30,55 @@ use crate::cg_xva_extensions::{
     VolParamLayout, compute_prefix_vol_jacobians_ext, try_convert_legacy_ir_par_swaption_vegas,
 };
 use crate::cg_xva_sensi::{
-    CgXvaConfig, CgXvaEngine, CgXvaGradientBundle, CgXvaMarketInputs, CgXvaTradeSpec,
-    CgXvaValuation, MvaDimMode, time_in_interval, time_tol,
+    CashflowWindow, CgXvaConfig, CgXvaEngine, CgXvaGradientBundle, CgXvaMarketInputs,
+    CgXvaTradeSpec, CgXvaValuation, MvaDimMode, time_tol,
 };
-use ql_ad::{CONST_IDX, F64x8, SimdAdjointAccumulator, SimdAdjointResult, SimdTapeScope, TapeVar8};
+use ql_ad::{
+    CONST_IDX, Dual, F64x8, SimdAdjointAccumulator, SimdAdjointResult, SimdTapeScope, TapeVar8,
+};
 use ql_curves::{YieldTermStructure, ZeroCurve};
 use ql_models::{CrossAssetModel, CrossAssetStepPropagator, IrLgm1fParametrization};
+
+// Use the scalar Black implementation for narrow distributions and
+// extreme leg values. The standard deviation is shared across lanes.
+pub(crate) fn needs_scalar_black(f: TapeVar8, k: TapeVar8, std: TapeVar8) -> bool {
+    let width = std.to_array()[0];
+    width <= 1e-4
+        || width > 12.
+        || f.to_array()
+            .into_iter()
+            .chain(k.to_array())
+            .any(|x| !(1e-75..=1e75).contains(&x))
+}
+
+/// Record the same scalar price or delta jets on the SIMD tape. Seeding
+/// (F-K, K, std) avoids subtracting two rounded deltas for a common shift.
+pub(crate) fn lift_fx_option<const N: usize>(
+    f: TapeVar8,
+    k: TapeVar8,
+    std: TapeVar8,
+    eval: impl Fn(Dual<3>, Dual<3>, Dual<3>) -> [Dual<3>; N],
+) -> [TapeVar8; N] {
+    let (fs, ks, ss) = (f.to_array(), k.to_array(), std.to_array());
+    let jets: [_; 8] = std::array::from_fn(|i| {
+        eval(
+            Dual {
+                val: fs[i],
+                d: [1., 1., 0.],
+            },
+            Dual::variable(ks[i], 1),
+            Dual::variable(ss[i], 2),
+        )
+    });
+    let offsets = [f - k, k, std].map(|x| x - TapeVar8::from_simd(x.val));
+    std::array::from_fn(|i| {
+        let mut value = TapeVar8::from_array(jets.map(|row| row[i].val));
+        for (j, &dx) in offsets.iter().enumerate() {
+            value += dx * TapeVar8::from_array(jets.map(|row| row[i].d[j]));
+        }
+        value
+    })
+}
 
 /// SIMD lane width of [`ql_ad::ArenaTape<F64x8>`].
 pub const CG_XVA_SIMD_LANES: usize = 8;
@@ -343,24 +386,17 @@ impl SimdHazardCurve {
         if !t.is_finite() || t <= 0.0 || len == 0 {
             return TapeVar8::one();
         }
-        let (mut cum, mut prev, last_idx) = (TapeVar8::zero(), 0.0, len - 1);
-        for (j, (&pillar, &rate)) in self
-            .pillar_times
-            .iter()
-            .zip(&self.hazard_rates)
-            .take(len)
-            .enumerate()
-        {
-            let upper = if j == last_idx { t } else { t.min(pillar) };
-            if upper > prev {
-                cum += rate * (upper - prev);
-            }
-            prev = pillar;
-            if t <= pillar {
-                break;
-            }
-        }
-        (-cum).exp()
+        (-self.integrated_hazard(0., t)).exp()
+    }
+
+    fn integrated_hazard(&self, start: f64, end: f64) -> TapeVar8 {
+        crate::cg_xva_sensi::integrate_hazard(
+            &self.pillar_times,
+            &self.hazard_rates,
+            start,
+            end,
+            TapeVar8::zero(),
+        )
     }
 }
 
@@ -712,6 +748,42 @@ pub(crate) struct SimdPricingCtx<'a> {
     pub(crate) precomp: &'a TradeEvalPrecomp<TapeVar8>,
 }
 
+impl FloatingCurve<TapeVar8> for (&SimdPricingCtx<'_>, usize) {
+    fn bond(&self, t: f64, end: f64, z: TapeVar8) -> TapeVar8 {
+        self.0.discount_bond(self.1, t, end, z)
+    }
+    fn growth(&self, t: f64, z: TapeVar8, start: f64, end: f64) -> TapeVar8 {
+        if start == end {
+            return TapeVar8::zero();
+        }
+        let &(ctx, c) = self;
+        let ir = &ctx.cam.ir[c];
+        let curve = &ctx.curves[c];
+        let b = curve.zero_rate(end);
+        let carry = if start == 0. {
+            b * end
+        } else {
+            let a = curve.zero_rate(start);
+            (b - a) * end + a * (end - start)
+        };
+        let dh = ir.h_increment(start, end);
+        let convex = ctx.zeta_cache.get(c, t) * (0.5 * dh * (ir.h(start) + ir.h(end)));
+        (carry + z * dh + convex).exp_m1()
+    }
+    fn difference(gap: TapeVar8, base: TapeVar8, precise: impl FnOnce() -> TapeVar8) -> TapeVar8 {
+        let (x, y) = (gap.to_array(), base.to_array());
+        let mask: [bool; 8] =
+            std::array::from_fn(|i| x[i].abs() <= crate::cube::SMALL_INTEREST * y[i].abs());
+        if !mask.contains(&true) {
+            return gap;
+        }
+        let stable = precise();
+        if !mask.contains(&false) {
+            return stable;
+        }
+        TapeVar8::from_array(mask.map(|m| if m { 1. } else { -1. })).select_ge_zero(stable, gap)
+    }
+}
 impl SimdPricingCtx<'_> {
     #[inline]
     pub(crate) fn discount_bond(
@@ -721,12 +793,12 @@ impl SimdPricingCtx<'_> {
         big_t: f64,
         z_t: TapeVar8,
     ) -> TapeVar8 {
-        if (big_t - t).abs() <= 1e-15 {
+        if big_t == t {
             return TapeVar8::one();
         }
         let ir = &self.cam.ir[ccy_idx];
         let (ht, h_big_t) = (ir.h(t), ir.h(big_t));
-        let dh = h_big_t - ht;
+        let dh = ir.h_increment(t, big_t);
         let convex = self.zeta_cache.get(ccy_idx, t) * (-0.5 * dh * (h_big_t + ht));
         let df_big_t = self.df_cache.get(self.curves, ccy_idx, big_t);
         let stoch = (z_t * (-dh) + convex).exp();
@@ -756,7 +828,7 @@ impl SimdPricingCtx<'_> {
         spread: f64,
         t_m: f64,
         z_now: TapeVar8,
-        mut z_at_reset: impl FnMut(f64) -> Option<TapeVar8>,
+        z_at_reset: impl FnMut(f64) -> Option<TapeVar8>,
     ) -> TapeVar8 {
         let Some(first_idx) = payment_times.iter().position(|&tp| tp > t_m + time_tol(tp)) else {
             return TapeVar8::zero();
@@ -770,15 +842,9 @@ impl SimdPricingCtx<'_> {
         let Some(&t_last) = payment_times.last() else {
             return TapeVar8::zero();
         };
-        let p_last = self.discount_bond(ccy_idx, t_m, t_last, z_now);
-        let head = if s_first >= t_m - time_tol(t_m) {
-            self.discount_bond(ccy_idx, t_m, s_first.max(t_m), z_now)
-        } else {
-            let z_reset = z_at_reset(s_first).unwrap_or(z_now);
-            let p_reset = self.discount_bond(ccy_idx, s_first, t_first, z_reset);
-            self.discount_bond(ccy_idx, t_m, t_first, z_now) / p_reset
-        };
-        let mut pv = head - p_last;
+        let mut pv = (self, ccy_idx)
+            .leg(t_m, z_now, s_first, t_first, t_last, z_at_reset)
+            .value;
         if spread != 0.0 {
             let mut spread_pv = TapeVar8::zero();
             for j in first_idx..payment_times.len() {
@@ -965,55 +1031,23 @@ impl SimdPricingCtx<'_> {
                 let d_for = self.discount_bond(opt.foreign_ccy_idx, t_m, opt.expiry, zf);
                 let s_df = s_fx * d_for;
                 let k_dd = d_dom * opt.strike;
-                let unit_pv = if let Some(std) = std_per_eval[eval_idx] {
-                    let s_arr = std.val.to_array();
-                    if s_arr[0] <= 1e-4 {
-                        // Cancellation-free 8-lane local jet in (D = F - K, K, s = std):
-                        // avoids both primal CDF subtraction and O(1/s^2) reverse-AAD cancellation
-                        // and preserves exact ATM-forward right-hand Black76 vega at s = 0.
-                        let f_arr = s_df.val.to_array();
-                        let k_arr = k_dd.val.to_array();
-                        let (mut p_a, mut dk_a, mut d_a, mut i_a, mut v_a) =
-                            ([0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8]);
-                        for l in 0..8 {
-                            let (pr, de, iv, ve) =
-                                crate::cg_xva_extensions::black76_small_std_jet_f64(
-                                    f_arr[l],
-                                    k_arr[l],
-                                    s_arr[l],
-                                    opt.is_call,
-                                );
-                            p_a[l] = pr;
-                            dk_a[l] = f_arr[l] - k_arr[l];
-                            d_a[l] = de;
-                            i_a[l] = iv;
-                            v_a[l] = ve;
-                        }
-                        let diff = s_df - k_dd;
-                        let p_v = TapeVar8::from_array(p_a);
-                        let dk_v = TapeVar8::from_array(dk_a);
-                        let k0_v = TapeVar8::from_array(k_arr);
-                        let s0_v = TapeVar8::from_array(s_arr);
-                        let d_v = TapeVar8::from_array(d_a);
-                        let i_v = TapeVar8::from_array(i_a);
-                        let v_v = TapeVar8::from_array(v_a);
-                        p_v + (diff - dk_v) * d_v + (k_dd - k0_v) * i_v + (std - s0_v) * v_v
-                    } else {
-                        let log_m = (s_df / k_dd).ln();
-                        let d1 = log_m / std + std * 0.5;
-                        let d2 = d1 - std;
-                        if opt.is_call {
-                            s_df * d1.norm_cdf() - k_dd * d2.norm_cdf()
-                        } else {
-                            k_dd * (-d2).norm_cdf() - s_df * (-d1).norm_cdf()
-                        }
-                    }
+                let std = std_per_eval[eval_idx].unwrap_or_else(TapeVar8::zero);
+                let unit_pv = if needs_scalar_black(s_df, k_dd, std) {
+                    lift_fx_option(s_df, k_dd, std, |f, k, s| {
+                        [crate::cg_xva_extensions::fx_option_value(
+                            f,
+                            k,
+                            s,
+                            opt.is_call,
+                        )]
+                    })[0]
                 } else {
-                    let diff = s_df - k_dd;
+                    let d1 = ((s_df / k_dd).ln() + std * std * 0.5) / std;
+                    let d2 = d1 - std;
                     if opt.is_call {
-                        diff.select_ge_zero(diff, TapeVar8::zero())
+                        s_df * d1.norm_cdf() - k_dd * d2.norm_cdf()
                     } else {
-                        diff.select_ge_zero(TapeVar8::zero(), -diff)
+                        k_dd * (-d2).norm_cdf() - s_df * (-d1).norm_cdf()
                     }
                 };
                 let signed_notional = if opt.is_long {
@@ -1077,18 +1111,19 @@ impl SimdPricingCtx<'_> {
                     };
                     let t_j = x.payment_times[j];
                     let tau_j = x.accruals[j];
+                    let returns_principal = x.returns_principal(j);
                     if s_j <= t_m + time_tol(t_m) {
                         let z0_s = state_at_time(z0_idx, s_j).unwrap_or(z0);
                         let fx_s = state_at_time(fx_idx, s_j).map_or(s_fx, |v| v.exp());
                         let p0_now_tj = self.discount_bond(0, t_m, t_j, z0);
                         let coupon_plus_ret = match x.domestic_leg {
                             XccyLegKind::Fixed { rate } => {
-                                let principal = if x.exchange_final_notional { 1.0 } else { 0.0 };
+                                let principal = if returns_principal { 1.0 } else { 0.0 };
                                 p0_now_tj * (rate * tau_j + principal)
                             }
                             XccyLegKind::Floating { spread } => {
                                 let p0_s_tj = self.discount_bond(0, s_j, t_j, z0_s);
-                                let extra = if x.exchange_final_notional { 0.0 } else { -1.0 };
+                                let extra = if returns_principal { 0.0 } else { -1.0 };
                                 (TapeVar8::one() / p0_s_tj + (spread * tau_j + extra)) * p0_now_tj
                             }
                         };
@@ -1100,7 +1135,7 @@ impl SimdPricingCtx<'_> {
                         let a_j = s_fx * pf_sj * (p0_tj / p0_sj) * conv[j];
                         match x.domestic_leg {
                             XccyLegKind::Fixed { rate } => {
-                                let mult = if x.exchange_final_notional {
+                                let mult = if returns_principal {
                                     1.0 + rate * tau_j
                                 } else {
                                     rate * tau_j
@@ -1109,7 +1144,7 @@ impl SimdPricingCtx<'_> {
                             }
                             XccyLegKind::Floating { spread } => {
                                 dom_pv += s_fx * pf_sj * x.foreign_notional;
-                                let a_mult = if x.exchange_final_notional {
+                                let a_mult = if returns_principal {
                                     spread * tau_j
                                 } else {
                                     spread * tau_j - 1.0
@@ -1120,7 +1155,7 @@ impl SimdPricingCtx<'_> {
                             }
                         }
                     }
-                    if x.exchange_final_notional && j + 1 < n_periods {
+                    if j + 1 < n_periods {
                         dom_pv -=
                             s_fx * self.discount_bond(f_ccy, t_m, t_j, zf) * x.foreign_notional;
                     }
@@ -1161,8 +1196,7 @@ impl SimdPricingCtx<'_> {
             (
                 CgXvaTradeSpec::Cds(c),
                 TradePrecompEntry::Cds {
-                    s0_start,
-                    s0_pay,
+                    hazards,
                     dv_s_per_eval,
                     dv_s_at_start,
                     dv_t_mid_per_eval,
@@ -1198,22 +1232,28 @@ impl SimdPricingCtx<'_> {
                     };
                     let m_j = 0.5 * (s_j + t_j);
                     let h_tj = cr_comp.h(t_j);
-                    let q_pay = s0_pay[j] * (z_cr * (-h_tj) + y_cr + dv_t_pay[j]).exp();
+                    let q_pay = (z_cr * (-h_tj) + y_cr + dv_t_pay[j] - hazards[j].pay).exp();
                     let p_pay = self.discount_bond(ccy, t_m, t_j, z_c);
                     raw_ccy_pv -= q_pay * p_pay * (c.spread * tau_j);
                     if t_m < m_j - time_tol(m_j) {
                         let h_sj = cr_comp.h(s_j);
-                        let q_start = if s_j <= t_m + time_tol(t_m) {
+                        let a = if s_j <= t_m + time_tol(t_m) {
                             let z_s = state_at_time(z_cr_idx, s_j).unwrap_or(z_cr);
                             let y_s = state_at_time(y_cr_idx, s_j).unwrap_or(y_cr);
-                            s0_start[j] * (z_s * (-h_sj) + y_s + dv_s_at_start[j]).exp()
+                            z_s * (-h_sj) + y_s + dv_s_at_start[j]
                         } else {
-                            s0_start[j] * (z_cr * (-h_sj) + y_cr + dv_s[j]).exp()
+                            z_cr * (-h_sj) + y_cr + dv_s[j]
                         };
-                        let q_end_mid = s0_pay[j] * (z_cr * (-h_tj) + y_cr + dv_t_mid[j]).exp();
+                        let b = z_cr * (-h_tj) + y_cr + dv_t_mid[j];
+                        let (_, _, mass) = hazards[j].project(
+                            a,
+                            b,
+                            TapeVar8::exp,
+                            TapeVar8::exp_m1,
+                            TapeVar8::select_ge_zero,
+                        );
                         let p_mid = self.discount_bond(ccy, t_m, m_j, z_c);
-                        raw_ccy_pv +=
-                            (q_start - q_end_mid) * p_mid * (lgd - 0.5 * c.spread * tau_j);
+                        raw_ccy_pv += mass * p_mid * (lgd - 0.5 * c.spread * tau_j);
                     }
                 }
                 let signed_notional = if c.buy_protection {
@@ -1230,20 +1270,19 @@ impl SimdPricingCtx<'_> {
     pub(crate) fn eval_vanilla_swap_cashflows_in_interval(
         &self,
         s: &CamVanillaSwap<f64>,
-        t_lo: f64,
-        t_hi: f64,
+        window: CashflowWindow,
         sim_grid: &[f64],
         states: &[TapeVar8],
         numeraires: &[TapeVar8],
         n0_hi: TapeVar8,
     ) -> TapeVar8 {
-        if t_hi <= t_lo + time_tol(t_hi.max(t_lo)) {
+        if window.is_empty() {
             return TapeVar8::zero();
         }
         let dim = self.cam.state_dim();
         let mut total = TapeVar8::zero();
         for (j, (&tp, &tau)) in s.payment_times.iter().zip(&s.accruals).enumerate() {
-            if !time_in_interval(tp, t_lo, t_hi) {
+            if !window.contains(tp) {
                 continue;
             }
             let Some(pk) = nearest_time_index(sim_grid, tp) else {
@@ -1258,8 +1297,9 @@ impl SimdPricingCtx<'_> {
             let z_reset = nearest_time_index(sim_grid, s_j)
                 .map(|rk| states[rk * dim + self.cam.ir_state_idx(s.ccy_idx)])
                 .unwrap_or_else(|| state_tp[self.cam.ir_state_idx(s.ccy_idx)]);
-            let p_reset = self.discount_bond(s.ccy_idx, s_j, tp, z_reset);
-            let cf_float = TapeVar8::one() / p_reset - TapeVar8::one();
+            let cf_float = (self, s.ccy_idx)
+                .coupon(s_j, tp, z_reset, TapeVar8::one())
+                .0;
             let cf_fixed = TapeVar8::from_f64(s.fixed_rate * tau);
             let cf_ccy = (if s.is_payer {
                 cf_float - cf_fixed
@@ -1267,7 +1307,7 @@ impl SimdPricingCtx<'_> {
                 cf_fixed - cf_float
             }) * s.notional;
             let cf_dom = cf_ccy * self.fx_spot(state_tp, s.ccy_idx);
-            if tp < t_hi - time_tol(t_hi) {
+            if window.needs_carry(tp) {
                 total += cf_dom * (n0_hi / numeraires[pk]);
             } else {
                 total += cf_dom;
@@ -1287,8 +1327,7 @@ impl SimdPricingCtx<'_> {
         leg: XccyLegKind<f64>,
         exchange_initial: bool,
         exchange_final: bool,
-        t_lo: f64,
-        t_hi: f64,
+        window: CashflowWindow,
         sim_grid: &[f64],
         states: &[TapeVar8],
         numeraires: &[TapeVar8],
@@ -1299,12 +1338,12 @@ impl SimdPricingCtx<'_> {
         let last_idx = payment_times.len().checked_sub(1);
 
         if exchange_initial
-            && time_in_interval(start_time, t_lo, t_hi)
+            && window.contains(start_time)
             && let Some(pk) = nearest_time_index(sim_grid, start_time)
         {
             let state_tp = &states[pk * dim..(pk + 1) * dim];
             let cf_dom = self.fx_spot(state_tp, ccy_idx) * (-notional);
-            if start_time < t_hi - time_tol(t_hi) {
+            if window.needs_carry(start_time) {
                 total += cf_dom * (n0_hi / numeraires[pk]);
             } else {
                 total += cf_dom;
@@ -1312,7 +1351,7 @@ impl SimdPricingCtx<'_> {
         }
 
         for (j, (&tp, &tau)) in payment_times.iter().zip(accruals).enumerate() {
-            if !time_in_interval(tp, t_lo, t_hi) {
+            if !window.contains(tp) {
                 continue;
             }
             let Some(pk) = nearest_time_index(sim_grid, tp) else {
@@ -1330,15 +1369,14 @@ impl SimdPricingCtx<'_> {
                     let z_reset = nearest_time_index(sim_grid, s_j)
                         .map(|rk| states[rk * dim + self.cam.ir_state_idx(ccy_idx)])
                         .unwrap_or_else(|| state_tp[self.cam.ir_state_idx(ccy_idx)]);
-                    let p_reset = self.discount_bond(ccy_idx, s_j, tp, z_reset);
-                    (TapeVar8::one() / p_reset - TapeVar8::one()) + spread * tau
+                    (self, ccy_idx).coupon(s_j, tp, z_reset, TapeVar8::one()).0 + spread * tau
                 }
             };
             if exchange_final && Some(j) == last_idx {
                 unit_cf += TapeVar8::one();
             }
             let cf_dom = unit_cf * notional * self.fx_spot(state_tp, ccy_idx);
-            if tp < t_hi - time_tol(t_hi) {
+            if window.needs_carry(tp) {
                 total += cf_dom * (n0_hi / numeraires[pk]);
             } else {
                 total += cf_dom;
@@ -1352,23 +1390,22 @@ impl SimdPricingCtx<'_> {
         &self,
         trade_idx: usize,
         trade: &CgXvaTradeSpec,
-        t_lo: f64,
-        t_hi: f64,
+        window: CashflowWindow,
         sim_grid: &[f64],
         states: &[TapeVar8],
         numeraires: &[TapeVar8],
         n0_hi: TapeVar8,
     ) -> TapeVar8 {
-        if t_hi <= t_lo + time_tol(t_hi.max(t_lo)) {
+        if window.is_empty() {
             return TapeVar8::zero();
         }
         let dim = self.cam.state_dim();
         match (trade, &self.precomp.entries[trade_idx]) {
             (CgXvaTradeSpec::VanillaSwap(s), _) => self.eval_vanilla_swap_cashflows_in_interval(
-                s, t_lo, t_hi, sim_grid, states, numeraires, n0_hi,
+                s, window, sim_grid, states, numeraires, n0_hi,
             ),
             (CgXvaTradeSpec::FxForward(f), _) => {
-                if !time_in_interval(f.maturity, t_lo, t_hi) {
+                if !window.contains(f.maturity) {
                     return TapeVar8::zero();
                 }
                 let Some(pk) = nearest_time_index(sim_grid, f.maturity) else {
@@ -1378,7 +1415,7 @@ impl SimdPricingCtx<'_> {
                 let s_fx = self.fx_spot(state_tp, f.foreign_ccy_idx);
                 let raw = s_fx * f.foreign_notional - f.domestic_notional;
                 let cf_dom = if f.receive_foreign { raw } else { -raw };
-                if f.maturity < t_hi - time_tol(t_hi) {
+                if window.needs_carry(f.maturity) {
                     cf_dom * (n0_hi / numeraires[pk])
                 } else {
                     cf_dom
@@ -1394,8 +1431,7 @@ impl SimdPricingCtx<'_> {
                     x.domestic_leg,
                     x.exchange_initial_notional,
                     x.exchange_final_notional,
-                    t_lo,
-                    t_hi,
+                    window,
                     sim_grid,
                     states,
                     numeraires,
@@ -1410,8 +1446,7 @@ impl SimdPricingCtx<'_> {
                     x.foreign_leg,
                     x.exchange_initial_notional,
                     x.exchange_final_notional,
-                    t_lo,
-                    t_hi,
+                    window,
                     sim_grid,
                     states,
                     numeraires,
@@ -1421,7 +1456,7 @@ impl SimdPricingCtx<'_> {
                 if x.receive_foreign_leg { diff } else { -diff }
             }
             (CgXvaTradeSpec::FxOption(opt), _) => {
-                if !time_in_interval(opt.expiry, t_lo, t_hi) {
+                if !window.contains(opt.expiry) {
                     return TapeVar8::zero();
                 }
                 let Some(pk) = nearest_time_index(sim_grid, opt.expiry) else {
@@ -1441,7 +1476,7 @@ impl SimdPricingCtx<'_> {
                     -opt.foreign_notional
                 };
                 let cf_dom = payoff * signed_notional;
-                if opt.expiry < t_hi - time_tol(t_hi) {
+                if window.needs_carry(opt.expiry) {
                     cf_dom * (n0_hi / numeraires[pk])
                 } else {
                     cf_dom
@@ -1458,8 +1493,7 @@ impl SimdPricingCtx<'_> {
                     x.foreign_leg,
                     x.exchange_initial_notional,
                     x.exchange_final_notional,
-                    t_lo,
-                    t_hi,
+                    window,
                     sim_grid,
                     states,
                     numeraires,
@@ -1469,19 +1503,19 @@ impl SimdPricingCtx<'_> {
                 let n_periods = x.payment_times.len();
                 let mut dom_cf = TapeVar8::zero();
                 if x.exchange_initial_notional
-                    && time_in_interval(x.start_time, t_lo, t_hi)
+                    && window.contains(x.start_time)
                     && let Some(pk) = nearest_time_index(sim_grid, x.start_time)
                 {
                     let st_tp = &states[pk * dim..(pk + 1) * dim];
                     let cf = self.fx_spot(st_tp, f_ccy) * (-x.foreign_notional);
-                    if x.start_time < t_hi - time_tol(t_hi) {
+                    if window.needs_carry(x.start_time) {
                         dom_cf += cf * (n0_hi / numeraires[pk]);
                     } else {
                         dom_cf += cf;
                     }
                 }
                 for (j, (&tp, &tau)) in x.payment_times.iter().zip(&x.accruals).enumerate() {
-                    if !time_in_interval(tp, t_lo, t_hi) {
+                    if !window.contains(tp) {
                         continue;
                     }
                     let Some(pk) = nearest_time_index(sim_grid, tp) else {
@@ -1499,22 +1533,23 @@ impl SimdPricingCtx<'_> {
                     } else {
                         (st_tp[z0_idx], self.fx_spot(st_tp, f_ccy))
                     };
+                    let returns_principal = x.returns_principal(j);
                     let mut cf_j = match x.domestic_leg {
                         XccyLegKind::Fixed { rate } => {
-                            let principal = if x.exchange_final_notional { 1.0 } else { 0.0 };
+                            let principal = if returns_principal { 1.0 } else { 0.0 };
                             fx_s * (x.foreign_notional * (rate * tau + principal))
                         }
                         XccyLegKind::Floating { spread } => {
                             let p0_s_tp = self.discount_bond(0, s_j, tp, z0_s);
-                            let extra = if x.exchange_final_notional { 0.0 } else { -1.0 };
+                            let extra = if returns_principal { 0.0 } else { -1.0 };
                             fx_s * (TapeVar8::one() / p0_s_tp + (spread * tau + extra))
                                 * x.foreign_notional
                         }
                     };
-                    if x.exchange_final_notional && j + 1 < n_periods {
+                    if j + 1 < n_periods {
                         cf_j -= self.fx_spot(st_tp, f_ccy) * x.foreign_notional;
                     }
-                    if tp < t_hi - time_tol(t_hi) {
+                    if window.needs_carry(tp) {
                         dom_cf += cf_j * (n0_hi / numeraires[pk]);
                     } else {
                         dom_cf += cf_j;
@@ -1529,7 +1564,7 @@ impl SimdPricingCtx<'_> {
                     g0, delta_v_mat, ..
                 },
             ) => {
-                if !time_in_interval(z.maturity, t_lo, t_hi) {
+                if !window.contains(z.maturity) {
                     return TapeVar8::zero();
                 }
                 let Some(pk) = nearest_time_index(sim_grid, z.maturity) else {
@@ -1549,7 +1584,7 @@ impl SimdPricingCtx<'_> {
                     TapeVar8::from_f64(fixed_factor) - index_ratio
                 }) * z.notional;
                 let cf_dom = cf_ccy * self.fx_spot(st_tp, ccy);
-                if z.maturity < t_hi - time_tol(t_hi) {
+                if window.needs_carry(z.maturity) {
                     cf_dom * (n0_hi / numeraires[pk])
                 } else {
                     cf_dom
@@ -1558,8 +1593,7 @@ impl SimdPricingCtx<'_> {
             (
                 CgXvaTradeSpec::Cds(c),
                 TradePrecompEntry::Cds {
-                    s0_start,
-                    s0_pay,
+                    hazards,
                     dv_s_at_start,
                     dv_t_mid_at_mid,
                     dv_t_pay_at_pay,
@@ -1585,7 +1619,7 @@ impl SimdPricingCtx<'_> {
                     let m_j = 0.5 * (s_j + t_j);
                     let h_sj = cr_comp.h(s_j);
                     let h_tj = cr_comp.h(t_j);
-                    if time_in_interval(m_j, t_lo, t_hi)
+                    if window.contains(m_j)
                         && let Some(pk_mid) = nearest_time_index(sim_grid, m_j)
                     {
                         let st_mid = &states[pk_mid * dim..(pk_mid + 1) * dim];
@@ -1595,30 +1629,36 @@ impl SimdPricingCtx<'_> {
                         } else {
                             (st_mid[z_cr_idx], st_mid[y_cr_idx])
                         };
-                        let q_start = s0_start[j] * (z_s * (-h_sj) + y_s + dv_s_at_start[j]).exp();
-                        let q_end_mid = s0_pay[j]
-                            * (st_mid[z_cr_idx] * (-h_tj) + st_mid[y_cr_idx] + dv_t_mid_at_mid[j])
-                                .exp();
-                        let cf_dom = (q_start - q_end_mid)
+                        let a = z_s * (-h_sj) + y_s + dv_s_at_start[j];
+                        let b = st_mid[z_cr_idx] * (-h_tj) + st_mid[y_cr_idx] + dv_t_mid_at_mid[j];
+                        let (_, _, mass) = hazards[j].project(
+                            a,
+                            b,
+                            TapeVar8::exp,
+                            TapeVar8::exp_m1,
+                            TapeVar8::select_ge_zero,
+                        );
+                        let cf_dom = mass
                             * (signed_notional * (lgd - 0.5 * c.spread * tau_j))
                             * self.fx_spot(st_mid, ccy);
-                        if m_j < t_hi - time_tol(t_hi) {
+                        if window.needs_carry(m_j) {
                             total += cf_dom * (n0_hi / numeraires[pk_mid]);
                         } else {
                             total += cf_dom;
                         }
                     }
-                    if time_in_interval(t_j, t_lo, t_hi)
+                    if window.contains(t_j)
                         && let Some(pk_pay) = nearest_time_index(sim_grid, t_j)
                     {
                         let st_pay = &states[pk_pay * dim..(pk_pay + 1) * dim];
-                        let q_pay = s0_pay[j]
-                            * (st_pay[z_cr_idx] * (-h_tj) + st_pay[y_cr_idx] + dv_t_pay_at_pay[j])
+                        let q_pay =
+                            (st_pay[z_cr_idx] * (-h_tj) + st_pay[y_cr_idx] + dv_t_pay_at_pay[j]
+                                - hazards[j].pay)
                                 .exp();
                         let cf_dom = q_pay
                             * (-signed_notional * c.spread * tau_j)
                             * self.fx_spot(st_pay, ccy);
-                        if t_j < t_hi - time_tol(t_hi) {
+                        if window.needs_carry(t_j) {
                             total += cf_dom * (n0_hi / numeraires[pk_pay]);
                         } else {
                             total += cf_dom;
@@ -1976,14 +2016,13 @@ pub(crate) fn eval_berm_physical_simd_step(
     sim_k: usize,
     base_path: usize,
     valid_lanes: usize,
-    prev_t: f64,
-    t_m: f64,
-    t_date_lo: Option<f64>,
+    window: CashflowWindow,
     n0_m: TapeVar8,
     v: &mut TapeVar8,
     cf: &mut TapeVar8,
     mut cfd: Option<&mut TapeVar8>,
 ) {
+    let t_m = window.end;
     if t_m <= time_tol(0.0) || berm_policies.is_empty() {
         return;
     }
@@ -2011,29 +2050,21 @@ pub(crate) fn eval_berm_physical_simd_step(
                 let cond_mask = TapeVar8::from_array(cond_arr);
                 let swap_j = pricing.eval_vanilla_swap(&pol.ex_swaps[j], t_m, st, reset_state);
                 *v += cond_mask.select_ge_zero(swap_j, TapeVar8::zero());
-                if t_m > prev_t {
+                let cash = |period| {
                     let cf_j = pricing.eval_vanilla_swap_cashflows_in_interval(
                         &pol.ex_swaps[j],
-                        prev_t.max(pol.ex_times[j]),
-                        t_m,
+                        period,
                         sim_times,
                         states_chunk,
                         num_chunk,
                         n0_m,
                     );
-                    *cf += cond_mask.select_ge_zero(cf_j, TapeVar8::zero());
-                }
-                if let (Some(tl), Some(dst)) = (t_date_lo, cfd.as_deref_mut()) {
-                    let cf_j = pricing.eval_vanilla_swap_cashflows_in_interval(
-                        &pol.ex_swaps[j],
-                        tl.max(pol.ex_times[j]),
-                        t_m,
-                        sim_times,
-                        states_chunk,
-                        num_chunk,
-                        n0_m,
-                    );
-                    *dst += cond_mask.select_ge_zero(cf_j, TapeVar8::zero());
+                    cond_mask.select_ge_zero(cf_j, TapeVar8::zero())
+                };
+                let period = window.after(pol.ex_times[j]);
+                *cf += cash(period);
+                if let Some(dst) = cfd.as_deref_mut() {
+                    *dst += cash(period.on_date());
                 }
             }
         }
@@ -2142,6 +2173,7 @@ impl SimdPass2Prefix {
         extra_primals: &[f64],
         prop_jacs: &PropagatorVolJacobians,
         trade_jacs: &[crate::cg_xva_extensions::TradeVolJacEntry],
+        pairs: Option<&crate::cg_xva_sensi::OffsetPairs>,
     ) -> Result<Self, CamAmcCubeError> {
         let handles = register_simd_tape_inputs(market, extensions);
         let tc = SimdTapeCurves::build(market, extensions, &handles);
@@ -2172,7 +2204,7 @@ impl SimdPass2Prefix {
         let precomp_8 = pext.build_simd_precomp(
             trades,
             |i, t| TapeVar8::one() / tc.inf_curves[i].discount_factor(t),
-            |k, t| tc.cr_hazards[k].survival_probability(t),
+            |k, s, t| tc.cr_hazards[k].integrated_hazard(s, t),
             &p_deltas,
         );
         let mut x0_8 = vec![TapeVar8::zero(); cam.state_dim()];
@@ -2212,6 +2244,9 @@ impl SimdPass2Prefix {
         };
         let mut t0_8 = TapeVar8::zero();
         for (ti, tr) in trades.iter().enumerate() {
+            if pairs.is_some_and(|p| !p.keep(ti)) {
+                continue;
+            }
             t0_8 += pricing.eval_trade(ti, tr, 0, 0.0, &x0_8, |idx, _| Some(x0_8[idx]));
         }
         let h0_sim: Vec<f64> = grid.times.iter().map(|&t| cam.ir[0].h(t)).collect();
@@ -2381,6 +2416,7 @@ pub(crate) fn run_pass2_simd_core(
             cam.ir_state_idx(0),
         );
 
+        let pairs = crate::cg_xva_sensi::OffsetPairs::new(cfg.trades);
         let pfx = SimdPass2Prefix::build(
             cfg.market,
             cfg.extensions,
@@ -2394,6 +2430,7 @@ pub(crate) fn run_pass2_simd_core(
             cfg.corr_primals,
             cfg.prop_jacs,
             cfg.trade_jacs,
+            Some(&pairs),
         )?;
         let pricing = pfx.pricing(cam);
         let vc_8: Vec<TapeVar8> = cfg
@@ -2459,20 +2496,19 @@ pub(crate) fn run_pass2_simd_core(
                     let (zi, yi) = cam.cr_state_indices(k);
                     sb_chunk[m] = pfx.sb_8[m] * (st[zi] * (-hc_b[m]) + st[yi] - vb_8[m]).exp();
                 }
-                let t_dlo = cfg
-                    .need_cf_date
-                    .then(|| date_window_lo(t_m, prev_t_chunk))
-                    .flatten();
+                let window = CashflowWindow::new(prev_t_chunk, t_m);
                 let (mut v, mut cf, mut cfd) =
                     (TapeVar8::zero(), TapeVar8::zero(), TapeVar8::zero());
                 for (ti, tr) in cfg.trades.iter().enumerate() {
+                    if !pairs.keep(ti) {
+                        continue;
+                    }
                     v += pricing.eval_trade(ti, tr, m + 1, t_m, st, state_at);
-                    let cf_at = |lo| {
+                    let cf_at = |period| {
                         pricing.eval_trade_cashflows_in_interval(
                             ti,
                             tr,
-                            lo,
-                            t_m,
+                            period,
                             &grid.times,
                             states_chunk,
                             num_chunk,
@@ -2480,10 +2516,10 @@ pub(crate) fn run_pass2_simd_core(
                         )
                     };
                     if dt > 0.0 {
-                        cf += cf_at(prev_t_chunk);
+                        cf += cf_at(window);
                     }
-                    if let Some(tl) = t_dlo {
-                        cfd += cf_at(tl);
+                    if cfg.need_cf_date {
+                        cfd += cf_at(window.on_date());
                     }
                 }
                 eval_berm_physical_simd_step(
@@ -2495,9 +2531,7 @@ pub(crate) fn run_pass2_simd_core(
                     sim_k,
                     base_path,
                     valid_lanes,
-                    prev_t_chunk,
-                    t_m,
-                    t_dlo,
+                    window,
                     n0_m,
                     &mut v,
                     &mut cf,

@@ -15,9 +15,10 @@ use super::gbm_local_vol::{
 };
 use super::heston_qe::{
     HestonMlqmcPayoff, HestonMlqmcSpec, eval_heston_coupled_sample, map_heston_payoff,
-    prepare_heston_generic, validate_heston_payoff_generic,
+    prepare_heston_generic, prepare_heston_payoff_generic,
 };
 use super::{MlqmcConfig, MlqmcError, MlqmcFixedAllocation, MlqmcScalar, rqmc_mean_and_variance};
+use crate::{MonteCarloMoments, sample_moments::OrderedSum};
 use ql_ad::{F64x8, SimdAdjointAccumulator, SimdTapeScope, TapeVar8};
 
 const SIMD_LANES: usize = 8;
@@ -145,7 +146,7 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
         }
     }
 
-    let market = prepare_gbm_market_generic(
+    let mut market = prepare_gbm_market_generic(
         spots_v.clone(),
         vols_v.clone(),
         divs_v.clone(),
@@ -160,7 +161,7 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
         SIMD_LANES,
     )?;
     let payoff_v = map_gbm_payoff(payoff, TapeVar8::from_f64);
-    let prepared_payoff = prepare_payoff_generic(&market, &payoff_v, SIMD_LANES)?;
+    let prepared_payoff = prepare_payoff_generic(&mut market, &payoff_v, SIMD_LANES)?;
 
     SimdTapeScope::set_mark();
     let mut acc = SimdAdjointAccumulator::new();
@@ -173,8 +174,8 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
 
     let mut ws = GbmWorkspace::<TapeVar8>::new(d);
     let mut level0_buf = vec![F64x8::splat(0.0); spec.base_steps * d];
-    let mut total_price = 0.0;
-    let mut total_var = 0.0;
+    let mut total = OrderedSum::default();
+    let mut sampling = super::SamplingVariance::default();
 
     let level_params = SobolLevelParams::from_alloc(spec.base_steps, d, alloc);
     for (level, &m_l) in alloc.log2_points_per_level.iter().enumerate() {
@@ -185,9 +186,9 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
         let mut fine_buf = vec![F64x8::splat(0.0); fine_steps * d];
         let mut coarse_buf = coarse_steps.map(|cs| vec![F64x8::splat(0.0); cs * d]);
 
-        let mut rep_means = Vec::with_capacity(alloc.replicates);
+        let mut replicates = Vec::with_capacity(alloc.replicates);
         for_each_replicate_tree(level, level_params, |tree| {
-            let mut rep_sum = 0.0;
+            let mut net = MonteCarloMoments::in_path_order();
             let mut start = 0_u32;
             while start < n_points {
                 let valid = ((n_points - start) as usize).min(SIMD_LANES);
@@ -216,7 +217,7 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
 
                 let vals = out.to_array();
                 for &v in &vals[..valid] {
-                    rep_sum += v;
+                    net.push(v)?;
                 }
 
                 let mut seed_arr = [0.0_f64; SIMD_LANES];
@@ -231,15 +232,16 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
                 chunks_processed += 1;
                 start += valid as u32;
             }
-            rep_means.push(rep_sum / (n_points as f64));
+            replicates.push(super::Net::new(net)?);
             Ok(())
         })?;
-        let (lvl_mean, lvl_var) = rqmc_mean_and_variance(&rep_means);
-        total_price += lvl_mean;
-        total_var += lvl_var;
+        let (lvl_mean, lvl_var) = rqmc_mean_and_variance(replicates.iter())?;
+        total.add(lvl_mean);
+        sampling = sampling.combine(lvl_var);
     }
 
     // Finalize prefix sweep ONCE.
+    let total_price = total.value();
     SimdTapeScope::with_active(|tape| acc.propagate_mark_to_start(tape));
     let adj = acc.into_result();
     let g = |v: TapeVar8| adj.reduce_lanes_to_f64(v.idx);
@@ -252,7 +254,7 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
     let corr_lower_sensitivities: Vec<f64> = corr_lower_v.iter().map(|&v| g(v)).collect();
 
     if !total_price.is_finite()
-        || !total_var.is_finite()
+        || !sampling.standard_error.is_finite()
         || !rate_sensitivity.is_finite()
         || !maturity_sensitivity.is_finite()
         || deltas.iter().any(|v| !v.is_finite())
@@ -267,7 +269,7 @@ pub fn try_price_and_greeks_gbm_mlqmc_simd_aad(
 
     Ok(MlqmcGbmSimdAadReport {
         price: total_price,
-        standard_error: total_var.sqrt(),
+        standard_error: sampling.standard_error,
         deltas,
         vegas,
         div_sensitivities,
@@ -319,7 +321,7 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
     let sigma_v_v = SimdTapeScope::input_splat(spec.sigma_v);
     let rho_v = SimdTapeScope::input_splat(spec.rho);
 
-    let heston = prepare_heston_generic(
+    let mut heston = prepare_heston_generic(
         spot_v,
         rate_v,
         div_v,
@@ -335,8 +337,8 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
         spec.antithetic_fine_pair,
         SIMD_LANES,
     )?;
-    let payoff_v = map_heston_payoff(payoff, TapeVar8::from_f64);
-    validate_heston_payoff_generic(&payoff_v, SIMD_LANES)?;
+    let mut payoff_v = map_heston_payoff(payoff, TapeVar8::from_f64);
+    prepare_heston_payoff_generic(&mut heston, &mut payoff_v, SIMD_LANES)?;
 
     SimdTapeScope::set_mark();
     let mut acc = SimdAdjointAccumulator::new();
@@ -348,8 +350,8 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
     let mut chunks_processed = 0_usize;
 
     let mut level0_buf = vec![F64x8::splat(0.0); spec.base_steps * factors];
-    let mut total_price = 0.0;
-    let mut total_var = 0.0;
+    let mut total = OrderedSum::default();
+    let mut sampling = super::SamplingVariance::default();
 
     let level_params = SobolLevelParams::from_alloc(spec.base_steps, factors, alloc);
     for (level, &m_l) in alloc.log2_points_per_level.iter().enumerate() {
@@ -360,9 +362,9 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
         let mut fine_buf = vec![F64x8::splat(0.0); fine_steps * factors];
         let mut coarse_buf = coarse_steps.map(|cs| vec![F64x8::splat(0.0); cs * factors]);
 
-        let mut rep_means = Vec::with_capacity(alloc.replicates);
+        let mut replicates = Vec::with_capacity(alloc.replicates);
         for_each_replicate_tree(level, level_params, |tree| {
-            let mut rep_sum = 0.0;
+            let mut net = MonteCarloMoments::in_path_order();
             let mut start = 0_u32;
             while start < n_points {
                 let valid = ((n_points - start) as usize).min(SIMD_LANES);
@@ -390,7 +392,7 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
 
                 let vals = out.to_array();
                 for &v in &vals[..valid] {
-                    rep_sum += v;
+                    net.push(v)?;
                 }
 
                 let mut seed_arr = [0.0_f64; SIMD_LANES];
@@ -405,14 +407,15 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
                 chunks_processed += 1;
                 start += valid as u32;
             }
-            rep_means.push(rep_sum / (n_points as f64));
+            replicates.push(super::Net::new(net)?);
             Ok(())
         })?;
-        let (lvl_mean, lvl_var) = rqmc_mean_and_variance(&rep_means);
-        total_price += lvl_mean;
-        total_var += lvl_var;
+        let (lvl_mean, lvl_var) = rqmc_mean_and_variance(replicates.iter())?;
+        total.add(lvl_mean);
+        sampling = sampling.combine(lvl_var);
     }
 
+    let total_price = total.value();
     SimdTapeScope::with_active(|tape| acc.propagate_mark_to_start(tape));
     let adj = acc.into_result();
     let g = |v: TapeVar8| adj.reduce_lanes_to_f64(v.idx);
@@ -434,7 +437,7 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
 
     if ![
         total_price,
-        total_var,
+        sampling.standard_error,
         delta,
         dv0,
         vega,
@@ -456,7 +459,7 @@ pub fn try_price_and_greeks_heston_mlqmc_simd_aad(
 
     Ok(MlqmcHestonSimdAadReport {
         price: total_price,
-        standard_error: total_var.sqrt(),
+        standard_error: sampling.standard_error,
         delta,
         dv0,
         vega,

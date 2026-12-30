@@ -146,7 +146,8 @@ impl Period {
 
 impl Date {
     pub const EPOCH: Self = Self(0);
-    pub const MIN: Self = Self(-719_468); // 0000-03-01-ish, practical lower bound
+    /// Practical lower bound of 0000-03-01. Signed serial days extend further back.
+    pub const MIN: Self = Self(-719_468);
     pub const MAX: Self = Self(i32::MAX);
     pub const fn from_days(days: i32) -> Self {
         Self(days)
@@ -271,7 +272,11 @@ impl Date {
 
     pub fn add_months(self, months: i32, eom: bool) -> Self {
         self.shift_months(i64::from(months), eom && self.is_civil_month_end())
-            .unwrap_or(if months < 0 { Self::MIN } else { Self::MAX })
+            .unwrap_or(if months < 0 {
+                Self(i32::MIN)
+            } else {
+                Self::MAX
+            })
     }
     pub fn imm_date(year: i32, month: u8) -> Result<Self, TimeError> {
         crate::imm_date(year, month)
@@ -279,16 +284,34 @@ impl Date {
     pub fn cds_date(year: i32, month: u8) -> Result<Self, TimeError> {
         crate::cds_date(year, month)
     }
+    /// Add a civil tenor without adjusting for business days or saturating
+    /// at a serial limit. For a market lag use [`crate::BitsetCalendar::try_advance`].
+    pub fn try_add_period(self, p: Period, eom: bool) -> Result<Self, TimeError> {
+        let days = match p {
+            Period::Days(n) | Period::Frequency(n, Frequency::Daily) => i64::from(n),
+            Period::Weeks(n) | Period::Frequency(n, Frequency::Weekly) => 7 * i64::from(n),
+            Period::Frequency(_, Frequency::Once | Frequency::NoFrequency) => {
+                return Err(TimeError::InvalidSchedule(
+                    "advance requires a recurring frequency",
+                ));
+            }
+            _ => return self.shift_months(i64::from(p.months()), eom && self.is_civil_month_end()),
+        };
+        i32::try_from(i64::from(self.0) + days)
+            .map(Self)
+            .map_err(|_| TimeError::OutOfRange)
+    }
+
+    /// Legacy saturating civil addition. Nonrecurring frequencies count as days.
     pub fn add_period(self, p: Period, eom: bool) -> Self {
         match p {
-            Period::Days(n) => self.add_days(n),
-            Period::Weeks(n) | Period::Frequency(n, Frequency::Weekly) => {
-                let serial = i64::from(self.0) + 7 * i64::from(n);
-                Self(serial.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
-            }
-            Period::Frequency(n, Frequency::Daily | Frequency::NoFrequency | Frequency::Once) => {
+            Period::Days(n)
+            | Period::Frequency(n, Frequency::Daily | Frequency::NoFrequency | Frequency::Once) => {
                 self.add_days(n)
             }
+            Period::Weeks(n) | Period::Frequency(n, Frequency::Weekly) => self
+                .try_add_period(p, eom)
+                .unwrap_or(if n < 0 { Self(i32::MIN) } else { Self::MAX }),
             _ => self.add_months(p.months(), eom),
         }
     }

@@ -1,3 +1,4 @@
+use super::evolution::FactorSum;
 use super::{ForwardDynamics, ForwardStep, MarketModelError, finite};
 use ql_ad::Real;
 
@@ -40,25 +41,18 @@ impl<T: Real> ForwardStep<T> {
             k.check_normals(normals)?;
             k.check_forwards(fwds, 0)?;
             let mut next = fwds.to_vec();
-            let mut tail = vec![T::zero(); self.factors()];
+            let mut tail = vec![FactorSum::default(); self.factors()];
             for i in (self.first_alive()..fwds.len()).rev() {
-                let row = k.row(i);
-                let drift = row
-                    .iter()
-                    .zip(&tail)
-                    .fold(T::zero(), |d, (&a, &b)| d - a * b);
+                let drift = -k.drift_dot(i, &tail);
                 let change = finite(k.innovation(i, normals) + drift)?;
                 next[i] = k.updated(i, fwds[i], change);
                 if i == self.first_alive() {
                     break;
                 }
-                let w = if scheme == TerminalForwardScheme::IterativePredictorCorrector {
-                    k.drift_weight(i, fwds[i]) * 0.5 + k.drift_weight(i, next[i]) * 0.5
+                if scheme == TerminalForwardScheme::IterativePredictorCorrector {
+                    k.add_drift_row(i, fwds[i], Some(next[i]), &mut tail);
                 } else {
-                    k.drift_weight(i, k.updated(i, fwds[i], change * 0.5))
-                };
-                for (s, &a) in tail.iter_mut().zip(row) {
-                    *s += w * a;
+                    k.add_drift_row(i, k.updated(i, fwds[i], change * 0.5), None, &mut tail);
                 }
             }
             k.check_forwards(&next, 0)?;

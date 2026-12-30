@@ -4,7 +4,7 @@
 use super::analytic::{
     AnalyticCrossAssetLgmEqHestonEngine, CamHybridHestonCharFunc, DEFAULT_SLABS, GL4_W_HALF, GL4_X,
     HybridSvFactor, SingleSvSlabAvg, assemble_single_sv_slabs, build_slab_panels,
-    default_cam_heston_cos_config, price_strip_from_hybrid_cf,
+    default_cam_heston_cos_config, price_hybrid_strip,
 };
 use super::{
     CamEqComponent, CamFxComponent, CamResult, CrossAssetHestonModel, EqHestonComponent,
@@ -16,10 +16,11 @@ use crate::contour_and_certified_cos::CertifiedCosConfig;
 use crate::cross_asset_model::implied_ts_and_lgm_eq::CrossAssetLgmEqPayoffMode;
 use crate::cross_asset_model::lgm1f::{IrLgm1fParametrization, merge_sorted_knots};
 use crate::cross_asset_model::{
-    CrossAssetCurveProvider, CrossAssetError, integrate_piecewise_1d, validate_correlation_matrix,
+    CrossAssetCurveProvider, CrossAssetError, HwMoments, HwProjection, IntegrationNode,
+    fx_residual, integrate_piecewise_1d, validate_correlation_matrix,
 };
 use nalgebra::{DMatrix, DVector, SymmetricEigen};
-use ql_ad::{Dual, Dual2, Real, TapeScope};
+use ql_ad::{Dual, Dual2, Real, ScaledJetCoeff, TapeScope};
 use ql_curves::YieldTermStructure;
 use ql_math::levenberg_marquardt;
 use ql_vol::black76_price;
@@ -33,7 +34,7 @@ use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssi
 /// First-order forward-mode AD jet over an arbitrary base scalar `T: Real` (`f64`, `Dual`,
 /// `Dual2`, `TapeVar`), computing exact model prices AND exact parameter partials
 /// $\partial P_i / \partial u_a \in T$ in a single pass so the optimality gradient
-/// $G(u, q) = \nabla_u \mathcal{L}(u, q) \in T^p$ propagates exact 1st- and 2nd-order AD lanes.
+/// $G(u, q) = \nabla_u \mathcal{L}(u, q) \in T^p$ propagates the requested derivative order.
 #[derive(Copy, Clone, Debug)]
 struct ForwardJet<T: Real, const P: usize> {
     val: T,
@@ -138,12 +139,12 @@ impl<T: Real, const P: usize> Mul for ForwardJet<T, P> {
 impl<T: Real, const P: usize> Div for ForwardJet<T, P> {
     type Output = Self;
     #[inline]
+    #[allow(clippy::suspicious_arithmetic_impl)]
     fn div(self, rhs: Self) -> Self {
-        let inv = T::one() / rhs.val;
-        let q = self.val * inv;
+        let q = self.val / rhs.val;
         Self {
             val: q,
-            d: std::array::from_fn(|i| (self.d[i] - q * rhs.d[i]) * inv),
+            d: std::array::from_fn(|i| (self.d[i] - q * rhs.d[i]) / rhs.val),
         }
     }
 }
@@ -219,8 +220,38 @@ impl<T: Real, const P: usize> DivAssign for ForwardJet<T, P> {
 
 impl<T: Real, const P: usize> Real for ForwardJet<T, P> {
     #[inline]
+    fn derivative_order() -> usize {
+        T::derivative_order() + 1
+    }
+
     fn needs_second_order() -> bool {
-        true
+        Self::derivative_order() >= 2
+    }
+
+    fn has_nested_derivatives() -> bool {
+        T::derivative_order() > 0
+    }
+
+    // Keep every live factor in a scaled payoff (e.g. strike, discount,
+    // Fourier integral) when taking the parameter tangent.
+    fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
+        let values: Vec<_> = terms.iter().map(|(w, x)| (*w, x.map(|v| v.val))).collect();
+        let val = T::sum_products(&values);
+        let mut tangents = Vec::new();
+        let d = std::array::from_fn(|i| {
+            tangents.clear();
+            for ((_, x), &(w, values)) in terms.iter().zip(&values) {
+                for (j, f) in x.iter().enumerate() {
+                    if !super::passive_zero(f.d[i]) {
+                        let mut term = values;
+                        term[j] = f.d[i];
+                        tangents.push((w, term));
+                    }
+                }
+            }
+            T::sum_products(&tangents)
+        });
+        Self { val, d }
     }
 
     #[inline]
@@ -638,9 +669,27 @@ struct CalibPanelPoint<T: Real> {
 
 #[derive(Clone, Debug)]
 struct CalibSlabData<T: Real> {
-    dt: f64,
-    mid: f64,
-    pts: [CalibPanelPoint<T>; 4],
+    avg: SingleSvSlabAvg<T>,
+    fx_cov_terms: Vec<(f64, T, T, T)>,
+}
+
+impl<T: Real> CalibSlabData<T> {
+    fn new(dt: f64, mid: f64, pts: [CalibPanelPoint<T>; 4], hw: Option<HwMoments<T>>) -> Self {
+        let avg = SingleSvSlabAvg::new(
+            dt,
+            mid,
+            hw,
+            pts.each_ref()
+                .map(|p| (p.eta, p.vg, p.bgx, p.bgv, p.muv, p.qs)),
+        );
+        let mut fx_cov_terms = Vec::new();
+        for (p, qw) in pts.into_iter().zip(GL4_W_HALF) {
+            for (kf, svf, w) in p.fx_cov_terms {
+                fx_cov_terms.push((p.u, kf, svf, w * (qw * dt)));
+            }
+        }
+        Self { avg, fx_cov_terms }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -793,49 +842,18 @@ fn eval_group_prices_and_targets<U: Real, M: Real>(
             .slabs
             .iter()
             .map(|s| {
-                let dt = s.dt;
-                let (mut eta_sq, mut eta, mut vg, mut bgx, mut bgv, mut muv, mut qs) = (
-                    U::zero(),
-                    U::zero(),
-                    U::zero(),
-                    U::zero(),
-                    U::zero(),
-                    U::zero(),
-                    U::zero(),
-                );
-                for (pt, &qw) in s.pts.iter().zip(&GL4_W_HALF) {
-                    let e_u = lift_m(pt.eta);
-                    eta_sq += e_u * e_u * qw;
-                    eta += e_u * qw;
-                    vg += lift_m(pt.vg) * qw;
-                    bgx += lift_m(pt.bgx) * qw;
-                    bgv += lift_m(pt.bgv) * qw;
-                    muv += lift_m(pt.muv) * qw;
-                    qs += lift_m(pt.qs) * qw;
-                    for &(kf, svf, weight_cov) in &pt.fx_cov_terms {
-                        fx_cov_integral += lift_m(weight_cov)
-                            * sqrt_v_pair_covariance(
-                                kappa,
-                                sigma_v,
-                                lift_m(kf),
-                                lift_m(svf),
-                                U::one(),
-                                pt.u,
-                            )
-                            * (qw * dt);
-                    }
+                for &(u, kf, svf, weight_cov) in &s.fx_cov_terms {
+                    fx_cov_integral += lift_m(weight_cov)
+                        * sqrt_v_pair_covariance(
+                            kappa,
+                            sigma_v,
+                            lift_m(kf),
+                            lift_m(svf),
+                            U::one(),
+                            u,
+                        );
                 }
-                SingleSvSlabAvg {
-                    dt,
-                    u_rel: s.mid,
-                    eta_sq,
-                    eta,
-                    vg,
-                    bgx,
-                    bgv,
-                    muv,
-                    qs,
-                }
+                s.avg.map(&lift_m)
             })
             .collect();
         let (cf, q_log_base) = assemble_single_sv_slabs(
@@ -867,28 +885,30 @@ fn eval_group_prices_and_targets<U: Real, M: Real>(
     let scale = lift_m(group.scale);
     let strikes_u: Vec<U> = group.strikes.iter().copied().map(&lift_m).collect();
 
-    // Price calls via shared strip, then convert any put quotes via exact put-call parity!
-    let (calls, _) =
-        price_strip_from_hybrid_cf(&cf, eff_fwd, df, &strikes_u, true, cos_config, false)?;
+    let mut model_prices = price_hybrid_strip(
+        &cf,
+        eff_fwd,
+        df,
+        &strikes_u,
+        |i| group.is_calls[i],
+        cos_config,
+    )?;
     let exp_u = U::from_f64(tau);
-    let mut model_prices = Vec::with_capacity(calls.len());
-    let mut target_prices = Vec::with_capacity(calls.len());
-    for (((&c_px, &k), &is_call), &q_kind) in calls
-        .iter()
-        .zip(&strikes_u)
-        .zip(&group.is_calls)
-        .zip(&group.quotes)
-    {
-        let raw = if is_call {
-            c_px
-        } else {
-            c_px - df * (eff_fwd - k)
-        };
-        model_prices.push(scale * raw);
-        let tp = match q_kind {
+    let mut target_prices = Vec::with_capacity(model_prices.len());
+    for (i, p) in model_prices.iter_mut().enumerate() {
+        *p *= scale;
+        let tp = match group.quotes[i] {
             CamHestonSmileQuoteKind::Price(p) => lift_m(p),
             CamHestonSmileQuoteKind::BlackVol(v) => {
-                scale * black76_price(eff_fwd, k, lift_m(v), exp_u, df, is_call)
+                scale
+                    * black76_price(
+                        eff_fwd,
+                        strikes_u[i],
+                        lift_m(v),
+                        exp_u,
+                        df,
+                        group.is_calls[i],
+                    )
             }
         };
         target_prices.push(tp);
@@ -915,7 +935,7 @@ struct SmileCalibrationCoreOutput<T: Real> {
 }
 
 /// Core Levenberg–Marquardt + damped Newton optimality polish + SVD conditioning check +
-/// exact 1st- & 2nd-order `<T: Real>` optimality IFT lift shared by FX and EQ smile calibrators.
+/// optimality IFT lift shared by FX and EQ smile calibrators.
 #[allow(clippy::too_many_arguments)]
 fn run_smile_calibration_core<T: Real, const P: usize>(
     groups: &[CalibExpiryGroup<T>],
@@ -1208,11 +1228,10 @@ fn run_smile_calibration_core<T: Real, const P: usize>(
         None
     };
 
-    // Exact 1st- and 2nd-order <T: Real> IFT lift via residual-centering Newton passes
-    // on the exact optimality gradient G(u_t, q_t) = 0 evaluated via ForwardJet<T, P>!
+    // Each correction uses the fixed primal Hessian inverse and recovers
+    // one order of the stationarity condition.
     let mut u_t: [T; P] = std::array::from_fn(|a| T::from_f64(u_star[a]));
-    let passes = if T::needs_second_order() { 2 } else { 1 };
-    for _ in 0..passes {
+    for _ in 0..T::derivative_order() {
         let u_jet: [ForwardJet<T, P>; P] =
             std::array::from_fn(|a| ForwardJet::<T, P>::variable(u_t[a], a));
         let (v0_j, kappa_j, theta_j, sigma_v_j, rho_j) = unpack_unconstrained_heston(
@@ -1482,8 +1501,15 @@ pub fn calibrate_cam_fx_heston_smile<T: Real>(
             let ir_zero =
                 ir_dom.is_passive_zero_on(0.0, expiry) && ir_for.is_passive_zero_on(0.0, expiry);
             let is_pure = ir_zero && initial_fx.has_unit_vol_scale();
-            let h0_t = ir_dom.h(expiry);
-            let hc_t = ir_for.h(expiry);
+            let dom_loading = ir_dom.bond_loading(expiry);
+            let c_loading = ir_for.bond_loading(expiry);
+            let hw = HwProjection::fx(
+                (ir_dom, rho_dom_fx, rho_dom_var),
+                (ir_for, rho_for_fx, rho_for_var),
+                rho_dom_for,
+                0.,
+                expiry,
+            );
 
             let panels = if is_pure {
                 Vec::new()
@@ -1495,15 +1521,15 @@ pub fn calibrate_cam_fx_heston_smile<T: Real>(
                 .map(|(a, b)| {
                     let dt = b - a;
                     let mid = 0.5 * (a + b);
-                    let half = 0.5 * dt;
                     let pts = std::array::from_fn(|idx| {
-                        let u = mid + half * GL4_X[idx];
-                        let g0 = (h0_t - ir_dom.h(u)) * ir_dom.alpha(u);
-                        let gc = (hc_t - ir_for.h(u)) * ir_for.alpha(u);
+                        let node = IntegrationNode::new(a, b, GL4_X[idx]);
+                        let u = node.time;
+                        let g0 = dom_loading(node);
+                        let gc = c_loading(node);
                         CalibPanelPoint {
                             u,
                             eta: initial_fx.vol_scale(u),
-                            vg: g0 * g0 + gc * gc - rho_dom_for * g0 * gc * 2.0,
+                            vg: fx_residual(g0, gc, rho_dom_for, rho_dom_fx, rho_for_fx),
                             bgx: rho_dom_fx * g0 - rho_for_fx * gc,
                             bgv: rho_dom_var * g0 - rho_for_var * gc,
                             muv: rho_dom_var * g0,
@@ -1511,7 +1537,7 @@ pub fn calibrate_cam_fx_heston_smile<T: Real>(
                             fx_cov_terms: Vec::new(),
                         }
                     });
-                    CalibSlabData { dt, mid, pts }
+                    CalibSlabData::new(dt, mid, pts, hw.map(|h| h.moments(a, b)))
                 })
                 .collect();
 
@@ -1665,8 +1691,8 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
 
             let ir_c = &model.ir[c];
             let ir_d = &model.ir[d];
-            let hc_t = ir_c.h(expiry);
-            let hd_t = ir_d.h(expiry);
+            let c_loading = ir_c.bond_loading(expiry);
+            let d_loading = ir_d.bond_loading(expiry);
             let f_zc = model.ir_factor_idx(c);
             let f_zd = model.ir_factor_idx(d);
             let rho_zc_s = model.corr[f_zc][f_s];
@@ -1675,28 +1701,32 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
             let rho_zd_v = model.corr[f_zd][f_v];
             let rho_zc_zd = model.corr[f_zc][f_zd];
 
-            let is_pure = matches!(mode, CrossAssetLgmEqPayoffMode::Native)
-                || (c == d && !matches!(mode, CrossAssetLgmEqPayoffMode::Quanto { .. }));
+            let is_pure = matches!(mode, CrossAssetLgmEqPayoffMode::Native) || c == d;
+            let hw = if is_pure {
+                HwProjection::equity(ir_c, rho_zc_s, rho_zc_v, 0., expiry)
+            } else {
+                None
+            };
             let is_pure =
                 is_pure && ir_c.is_passive_zero_on(0.0, expiry) && eq.has_unit_vol_scale();
 
             let extra_quanto_log = if has_quanto_drift {
-                integrate_piecewise_1d(0.0, expiry, &knots, rate, |u| {
-                    let gc = (hc_t - ir_c.h(u)) * ir_c.alpha(u);
-                    let gd = (hd_t - ir_d.h(u)) * ir_d.alpha(u);
+                integrate_piecewise_1d(0.0, expiry, &knots, rate, |node| {
+                    let gc = c_loading(node);
+                    let gd = d_loading(node);
                     let mut q_zc = rho_zc_zd * gd - gc;
                     if c > 0 {
                         let fx_c = c - 1;
                         let f_xc = model.fx_spot_factor_idx(fx_c);
                         let (sig_fx, _) =
-                            eng.fx_vol_proxy_at(fx_c, 0.0, expiry, u, &x0, &fx_go_cache);
+                            eng.fx_vol_proxy_at(fx_c, 0.0, gd, node, &x0, &fx_go_cache);
                         q_zc += model.corr[f_zc][f_xc] * sig_fx;
                     }
                     if d > 0 {
                         let fx_d = d - 1;
                         let f_xd = model.fx_spot_factor_idx(fx_d);
                         let (sig_fx, _) =
-                            eng.fx_vol_proxy_at(fx_d, 0.0, expiry, u, &x0, &fx_go_cache);
+                            eng.fx_vol_proxy_at(fx_d, 0.0, gd, node, &x0, &fx_go_cache);
                         q_zc -= model.corr[f_zc][f_xd] * sig_fx;
                     }
                     -(gc * q_zc)
@@ -1715,32 +1745,13 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
                 .map(|(a, b)| {
                     let dt = b - a;
                     let mid = 0.5 * (a + b);
-                    let half = 0.5 * dt;
                     let pts = std::array::from_fn(|idx| {
-                        let u = mid + half * GL4_X[idx];
+                        let node = IntegrationNode::new(a, b, GL4_X[idx]);
+                        let u = node.time;
                         let eta = eq.vol_scale(u);
                         if matches!(mode, CrossAssetLgmEqPayoffMode::Composite) && c != d {
-                            let gd = (hd_t - ir_d.h(u)) * ir_d.alpha(u);
-                            let mut g_loads = [(0usize, T::zero()); 3];
-                            g_loads[0] = (f_zd, gd);
-                            let mut g_len = 1;
-                            if c > 0 {
-                                g_loads[g_len] = (
-                                    model.fx_spot_factor_idx(c - 1),
-                                    model.fx[c - 1].as_bs().unwrap().sigma(u),
-                                );
-                                g_len += 1;
-                            }
-                            if d > 0 {
-                                g_loads[g_len] = (
-                                    model.fx_spot_factor_idx(d - 1),
-                                    -model.fx[d - 1].as_bs().unwrap().sigma(u),
-                                );
-                                g_len += 1;
-                            }
-                            let vg = eng.sparse_inner(&g_loads[..g_len], &g_loads[..g_len]);
-                            let bgx = eng.sparse_inner(&g_loads[..g_len], &[(f_s, T::one())]);
-                            let bgv = eng.sparse_inner(&g_loads[..g_len], &[(f_v, T::one())]);
+                            let gd = d_loading(node);
+                            let (vg, bgx, bgv) = eng.composite_projection(u, gd);
                             CalibPanelPoint {
                                 u,
                                 eta,
@@ -1752,8 +1763,8 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
                                 fx_cov_terms: Vec::new(),
                             }
                         } else if has_quanto_drift {
-                            let gc = (hc_t - ir_c.h(u)) * ir_c.alpha(u);
-                            let gd = (hd_t - ir_d.h(u)) * ir_d.alpha(u);
+                            let gc = c_loading(node);
+                            let gd = d_loading(node);
                             let mut qs = rho_zd_s * gd - rho_zc_s * gc;
                             let mut muv = rho_zd_v * gd;
                             let mut fx_cov_terms = Vec::new();
@@ -1761,7 +1772,7 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
                                 let fx_c = c - 1;
                                 let f_xc = model.fx_spot_factor_idx(fx_c);
                                 let (sig_fx, sv_info) =
-                                    eng.fx_vol_proxy_at(fx_c, 0.0, expiry, u, &x0, &fx_go_cache);
+                                    eng.fx_vol_proxy_at(fx_c, 0.0, gd, node, &x0, &fx_go_cache);
                                 qs += model.corr[f_s][f_xc] * sig_fx;
                                 muv += model.corr[f_v][f_xc] * sig_fx;
                                 if let Some((kf, svf, f_vf, eta_f)) = sv_info {
@@ -1777,7 +1788,7 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
                                 let fx_d = d - 1;
                                 let f_xd = model.fx_spot_factor_idx(fx_d);
                                 let (sig_fx, sv_info) =
-                                    eng.fx_vol_proxy_at(fx_d, 0.0, expiry, u, &x0, &fx_go_cache);
+                                    eng.fx_vol_proxy_at(fx_d, 0.0, gd, node, &x0, &fx_go_cache);
                                 qs -= model.corr[f_s][f_xd] * sig_fx;
                                 muv -= model.corr[f_v][f_xd] * sig_fx;
                                 if let Some((kf, svf, f_vf, eta_f)) = sv_info {
@@ -1792,7 +1803,7 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
                             CalibPanelPoint {
                                 u,
                                 eta,
-                                vg: gc * gc,
+                                vg: gc * gc * (T::one() - rho_zc_s) * (T::one() + rho_zc_s),
                                 bgx: rho_zc_s * gc,
                                 bgv: rho_zc_v * gc,
                                 muv,
@@ -1800,11 +1811,11 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
                                 fx_cov_terms,
                             }
                         } else {
-                            let gc = (hc_t - ir_c.h(u)) * ir_c.alpha(u);
+                            let gc = c_loading(node);
                             CalibPanelPoint {
                                 u,
                                 eta,
-                                vg: gc * gc,
+                                vg: gc * gc * (T::one() - rho_zc_s) * (T::one() + rho_zc_s),
                                 bgx: rho_zc_s * gc,
                                 bgv: rho_zc_v * gc,
                                 muv: rho_zc_v * gc,
@@ -1813,7 +1824,7 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
                             }
                         }
                     });
-                    CalibSlabData { dt, mid, pts }
+                    CalibSlabData::new(dt, mid, pts, hw.map(|h| h.moments(a, b)))
                 })
                 .collect();
 

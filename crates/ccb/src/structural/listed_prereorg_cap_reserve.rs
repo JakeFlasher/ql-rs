@@ -884,6 +884,7 @@ fn session(calendar: &ChinaExchangeCalendar, date: Date) -> Result<bool, CbPrici
 }
 fn controller(c: &ListedReorgControlV16) -> Result<bool, CbPricingError> {
     if c.prohibited_control_vehicle
+        || c.controls_after && c.no_controller_after
         || c.post_holding_fraction
             .checked_cmp(&ExactRatio::integer(1))?
             .is_gt()
@@ -1978,7 +1979,7 @@ fn transfer_title(
     s: &mut ListedReorgSnapshotV16,
     from: &ListedReorgAccountIdV16,
     target: &ListedReorgPropertyV16,
-) -> Result<(), CbPricingError> {
+) -> Result<InstitutionalInstant, CbPricingError> {
     let i = s
         .property
         .iter()
@@ -1994,6 +1995,7 @@ fn transfer_title(
     if original.transferable_from > s.at.date {
         return Err(unavailable("title remains transfer locked"));
     }
+    let registered_at = original.registered_at.clone();
     if original.interval.start < target.interval.start {
         let mut p = original.clone();
         p.interval.end = target.interval.start;
@@ -2019,7 +2021,58 @@ fn transfer_title(
                 &b.account,
             ))
     });
-    Ok(())
+    Ok(registered_at)
+}
+
+// Funding and issuance alone do not deliver an investor's shares. Only
+// completed transfers of new title outside the debt settlement count.
+fn settled_subscriptions(
+    c: &W16K3bConfigV16,
+    s: &ListedReorgSnapshotV16,
+    p: &ListedReorgPlanV16,
+) -> Result<ExactRatio, CbPricingError> {
+    let mut due = BTreeMap::<&ActorIdV11, u64>::new();
+    let mut paid = zero();
+    for id in &p.investors {
+        let offer = c
+            .investors
+            .iter()
+            .find(|i| i.offer_id == *id)
+            .ok_or_else(|| invalid("unknown investor offer"))?;
+        let shares = due.entry(&offer.actor).or_default();
+        *shares = shares.checked_add(offer.shares).ok_or_else(v11_numeric)?;
+        let funding = s
+            .funded_fen
+            .get(id)
+            .ok_or_else(|| unavailable("missing subscription"))?;
+        if !same(funding, &offer.subscription_fen)? {
+            return Err(invalid("investor subscription changed after funding"));
+        }
+        paid = paid.plus(funding)?;
+    }
+    let cap = &p.capitalization;
+    let lot = tag("capitalization", &cap.id);
+    for o in c.obligations.iter().filter(|o| {
+        o.plan == p.id
+            && o.root.is_none()
+            && o.payer == cap.suspense_account
+            && s.performed.contains(&o.id)
+    }) {
+        if let Some(shares) = due.get_mut(&account(c, &o.beneficiary)?.owner) {
+            for title in &o.property {
+                if title.security == cap.security && title.interval.lot_id == lot {
+                    // The same owner can also receive gratuitous shares.
+                    *shares = shares.saturating_sub(
+                        u64::try_from(quantity(&title.interval)?).map_err(|_| v11_numeric())?,
+                    );
+                }
+            }
+        }
+    }
+    if due.values().any(|q| *q > 0) {
+        return Err(unavailable("undelivered subscribed shares"));
+    }
+    Ok(paid)
 }
 fn perform_credit(
     s: &mut ListedReorgSnapshotV16,
@@ -2057,6 +2110,7 @@ fn perform_credit(
 fn process_event(
     c: &W16K3bConfigV16,
     s: &mut W16K3bStateV16,
+    cash_open: bool,
     e: &ListedReorgPublicEventV16,
 ) -> Result<(), CbPricingError> {
     match e {
@@ -2294,7 +2348,13 @@ fn process_event(
                     .cash_fen
                     .get(&i.escrow_account)
                     .ok_or_else(|| invalid("missing escrow"))?;
+                if q > 0 && !cash_open {
+                    return Err(unavailable("escrow refund requires open cash settlement"));
+                }
                 move_cash(&mut s.snapshot, &i.escrow_account, &i.account, q)?;
+                if !s.processed.contains(&tag("fund", &i.offer_id)) {
+                    s.snapshot.funded_fen.remove(&i.offer_id);
+                }
             }
             s.snapshot.phase = ListedReorgPhaseV16::PreReorgEnded;
         }
@@ -2570,32 +2630,39 @@ fn act(
                     "trust performance requires scoped enforcement, not ordinary estate payment",
                 ));
             }
+            let beneficiary = account(c, &o.beneficiary)?;
+            let investor = c
+                .investors
+                .iter()
+                .find(|i| i.actor == beneficiary.owner && p.investors.contains(&i.offer_id));
             for title in &o.property {
-                if title.account != o.beneficiary
+                if o.payer == o.beneficiary
+                    || title.account != o.beneficiary
                     || title.registered_at != n.at
-                    || title.domain != account(c, &title.account)?.domain
+                    || title.domain != beneficiary.domain
                 {
                     return Err(invalid("registration account/time mismatch"));
                 }
-                if let Some(i) = c.investors.iter().find(|i| {
-                    i.actor
-                        == account(c, &o.beneficiary)
-                            .map(|a| a.owner.clone())
-                            .unwrap_or_else(|_| actor.clone())
-                        && p.investors.contains(&i.offer_id)
-                }) {
+                let source_registration = transfer_title(&mut s.snapshot, &o.payer, title)?;
+                if let Some(i) = investor {
                     let lock = title.lockup.as_ref().ok_or_else(|| {
                         invalid("investor registration lacks transfer/indirect-management lock")
                     })?;
+                    let minted = title.interval.lot_id
+                        == tag("capitalization", &p.capitalization.id)
+                        && title.security == p.capitalization.security;
                     if lock.control != i.control
                         || lock.commercial_role != i.role
                         || lock.contractual_months < i.contractual_lock_months
                         || !lock.is_reorg_investor
+                        || minted
+                            && (lock.original_shares
+                                || lock.acquired_at < source_registration
+                                || lock.acquired_at > title.registered_at)
                     {
                         return Err(invalid("investor lock terms mismatch"));
                     }
                 }
-                transfer_title(&mut s.snapshot, &o.payer, title)?;
             }
             move_cash(
                 &mut s.snapshot,
@@ -2922,11 +2989,7 @@ fn act(
                 return Err(unavailable("unperformed completion conditions"));
             }
             let actual_credit = sum(p.treatments.iter().map(|t| &t.share_credit_fen))?;
-            let actual_cash = sum(c
-                .investors
-                .iter()
-                .filter(|i| p.investors.contains(&i.offer_id))
-                .map(|i| &i.subscription_fen))?;
+            let actual_cash = settled_subscriptions(c, &s.snapshot, p)?;
             if !same(&actual_credit, &p.ex_rights.actual_debt_offset_fen)?
                 || !same(&actual_cash, &p.ex_rights.actual_issuer_subscription_fen)?
             {
@@ -3184,7 +3247,7 @@ fn enter(
     out.history.push(HistoryStepV11::Arrive { node: n.index });
     for e in &n.events {
         if !matches!(e, ListedReorgPublicEventV16::Approval { .. }) {
-            process_event(c, &mut out, e)?;
+            process_event(c, &mut out, n.cash_open, e)?;
         }
     }
     validate_listed_prereorg_v16(c, &out)?;
@@ -3221,7 +3284,7 @@ fn finish(
     let mut out = s.clone();
     for e in &n.events {
         if matches!(e, ListedReorgPublicEventV16::Approval { .. }) {
-            process_event(c, &mut out, e)?;
+            process_event(c, &mut out, n.cash_open, e)?;
         }
     }
     validate_listed_prereorg_v16(c, &out)?;

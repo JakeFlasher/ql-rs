@@ -627,6 +627,338 @@ fn clipped_hazard_volatility_and_recovery_use_realized_spans() {
     }
 }
 
+fn deterministic_engines() -> [CbModel; 6] {
+    [
+        model(),
+        CbModel::WillowTree(WillowTreeConfig {
+            steps_per_year: 15,
+            spatial_nodes: 9,
+            ..Default::default()
+        }),
+        CbModel::AfvPde(AfvPdeConfig {
+            spot_nodes: 41,
+            time_steps: 30,
+            smoothing_width: 0.,
+            ..Default::default()
+        }),
+        CbModel::Ctmc(CtmcConfig {
+            state_count: 41,
+            time_steps: 30,
+            ..Default::default()
+        }),
+        CbModel::TwoFactor(TwoFactorCbConfig {
+            spot_nodes: 41,
+            time_steps: 30,
+            rate_volatility: 0.,
+            ..Default::default()
+        }),
+        CbModel::Lsmc(LsmcConfig {
+            num_paths: 32,
+            ..Default::default()
+        }),
+    ]
+}
+
+#[test]
+fn maturity_coupon_cannot_change_a_cash_conversion_tie() {
+    // At parity a one-ulp error from (redemption + coupon) - coupon used
+    // to reclassify the entire principal as equity.
+    let (c, mut m) = fixture_with_face(10., 1000.);
+    let mut spec = c.spec.spec;
+    spec.coupons[0].kind = CouponKind::Fixed { rate: 0.025 };
+    spec.conversion.window_start = spec.maturity_date;
+    let c = resolve_contract(
+        spec.validate().unwrap(),
+        &c.calendar,
+        c.valuation_date,
+        None,
+    )
+    .unwrap();
+    m.discount_curve.discounts.fill(1.);
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.;
+    let coupon = c.coupons[0].amount.unwrap();
+    let mut req = request(model(), false);
+    req.diagnostics.include_probabilities = true;
+    for hazard in [0., 0.25] {
+        m.credit_curve.as_mut().unwrap().hazard_rates.fill(hazard);
+        for engine in deterministic_engines() {
+            req.model = engine;
+            let report = try_price_cb(&c, &m, &req).unwrap();
+            if matches!(engine, CbModel::TfLattice(_) | CbModel::WillowTree(_)) || hazard == 0. {
+                let expected = 400. + (600. + coupon) * (-hazard).exp();
+                assert!(
+                    (report.model_price - expected).abs() < 1e-8,
+                    "{engine:?} {} vs {expected}",
+                    report.model_price
+                );
+            }
+            assert!(
+                (report.bond_floor - report.model_price).abs() < 1e-8,
+                "{engine:?} floor {}",
+                report.bond_floor
+            );
+            assert_eq!(
+                report.diagnostics.probabilities.conversion, 0.,
+                "{engine:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ad_lattice_and_coupon_preserve_face_units() {
+    let (contract, m) = fixture(10.);
+    let quote = |face| {
+        let mut spec = contract.spec.spec.clone();
+        spec.face_per_unit = face;
+        spec.conversion.initial_ratio = face / 10.;
+        let c = resolve_contract(
+            spec.validate().unwrap(),
+            &contract.calendar,
+            contract.valuation_date,
+            None,
+        )
+        .unwrap();
+        let expected = 0.02 * 366. / 365.;
+        assert!((c.coupons[0].amount.unwrap() / face - expected).abs() < 1e-15);
+        lattice_ad_cb_greeks(&c, &m, 24, 0.01).unwrap()
+    };
+    let base = quote(100.);
+    for face in [1e-20, 1e-200, 1e200] {
+        let scaled = quote(face);
+        for (x, y) in [
+            (scaled.total_price, base.total_price),
+            (scaled.bond_floor, base.bond_floor),
+            (scaled.delta, base.delta),
+            (scaled.gamma, base.gamma),
+            (scaled.vega, base.vega),
+            (scaled.rho, base.rho),
+            (scaled.omicron_credit, base.omicron_credit),
+        ] {
+            assert!((x - y).abs() < 1e-9 * (1. + y.abs()), "{face:e} {x} vs {y}");
+        }
+    }
+}
+
+#[test]
+fn quoted_share_units_leave_parity_payoff_and_risk_unchanged() {
+    let (base, mut m) = fixture(10.);
+    let req = request(model(), false);
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.;
+    m.discount_curve.discounts.fill(1.);
+    m.credit_curve.as_mut().unwrap().hazard_rates.fill(0.);
+    for unit in [1., 1e-8, 1e-10, 1e-14] {
+        let mut spec = base.spec.spec.clone();
+        spec.coupons.clear();
+        spec.conversion.window_start = spec.maturity_date;
+        spec.conversion.initial_price *= unit;
+        spec.conversion.initial_ratio /= unit;
+        let bond = resolve_contract(
+            spec.validate().unwrap(),
+            &base.calendar,
+            base.valuation_date,
+            None,
+        )
+        .unwrap();
+        m.spot = 12. * unit;
+        m.equity_surface.as_mut().unwrap().spot = m.spot;
+        for engine in deterministic_engines() {
+            let report = try_price_cb(
+                &bond,
+                &m,
+                &CbPricingRequest {
+                    model: engine,
+                    ..req
+                },
+            )
+            .unwrap();
+            assert!(
+                (report.model_price - 120.).abs() < 1e-10,
+                "unit {unit:e} {engine:?} {}",
+                report.model_price
+            );
+        }
+        let lattice = lattice_ad_cb_greeks(&bond, &m, 24, 1e-5).unwrap();
+        let smooth = smooth_ad_cb_greeks(&bond, &m, 1e-5).unwrap();
+        for (price, delta, chi) in [
+            (
+                lattice.total_price,
+                lattice.delta,
+                lattice.chi_conversion_price,
+            ),
+            (
+                smooth.approx_price,
+                smooth.delta,
+                smooth.chi_conversion_price,
+            ),
+        ] {
+            assert!((price - 120.).abs() < 1e-10);
+            assert!((delta * unit - 10.).abs() < 1e-10);
+            assert!((chi * unit + 12.).abs() < 1e-10);
+        }
+        // Symmetric relative conversion-price bumps give this exact secant.
+        let risk = compute_extended_cb_greeks(&bond, &m, &req).unwrap();
+        assert!((risk.base.delta * unit - 10.).abs() < 1e-10);
+        let expected = -12. / (1. - req.risk.spot_bump.powi(2));
+        assert!(
+            (risk.chi_conversion_price * unit - expected).abs() < 1e-9,
+            "unit {unit:e} {}",
+            risk.chi_conversion_price * unit
+        );
+    }
+}
+
+fn spot_samples(
+    c: &ResolvedConvertibleBond,
+    m: &ConvertibleMarketSnapshot,
+    quotes: &[(f64, f64)],
+    unit: f64,
+) -> CbSurrogateDataset {
+    let records = quotes
+        .iter()
+        .map(|&(spot, price)| {
+            let mut query = m.clone();
+            query.spot = spot;
+            query.equity_surface.as_mut().unwrap().spot = spot;
+            extract_cb_feature_record(c, &query, price * unit, 90. * unit, (price - 90.) * unit)
+        })
+        .collect::<Vec<_>>();
+    let a = &records[0];
+    CbSurrogateDataset {
+        event_state_key: a.event_state_key.clone(),
+        event_state_version: a.event_state_version.clone(),
+        spot_bounds: (a.spot, records.last().unwrap().spot),
+        vol_bounds: (a.flat_volatility, a.flat_volatility),
+        rate_bounds: (a.zero_rate_1y, a.zero_rate_1y),
+        credit_bounds: (a.hazard_rate_1y, a.hazard_rate_1y),
+        records,
+    }
+}
+
+#[test]
+fn surrogate_empirical_error_scales_with_the_quoted_cash_unit() {
+    let (c, m) = fixture(10.);
+    for unit in [1., 1e-200, 1e200] {
+        let data = spot_samples(&c, &m, &[(9., 100.), (10., 102.), (11., 100.)], unit);
+        let fit = train_cb_chebyshev_surrogate(&data, &data.records[..1], 1, 1e-12, unit, model())
+            .unwrap();
+        // The best affine fit is the constant mean, 100 + 2/3.
+        let expected = (8_f64 / 9.).sqrt();
+        assert!((fit.in_sample_rmse / unit - expected).abs() < 1e-10);
+        assert!((fit.certified_error_envelope / unit - expected).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn chebyshev_training_and_pricing_share_the_same_exact_box() {
+    let (c, m) = fixture(10.);
+    let req = request(model(), false);
+    for width in [1, 9] {
+        let shifted = |offset| {
+            let mut query = m.clone();
+            query.spot = f64::from_bits(m.spot.to_bits() + offset);
+            query.equity_surface.as_mut().unwrap().spot = query.spot;
+            query
+        };
+        // A two-point affine price reveals a rounded midpoint or a discarded axis.
+        let data = spot_samples(&c, &m, &[(m.spot, 100.), (shifted(width).spot, 101.)], 1.);
+        let fit =
+            train_cb_chebyshev_surrogate(&data, &data.records, 1, 1e-12, 1., model()).unwrap();
+        let price = |query| price_cb_with_certified_surrogate(&fit, &c, query, &req).unwrap();
+        let fast = price(&m);
+        assert!(!fast.fallback_triggered);
+        assert!((fast.model_price - 100.).abs() < 1e-9);
+        let span = data.spot_bounds.1 - data.spot_bounds.0;
+        assert!((fast.delta * span - 1.).abs() < 1e-9);
+        assert!(price(&shifted(width + 1)).fallback_triggered);
+    }
+}
+
+#[test]
+fn surrogate_revalidates_empirical_prices_and_typed_requests() {
+    let (c, m) = fixture(10.);
+    let req = request(model(), false);
+    let scenarios = [0.9, 1., 1.1].map(|spot_multiplier| CbScenarioPerturbation {
+        spot_multiplier,
+        vol_shift: 0.,
+        rate_shift: 0.,
+        credit_spread_shift: 0.,
+    });
+    let data =
+        generate_cb_surrogate_dataset(&c, &m, &scenarios, model(), &req.diagnostics).unwrap();
+    let train = |records: &[CbFeatureRecord]| {
+        train_cb_chebyshev_surrogate(&data, records, 1, 1e-8, 100., model())
+    };
+    let fitted = train(&data.records).unwrap();
+    let evaluate = |s: &CbChebyshevSurrogate, r: &CbPricingRequest| {
+        price_cb_with_certified_surrogate(s, &c, &m, r)
+    };
+    assert!(!evaluate(&fitted, &req).unwrap().fallback_triggered);
+    for mut bad in [
+        req,
+        CbPricingRequest {
+            clean_price: Some(f64::NAN),
+            ..req
+        },
+    ] {
+        if bad.clean_price.is_none() {
+            bad.risk.spot_bump = 0.;
+        }
+        assert!(matches!(
+            try_price_cb(&c, &m, &bad),
+            Err(CbPricingError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            evaluate(&fitted, &bad),
+            Err(CbPricingError::InvalidRequest(_))
+        ));
+    }
+    for i in 0..5 {
+        let mut sample = data.records[0].clone();
+        match i {
+            0 => sample.trusted_model_price = f64::NAN,
+            1 => sample.trusted_bond_floor = f64::NAN,
+            2 => sample.spot = f64::NAN,
+            3 => sample.spot = data.records[1].spot,
+            _ => sample.trusted_equity_value = f64::NAN,
+        }
+        assert!(
+            matches!(train(&[sample]), Err(CbPricingError::InvalidRequest(_))),
+            "bad sample {i}"
+        );
+    }
+    let mut broken = fitted.clone();
+    broken.multi_indices.clear();
+    broken.price_coefficients.clear();
+    broken.bond_floor_coefficients.clear();
+    assert!(matches!(
+        evaluate(&broken, &req),
+        Err(CbPricingError::InvalidRequest(_))
+    ));
+    let mut stale = fitted.clone();
+    stale.held_out_max_abs_error = 1e7;
+    let rejected = evaluate(&stale, &req).unwrap();
+    assert!(rejected.fallback_triggered);
+    assert_eq!(
+        rejected.model_price,
+        try_price_cb(&c, &m, &req).unwrap().model_price
+    );
+    for bounds in [(1., 1_000.), (10., 10.)] {
+        let mut invalid = data.clone();
+        invalid.spot_bounds = bounds;
+        assert!(matches!(
+            train_cb_chebyshev_surrogate(&invalid, &data.records, 1, 1e-8, 100., model()),
+            Err(CbPricingError::InvalidRequest(_))
+        ));
+    }
+    let mut invalid = fitted.clone();
+    invalid.multi_indices[0] = invalid.multi_indices[1];
+    assert!(matches!(
+        evaluate(&invalid, &req),
+        Err(CbPricingError::InvalidRequest(_))
+    ));
+}
+
 #[test]
 fn surrogate_hazard_units_and_full_state_identity_match_fallback() {
     let (c, m) = fixture(13.0);
@@ -1164,18 +1496,694 @@ fn capital_structure_cds_jacobian_neutralizes_one_bp_hazard_and_spread_shock() {
 #[test]
 fn unrepresentable_bumps_are_rejected_instead_of_returning_nonfinite_greeks() {
     let (c, m) = fixture(10.0);
-    for dimension in 0..4 {
+    for dimension in 0..5 {
         let mut req = request(model(), true);
         match dimension {
             0 => req.risk.vol_bump = 1e-20,
             1 => req.risk.spot_bump = 1e-20,
             2 => req.risk.rate_bump = 1e-20,
+            3 => req.risk.spot_bump = 1e-16,
             _ => req.risk.credit_bump = 1e-20,
         }
         assert!(matches!(
             try_price_cb(&c, &m, &req),
             Err(CbPricingError::InvalidRequest(_))
         ));
+    }
+}
+
+fn risk_zero_coupon(days: i32) -> (ResolvedConvertibleBond, ConvertibleMarketSnapshot) {
+    let (c, mut m) = fixture(10.);
+    let mut s = c.spec.spec.clone();
+    s.coupons.clear();
+    s.maturity_date = c.valuation_date.add_days(days);
+    s.conversion.window_start = s.maturity_date;
+    s.conversion.window_end = s.maturity_date;
+    m.credit_curve = None;
+    m.credit_recovery = None;
+    m.discount_curve.discounts.fill(1.);
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.;
+    (w7_resolve_from(&c, s), m)
+}
+
+#[test]
+fn narrow_lattice_obstacle_retains_the_softmax_delta_and_curvature() {
+    let (c, mut m) = risk_zero_coupon(1);
+    // At parity 100 the soft maximum has delta 10/2 and curvature 10²/(4w).
+    for width in [1e-2, 1e-15, 1e-20, 1e-160, 1e-300] {
+        let g = lattice_ad_cb_greeks(&c, &m, 2, width).unwrap();
+        assert_eq!(g.bond_floor, 50.);
+        assert_eq!(g.total_price, 100. + width * std::f64::consts::LN_2);
+        assert_eq!((g.delta, g.chi_conversion_price), (5., -5.));
+        assert!((g.gamma * width - 25.).abs() < 1e-12);
+        assert!((g.volga * width - 2500. / 365.).abs() < 1e-12);
+    }
+    assert_eq!(
+        lattice_ad_cb_greeks(&c, &m, 2, 1e-310),
+        Err(CbPricingError::NonFiniteResult)
+    );
+    for (spot, delta) in [(9.9999, 0.), (10.0001, 10.)] {
+        m.spot = spot;
+        m.equity_surface.as_mut().unwrap().spot = spot;
+        let g = lattice_ad_cb_greeks(&c, &m, 2, 1e-310).unwrap();
+        assert_eq!((g.delta, g.gamma), (delta, 0.));
+    }
+    assert!(matches!(
+        lattice_ad_cb_greeks(&c, &m, 1_000_000_000, 1.),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn finite_parity_is_independent_of_cash_scale_and_checked_in_ift_reports() {
+    let (base, mut m) = risk_zero_coupon(2);
+    let mut s = base.spec.spec.clone();
+    s.transfer_restrictions.restricted = true;
+    s.face_per_unit = 1e307;
+    s.conversion.initial_ratio = 1e306;
+    let mut req = request(model(), false);
+    req.clean_price = Some(2100.);
+    m.spot = 200.;
+    m.equity_surface.as_mut().unwrap().spot = m.spot;
+    let c = w7_resolve_from(&base, s);
+    let report = try_price_cb(&c, &m, &req).unwrap();
+    let (parity, delta) = parity_delta_with_ad(1e306, 1e307, 200.);
+    assert!((delta - 10.).abs() < 1e-12);
+    assert!((parity - 2000.).abs() < 1e-10);
+    assert_eq!(report.parity, parity);
+    assert_eq!(report.parity_report.unwrap().parity, parity);
+    assert!((report.premium + 1900.).abs() < 1e-10);
+    let metrics = convertible_break_even_metrics(&c, &m, report.model_price, 0., 0.).unwrap();
+    assert_eq!(metrics.parity, parity);
+
+    // The contractual ratio can be quoted independently of face / strike.
+    let mut s = base.spec.spec.clone();
+    s.face_per_unit = 1e307;
+    s.conversion.initial_ratio = 2e307;
+    s.conversion.initial_price = 20.;
+    let independent = w7_resolve_from(&base, s);
+    let p = lattice_ad_cb_greeks(&independent, &m, 4, 0.1).unwrap();
+    assert!((p.total_price - 40_000.).abs() < 1e-10);
+    assert!((p.delta - 200.).abs() < 1e-10);
+
+    let mut restricted = base.spec.spec.clone();
+    restricted.transfer_restrictions.restricted = true;
+    let mut c = w7_resolve_from(&base, restricted);
+    c.state.conversion_ratio = f64::MAX;
+    let cfg = AfvPdeConfig {
+        time_steps: 16,
+        spot_nodes: 31,
+        enable_extended_clauses: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        evaluate_afv_ift_cb_risk(&c, &m, &cfg, None, &req.diagnostics),
+        Err(CbPricingError::NonFiniteResult)
+    ));
+}
+
+#[test]
+fn underflowing_discount_preserves_the_log_slope_and_discounted_cash_sensitivities() {
+    let (base, mut m) = risk_zero_coupon(365);
+    m.discount_curve.times = vec![0.1, 0.2];
+    m.discount_curve.discounts = vec![(-100_f64).exp(), (-200_f64).exp()];
+    m.credit_recovery = Some(0.4);
+    assert_eq!(m.discount_factor(1.), 0.);
+    for face in [100., 1e300] {
+        let mut s = base.spec.spec.clone();
+        s.transfer_restrictions.restricted = true;
+        s.face_per_unit = face;
+        s.conversion.initial_ratio = face / 10.;
+        let payment = base.valuation_date.add_days(300);
+        s.coupons.push(CouponPeriod {
+            start_date: s.issue_date,
+            end_date: payment,
+            payment_date: payment,
+            kind: CouponKind::Fixed { rate: 0. },
+            day_count: DayCountConvention::Act365Fixed,
+            ex_coupon_days: 0,
+            fixing_date: None,
+        });
+        let c = w7_resolve_from(&base, s);
+        let g = smooth_ad_cb_greeks(&c, &m, 0.1).unwrap();
+        let expected = (face.ln() - 1000.).exp();
+        for (x, y) in [
+            (g.approx_price, expected),
+            (g.rho, -expected),
+            (g.omicron_credit, -0.6 * expected),
+            (g.upsilon_recovery, 0.),
+        ] {
+            assert!((x - y).abs() <= 1e-12 * y.abs(), "{x:e} vs {y:e}");
+        }
+    }
+}
+
+#[test]
+fn a_small_discount_node_can_still_move_outside_the_surrogate_family() {
+    let (c, mut m) = risk_zero_coupon(9);
+    m.discount_curve.discounts[2] = 1e-20;
+    let req = request(model(), false);
+    let row = CbScenarioPerturbation {
+        spot_multiplier: 1.,
+        vol_shift: 0.,
+        rate_shift: 0.,
+        credit_spread_shift: 0.,
+    };
+    let data = generate_cb_surrogate_dataset(&c, &m, &[row], model(), &req.diagnostics).unwrap();
+    let fit = train_cb_chebyshev_surrogate(&data, &data.records, 1, 1e-8, 1., model()).unwrap();
+    let eval = |m: &ConvertibleMarketSnapshot| {
+        price_cb_with_certified_surrogate(&fit, &c, m, &req).unwrap()
+    };
+    assert!(!eval(&m).fallback_triggered);
+    m.discount_curve.discounts[2] = 1e-100;
+    let rejected = eval(&m);
+    assert!(rejected.fallback_triggered);
+    assert_eq!(
+        rejected.model_price,
+        try_price_cb(&c, &m, &req).unwrap().model_price
+    );
+}
+
+#[test]
+fn migration_spreads_use_the_supplied_recovery_and_the_same_flat_hazard() {
+    let (c, mut m) = risk_zero_coupon(9);
+    m.spot = 1.;
+    m.equity_surface.as_mut().unwrap().spot = 1.;
+    let mut spec = RatingMigrationMatrixSpec::china_ccxi_standard(CreditRatingBucket::Aaa);
+    let req = request(model(), false);
+    let r = 0.999;
+    m.credit_recovery = Some(r);
+    let p = price_jlt_rating_migration_cb(&c, &m, &req, &spec).unwrap();
+    let hazard = 60e-4 / (1. - r);
+    let shifted = apply_oas_shift(&m, hazard, OasShiftMode::CreditOnly);
+    let expected = try_price_cb(&c, &shifted, &req).unwrap().model_price;
+    assert!((p.static_rating_dirty_price - expected).abs() < 1e-10);
+    m.credit_recovery = Some(1.);
+    assert!(matches!(
+        price_jlt_rating_migration_cb(&c, &m, &req, &spec),
+        Err(CbPricingError::Market(_))
+    ));
+    spec.state_credit_spreads_bps.fill(0.);
+    let p = price_jlt_rating_migration_cb(&c, &m, &req, &spec).unwrap();
+    assert_eq!(p.static_rating_dirty_price, 100.);
+}
+
+fn hedge_step(
+    m: &ConvertibleMarketSnapshot,
+    days: i32,
+    spot: f64,
+    coupon: f64,
+) -> CbArbitrageMarketStep {
+    let mut market = m.clone();
+    let date = m.valuation_date.add_days(days);
+    market.valuation_date = date;
+    market.discount_curve.reference_date = date;
+    market.spot = spot;
+    let surface = market.equity_surface.as_mut().unwrap();
+    surface.spot = spot;
+    surface.valuation_date = date;
+    CbArbitrageMarketStep {
+        valuation_date: date,
+        market,
+        coupon_cash_per_unit: coupon,
+        stock_dividend_per_share: 0.,
+    }
+}
+
+fn hedge_history(
+    c: &ResolvedConvertibleBond,
+    m: &ConvertibleMarketSnapshot,
+    steps: &[CbArbitrageMarketStep],
+    units: f64,
+) -> Result<CbArbitrageBacktestReport, CbPricingError> {
+    simulate_cb_arbitrage_pnl_attribution(
+        &c.spec,
+        &c.calendar,
+        m,
+        steps,
+        &request(
+            CbModel::TfLattice(TfLatticeConfig {
+                enable_extended_clauses: true,
+                include_convergence: false,
+                ..Default::default()
+            }),
+            true,
+        ),
+        &CbArbitrageConfig {
+            notional_units: units,
+            funding_rate_annual: 0.,
+        },
+    )
+}
+
+#[test]
+fn arbitrage_settles_principal_and_only_the_supplied_coupon_cash_once() {
+    let (base, mut m) = risk_zero_coupon(2);
+    m.spot = 1.;
+    m.equity_surface.as_mut().unwrap().spot = 1.;
+    let mut s = base.spec.spec.clone();
+    let first = base.valuation_date.add_days(1);
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: first,
+            fraction: 0.4,
+            source_id: "installment".into(),
+        });
+    let coupon = CouponPeriod {
+        start_date: s.issue_date,
+        end_date: first,
+        payment_date: first,
+        kind: CouponKind::Fixed { rate: 0.365 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    };
+    s.coupons.push(coupon);
+    let steps = [
+        hedge_step(&m, 1, 1., 0.125),
+        hedge_step(&m, 2, 1., 0.),
+        hedge_step(&m, 5, 1., 0.075),
+    ];
+    for default in [false, true] {
+        s.default_terms.default_date = default.then_some(s.maturity_date);
+        s.default_terms.recovery_rate = 0.4;
+        let c = w7_resolve_from(&base, s.clone());
+        let r = hedge_history(&c, &m, &steps, 2.).unwrap();
+        let settlement = if default { 24. } else { 60. };
+        assert_eq!(r.steps[0].coupon_carry_pnl, 2. * (40. + 0.125));
+        assert_eq!(r.steps[1].coupon_carry_pnl, 2. * settlement);
+        assert_eq!(r.steps[2].coupon_carry_pnl, 0.15);
+        assert_eq!(r.steps[2].cb_price_pnl, 0.);
+        assert_eq!(r.steps[2].hedge_shares_per_unit, 0.);
+        assert!((r.cumulative_hedged_pnl).abs() < 1e-10);
+        assert!((r.cumulative_cb_price_pnl + 2. * (40. + 0.2 + settlement)).abs() < 1e-10);
+    }
+    s.default_terms.default_date = None;
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    let c = w7_resolve_from(&base, s);
+    assert!(matches!(
+        hedge_history(&c, &m, &steps, 2.),
+        Err(CbPricingError::UnsupportedClause(_))
+    ));
+}
+
+#[test]
+fn arbitrage_annualized_pnl_dispersion_respects_the_cash_unit() {
+    let (c, mut m) = risk_zero_coupon(9);
+    m.spot = 1.;
+    m.equity_surface.as_mut().unwrap().spot = 1.;
+    let steps = [hedge_step(&m, 1, 1., 1.), hedge_step(&m, 2, 1., 3.)];
+    for units in [1., 1e-200, 1e200] {
+        let r = hedge_history(&c, &m, &steps, units).unwrap();
+        // Two one-day observations 1 and 3 have sample variance 2.
+        assert!((r.annualized_pnl_volatility / units - 730_f64.sqrt()).abs() < 1e-10);
+    }
+    assert!(matches!(
+        hedge_history(&c, &m, &steps, f64::MAX),
+        Err(CbPricingError::NonFiniteResult)
+    ));
+}
+
+#[test]
+fn split_and_bonus_shares_preserve_theta_the_hedge_and_the_par_exchange() {
+    let (base, mut m) = risk_zero_coupon(9);
+    m.spot = 20.;
+    m.equity_surface.as_mut().unwrap().spot = 20.;
+    let date = base.valuation_date.add_days(1);
+    for action in [
+        CorporateAction::BonusOrSplit {
+            effective_date: date,
+            factor: 2.,
+            source_id: "split".into(),
+        },
+        CorporateAction::EquityDistribution {
+            ex_date: date,
+            cash_dividend_per_share: 0.,
+            bonus_share_rate: 1.,
+            new_share_rate: 0.,
+            new_share_price: 1.,
+            source_id: "bonus".into(),
+        },
+    ] {
+        let mut s = base.spec.spec.clone();
+        s.corporate_actions.push(action);
+        let c = w7_resolve_from(&base, s);
+        let mut first = hedge_step(&m, 1, 10., 0.);
+        first.stock_dividend_per_share = 0.2;
+        let second = hedge_step(&m, 2, 10., 0.);
+        let r = hedge_history(&c, &m, &[first, second], 2.).unwrap();
+        assert_eq!(r.steps[0].short_equity_pnl, 0.);
+        assert!((r.steps[0].short_dividend_drag_pnl + 4.).abs() < 1e-10);
+        assert!((r.steps[0].hedge_shares_per_unit + 10.).abs() < 1e-10);
+        assert!((r.steps[1].hedge_shares_per_unit + 20.).abs() < 1e-10);
+        assert!(r.steps[0].theta_pnl.abs() < 1e-10);
+        assert!((r.cumulative_hedged_pnl + 4.).abs() < 1e-10);
+        let req = request(
+            CbModel::TfLattice(TfLatticeConfig {
+                enable_extended_clauses: true,
+                ..Default::default()
+            }),
+            true,
+        );
+        let t = decompose_cb_theta(&c, &m, &req).unwrap();
+        assert!((t.shifted_model_price - 200.).abs() < 1e-10);
+        assert!(t.discrete_event_crossing_pnl.abs() < 1e-10);
+        let terms = CbXvaCounterpartySpec {
+            counterparty_hazard_rate: 0.,
+            own_hazard_rate: 0.,
+            counterparty_lgd: 0.5,
+            own_lgd: 0.5,
+            funding_spread: 0.,
+            collateral_threshold: 0.,
+        };
+        let profile = evaluate_cb_xva_exposure_profile(&c, &m, &terms, 2, 3).unwrap();
+        assert!((profile.profile[0].expected_mark_to_market - 100.).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn hedge_borrow_integrates_the_holding_interval_and_stops_after_settlement() {
+    let (c, mut m) = risk_zero_coupon(2);
+    m.spot = 20.;
+    m.equity_surface.as_mut().unwrap().spot = 20.;
+    m.borrow_curve = Some(CurveSnapshot {
+        times: vec![0., 1. / 365., 2. / 365.],
+        values: vec![0., 0.1, 0.3],
+        extrapolation: CurveExtrapolation::FlatForward,
+    });
+    let r = hedge_history(
+        &c,
+        &m,
+        &[
+            hedge_step(&m, 1, 20., 0.),
+            hedge_step(&m, 2, 20., 0.),
+            hedge_step(&m, 5, 20., 0.),
+        ],
+        3.,
+    )
+    .unwrap();
+    let first = r.steps[0];
+    assert!(first.hedge_shares_per_unit < 0.);
+    let expected = 3. * first.hedge_shares_per_unit * 20. * 0.05 / 365.;
+    assert!((first.short_borrow_cost_pnl - expected).abs() < 1e-12);
+    assert_eq!(r.steps[2].short_borrow_cost_pnl, 0.);
+}
+
+#[test]
+fn capital_structure_jump_uses_quoted_spot_and_the_entire_recovery_range() {
+    let (base, mut m) = risk_zero_coupon(2);
+    m.cross_currency = Some(CrossCurrencyTerms {
+        fixed_fx_rate: 1.,
+        spot_fx_rate: 2.,
+        fx_volatility: 0.,
+        fx_equity_correlation: 0.,
+        foreign_interest_rate: 0.,
+        floating_fx_parity: true,
+    });
+    m.credit_recovery = Some(1.);
+    let hedge = CapitalStructureArbSpec {
+        cb_notional_units: 2.,
+        cds_running_spread_bps: 100.,
+        cds_risky_pv01: 1.,
+        cds_recovery_rate: 0.4,
+        equity_credit_elasticity: 0.,
+        funding_rate_annual: 0.,
+        mode: CapitalStructureHedgeMode::DeltaAndJumpToDefaultNeutral,
+    };
+    for loss in [0., 0.5, 1.] {
+        let mut s = base.spec.spec.clone();
+        s.default_terms.equity_loss = loss;
+        let c = w7_resolve_from(&base, s);
+        let actual =
+            evaluate_capital_structure_arbitrage_hedge(&c, &m, &request(model(), true), &hedge)
+                .unwrap();
+        assert!((actual.cb_dirty_price - 200.).abs() < 1e-10);
+        assert!((actual.cb_jump_to_default_loss_per_unit + 100.).abs() < 1e-10);
+        assert!((actual.short_equity_shares - 40.).abs() < 1e-10);
+        // Two bonds each lose 100. The stock hedge gains 40 * 10 * loss.
+        let cds = (200. - 400. * loss) / 0.6;
+        assert!((actual.cds_protection_notional - cds).abs() < 1e-10);
+        assert!(actual.residual_jump_to_default.abs() < 1e-10);
+    }
+}
+
+#[test]
+fn clause_attribution_preserves_a_senior_put_during_reset_removal() {
+    let (base, m) = risk_zero_coupon(9);
+    let mut s = base.spec.spec.clone();
+    s.transfer_restrictions.restricted = true;
+    let date = base.valuation_date.add_days(1);
+    s.issuer_calls.push(IssuerCallWindow {
+        start_date: date,
+        end_date: date,
+        price: 80.,
+        clean_price: false,
+        trigger: None,
+        notice_days: 0,
+        hard_protection_until: None,
+        call_waivers: vec![],
+    });
+    s.holder_puts.push(HolderPutWindow {
+        start_date: date,
+        end_date: date,
+        price: 120.,
+        clean_price: false,
+        trigger: None,
+        notice_days: 0,
+    });
+    s.corporate_actions.push(CorporateAction::DownwardReset {
+        effective_date: date.add_days(1),
+        new_price: 8.,
+        source_id: "irrelevant".into(),
+    });
+    let mut c = w7_resolve_from(&base, s);
+    c.event_book.conflict_policy.priority.swap(1, 2);
+    let cfg = CbModel::TfLattice(TfLatticeConfig {
+        enable_extended_clauses: true,
+        ..Default::default()
+    });
+    let r = decompose_cb_clause_attribution(&c, &m, &request(cfg, false)).unwrap();
+    assert_eq!((r.total_model_price, r.holder_put_value), (120., 20.));
+    assert_eq!((r.issuer_call_drag, r.downward_reset_value), (0., 0.));
+}
+
+#[test]
+fn scaled_afv_obstacle_matches_its_implicit_greeks_in_cash_units() {
+    let (base, mut m) = risk_zero_coupon(9);
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.2;
+    let quote = |unit| {
+        let mut s = base.spec.spec.clone();
+        s.face_per_unit *= unit;
+        s.conversion.initial_ratio *= unit;
+        s.conversion.window_start = base.valuation_date;
+        let c = w7_resolve_from(&base, s);
+        let cfg = AfvPdeConfig {
+            time_steps: 16,
+            spot_nodes: 31,
+            smoothing_width: 0.1 * unit,
+            ..Default::default()
+        };
+        let diag = request(model(), false).diagnostics;
+        let report = evaluate_afv_ift_cb_risk(&c, &m, &cfg, None, &diag).unwrap();
+        let v = report.valuation;
+        assert_eq!(
+            v.model_price,
+            price_afv_pde(&c, &m, &cfg, &diag).unwrap().total_price
+        );
+        [
+            v.model_price,
+            v.greeks.delta,
+            v.greeks.gamma,
+            v.greeks.vega,
+            v.greeks.rho,
+            v.greeks.cs01,
+        ]
+        .map(|x| x / unit)
+    };
+    let expected = quote(1.);
+    for unit in [1e-200, 1e200] {
+        for (x, y) in quote(unit).into_iter().zip(expected) {
+            assert!(
+                (x - y).abs() < 1e-9 * (1. + y.abs()),
+                "unit {unit:e} {x} vs {y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rating_generator_preserves_an_exit_smaller_than_one_ulp_at_unity() {
+    let (c, m) = risk_zero_coupon(9);
+    let mut migration = RatingMigrationMatrixSpec::china_ccxi_standard(CreditRatingBucket::Aaa);
+    for (i, row) in migration
+        .annual_transition_probabilities
+        .iter_mut()
+        .enumerate()
+    {
+        row.fill(0.);
+        row[i] = 1.;
+    }
+    migration.annual_transition_probabilities[0][5] = 1e-20;
+    migration.risk_neutral_drift_multiplier = 1e20;
+    let p = price_jlt_rating_migration_cb(&c, &m, &request(model(), false), &migration).unwrap();
+    // With only one outgoing edge, the continuous law is exponential.
+    let rate = -(-1e-20_f64).ln_1p() * 1e20;
+    assert!(
+        (p.implied_cumulative_default_probability + (-rate * 9. / 365.).exp_m1()).abs() < 1e-13
+    );
+}
+
+#[test]
+fn asset_swap_opening_coupon_matches_the_mark_and_disappears_after_payment() {
+    let (base, mut m) = risk_zero_coupon(9);
+    let mut s = base.spec.spec.clone();
+    s.transfer_restrictions.restricted = true;
+    let date = base.valuation_date;
+    s.coupons.push(CouponPeriod {
+        start_date: s.issue_date,
+        end_date: date,
+        payment_date: date,
+        kind: CouponKind::Fixed { rate: 0.365 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let c = w7_resolve_from(&base, s);
+    let req = request(model(), false);
+    let opening = price_convertible_asset_swap(&c, &m, &req, 0.).unwrap();
+    assert_eq!(opening.model_price, 100.1);
+    assert_eq!(opening.risk_free_bond_value, opening.model_price);
+    assert_eq!(opening.credit_bond_floor, opening.model_price);
+    let rolled = try_roll_cb_lifecycle(&c, 1, None).unwrap();
+    m = hedge_step(&m, 1, 10., 0.).market;
+    let after = price_convertible_asset_swap(&rolled.contract, &m, &req, 0.).unwrap();
+    assert_eq!(
+        (after.risk_free_bond_value, after.credit_bond_floor),
+        (100., 100.)
+    );
+}
+
+#[test]
+fn asset_swap_spread_and_leverage_are_invariant_to_face_and_delta_uses_raw_spot() {
+    let (base, mut m) = risk_zero_coupon(365);
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.2;
+    let quote = |unit, fx| {
+        let mut s = base.spec.spec.clone();
+        s.face_per_unit *= unit;
+        s.conversion.initial_ratio *= unit;
+        let c = w7_resolve_from(&base, s);
+        let mut market = m.clone().with_cross_currency(CrossCurrencyTerms {
+            fixed_fx_rate: 1.,
+            spot_fx_rate: fx,
+            fx_volatility: 0.,
+            fx_equity_correlation: 0.,
+            foreign_interest_rate: 0.,
+            floating_fx_parity: true,
+        });
+        market.spot = 11. / fx;
+        market.equity_surface.as_mut().unwrap().spot = market.spot;
+        let risky = apply_oas_shift(&market, 0.1, OasShiftMode::CreditOnly);
+        let simple =
+            price_convertible_asset_swap(&c, &risky, &request(model(), false), 0.).unwrap();
+        let terms = AscotTermSheetSpec {
+            cb_market_dirty_price: 110. * unit,
+            asset_swap_spread_bps: 0.,
+            equity_buyer_funding_spread_bps: 0.,
+            recall_penalty_amortization_power: 1.,
+            american_exercise_steps: 16,
+        };
+        let mark = |factor| {
+            let mut query = market.clone();
+            query.spot *= factor;
+            query.equity_surface.as_mut().unwrap().spot = query.spot;
+            price_convertible_asset_swap_schedule(&c, &query, &terms).unwrap()
+        };
+        let report = mark(1.);
+        let delta = (mark(1.005).model_ascot_american_option_value
+            - mark(0.995).model_ascot_american_option_value)
+            / (market.spot * 0.01);
+        assert!(delta > 0.);
+        assert!((report.ascot_option_delta_per_unit / delta - 1.).abs() < 1e-10);
+        [
+            simple.asset_swap_spread_bps,
+            simple.implied_leverage,
+            report.ascot_effective_leverage_multiple,
+        ]
+    };
+    let expected = quote(1., 1.);
+    for (unit, fx) in [(1e-20, 1.), (1e200, 1.), (1., 2.), (1., 0.5)] {
+        for (x, y) in quote(unit, fx).into_iter().zip(expected) {
+            assert!((x / y - 1.).abs() < 1e-9, "{unit:e} {fx} {x} vs {y}");
+        }
+    }
+}
+
+#[test]
+fn projected_exposure_keeps_the_quoted_share_unit_and_integrates_default_before_scaling() {
+    let (base, mut m) = risk_zero_coupon(9);
+    let terms = CbXvaCounterpartySpec {
+        counterparty_hazard_rate: 1e307,
+        own_hazard_rate: 0.,
+        counterparty_lgd: 0.5,
+        own_lgd: 0.5,
+        funding_spread: 0.,
+        collateral_threshold: 0.,
+    };
+    for unit in [1., 1e-11] {
+        let mut s = base.spec.spec.clone();
+        s.conversion.initial_price *= unit;
+        s.conversion.initial_ratio /= unit;
+        let c = w7_resolve_from(&base, s);
+        m.spot = 20. * unit;
+        m.equity_surface.as_mut().unwrap().spot = m.spot;
+        let p = evaluate_cb_xva_exposure_profile(&c, &m, &terms, 2, 3).unwrap();
+        assert!((p.profile[0].expected_mark_to_market - 100.).abs() < 1e-10);
+        assert!((p.cva - 50.).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn pending_delivery_rolls_quote_units_even_when_elected_shares_are_frozen() {
+    let (base, mut m) = risk_zero_coupon(9);
+    let mut s = base.spec.spec.clone();
+    s.conversion.window_start = base.valuation_date;
+    s.conversion_settlement.settlement_lag_days = 2;
+    s.corporate_actions.push(CorporateAction::BonusOrSplit {
+        effective_date: base.valuation_date.add_days(1),
+        factor: 2.,
+        source_id: "split".into(),
+    });
+    let c = w7_resolve_from(&base, s);
+    m.spot = 20.;
+    m.equity_surface.as_mut().unwrap().spot = m.spot;
+    let mut cfg = JumpAfvPideConfig::default();
+    cfg.afv.spot_nodes = 31;
+    cfg.afv.time_steps = 16;
+    for adjust in [true, false] {
+        let policy = ConversionDeliveryPolicy {
+            dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+            default_settlement: PendingDefaultSettlement::Zero,
+            adjust_elected_shares_for_corporate_actions: adjust,
+        };
+        let pending =
+            resolve_conversion_delivery(&c, c.valuation_date, 1., m.spot, &policy).unwrap();
+        let risk = |days| {
+            evaluate_conversion_delivery_risk(
+                &c,
+                &m,
+                &pending,
+                None,
+                &cfg,
+                &policy,
+                &[],
+                Some(days),
+            )
+            .unwrap()
+        };
+        let value = if adjust { 200. } else { 100. };
+        assert_eq!(risk(1).value, value);
+        assert_eq!(risk(1).theta_per_day, Some(0.));
+        assert_eq!(risk(2).theta_per_day, Some(-0.5 * value));
     }
 }
 
@@ -1345,6 +2353,92 @@ fn afv_ift_smile_vega_tracks_the_active_parallel_shift_in_one_solve() {
         "{}",
         risk.valuation.greeks.vega
     );
+}
+
+#[test]
+fn lsmc_greeks_are_in_the_quoted_equity_and_domestic_rate_coordinates() {
+    let (c, mut m) = fixture(10.);
+    let cfg = LsmcConfig {
+        num_paths: 128,
+        steps_per_year: 12,
+        ..Default::default()
+    };
+    m.credit_curve.as_mut().unwrap().hazard_rates.fill(0.);
+    m.discount_curve.discounts.fill(1.);
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.25;
+    let mut spec = c.spec.spec;
+    spec.coupons.clear();
+    spec.conversion.window_start = spec.maturity_date;
+    let c = resolve_contract(
+        spec.validate().unwrap(),
+        &c.calendar,
+        c.valuation_date,
+        None,
+    )
+    .unwrap();
+    let eval = |market: &ConvertibleMarketSnapshot| {
+        evaluate_lsmc_pathwise_lr_greeks(&c, market, &cfg, &DiagnosticsRequest::default()).unwrap()
+    };
+    for floating_fx_parity in [true, false] {
+        let terms = CrossCurrencyTerms {
+            fixed_fx_rate: 1.,
+            spot_fx_rate: 2.,
+            floating_fx_parity,
+            fx_volatility: 0.25,
+            fx_equity_correlation: 0.5,
+            // Equal to the quanto adjustment, so both versions have zero drift.
+            foreign_interest_rate: 0.03125,
+        };
+        let fx = m.clone().with_cross_currency(terms);
+        let mut equivalent = m.clone();
+        equivalent.spot = fx.effective_spot();
+        equivalent.equity_surface.as_mut().unwrap().spot = equivalent.spot;
+        let sigma = terms.effective_volatility(0.25);
+        equivalent.equity_surface.as_mut().unwrap().flat_volatility = sigma;
+        let a = eval(&fx);
+        let b = eval(&equivalent);
+        // Same paths, same prices. Apply the quote Jacobian to the domestic estimators.
+        let multiplier = terms.parity_fx_multiplier();
+        let (vega, rho) = if floating_fx_parity {
+            (b.pathwise_lr_vega * 0.375 / sigma, b.pathwise_rho)
+        } else {
+            // Fixed parity cancels domestic drift. Only discounting contributes to rho.
+            (
+                b.pathwise_lr_vega - 0.125 * (b.pathwise_rho + b.base_price),
+                -b.base_price,
+            )
+        };
+        assert_eq!(a.base_price, b.base_price);
+        assert!((a.pathwise_delta - multiplier * b.pathwise_delta).abs() < 1e-10);
+        assert!((a.lr_gamma - multiplier * multiplier * b.lr_gamma).abs() < 1e-10);
+        assert!((a.pathwise_lr_vega - vega).abs() < 1e-10);
+        assert!((a.pathwise_rho - rho).abs() < 1e-10);
+        assert!((a.bump_rho - rho).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn floating_fx_volatility_preserves_a_nearly_perfect_hedge_and_scale() {
+    for sigma in [0.25_f64, 1e-200, 1e200] {
+        let terms = CrossCurrencyTerms {
+            fixed_fx_rate: 1.,
+            spot_fx_rate: 1.,
+            floating_fx_parity: true,
+            fx_volatility: sigma,
+            fx_equity_correlation: -1.,
+            foreign_interest_rate: 0.,
+        };
+        let other = sigma.next_up();
+        assert_eq!(terms.effective_volatility(other), other - sigma);
+        let independent = CrossCurrencyTerms {
+            fx_equity_correlation: 0.,
+            ..terms
+        };
+        assert!(
+            (independent.effective_volatility(sigma) / sigma - std::f64::consts::SQRT_2).abs()
+                < 1e-14
+        );
+    }
 }
 
 #[test]
@@ -3874,6 +4968,110 @@ fn w10_k1_three_spread_identification_native_inverse_and_loading_order() {
     {
         assert!((x - y).abs() < 1e-10);
     }
+    // Unit changes leave the normalized inverse and rank unchanged.
+    let scale = 1e12;
+    let scaled = [
+        HybridDeliveryParameterLoading {
+            coefficient: 1.0 / scale,
+            ..loadings[0]
+        },
+        loadings[1],
+        loadings[2],
+    ];
+    let scaled_rows: Vec<_> = rows
+        .iter()
+        .map(|r| CbHybridDeliveryPanelRow {
+            loadings: &scaled,
+            ..*r
+        })
+        .collect();
+    let scaled_fit = solve_cb_delivery_fx_basis_h_borrow_and_oas(
+        &scaled_rows,
+        &CbHybridDeliveryDecompositionConfig {
+            initial: [0.012 * scale, 0.04, 0.008],
+            bounds: [(-0.05 * scale, 0.1 * scale), cfg.bounds[1], cfg.bounds[2]],
+            scales: [scale, 1.0, 1.0],
+            gradient_tolerance: 1e-8,
+            ..cfg.clone()
+        },
+    )
+    .unwrap();
+    assert!(scaled_fit.fit.identifiable);
+    for (x, y) in scaled_fit.quote_sensitivities.unwrap().iter().zip(inverse) {
+        for j in 0..3 {
+            let ratio = if j == 0 { scale } else { 1.0 };
+            assert!((x[j] / ratio - y[j]).abs() < 1e-8);
+        }
+    }
+
+    let pinned = CbHybridDeliveryDecompositionConfig {
+        fixed: [Some(0.0); 3],
+        ..cfg.clone()
+    };
+    assert!(
+        solve_cb_delivery_fx_basis_h_borrow_and_oas(
+            &[rows[0]],
+            &CbHybridDeliveryDecompositionConfig {
+                bounds: [(f64::NAN, 0.1); 3],
+                ..pinned.clone()
+            }
+        )
+        .is_err()
+    );
+    for bracket in [(0.0, 0.2), (-0.2, 0.0)] {
+        let q = CbHybridDeliveryPanelRow {
+            quote: DeliveryFitQuote::Bond {
+                quote: quote(0.0, QuoteConvention::Oas),
+                scale: 1.0,
+            },
+            oas_reference: Some(HybridDeliveryOasReference {
+                market: &m,
+                model: rows[0].model,
+                bracket,
+            }),
+            ..rows[0]
+        };
+        let endpoint = solve_cb_delivery_fx_basis_h_borrow_and_oas(&[q], &pinned).unwrap();
+        assert_eq!(endpoint.fit.model_quotes, [0.0]);
+        assert!((endpoint.fit.quote_jacobian[0][2] - 1.0).abs() < 1e-12);
+    }
+    let l = loadings[2];
+    let duplicate = [
+        HybridDeliveryParameterLoading {
+            coefficient: 1e20,
+            ..l
+        },
+        l,
+        HybridDeliveryParameterLoading {
+            coefficient: -1e20,
+            ..l
+        },
+    ];
+    let duplicated = CbHybridDeliveryPanelRow {
+        loadings: &duplicate,
+        ..rows[0]
+    };
+    let diagnostic = CbHybridDeliveryPanelRow {
+        loadings: &[l],
+        quote: DeliveryFitQuote::CashPerPosition {
+            target: 1e200,
+            weight: 0.0,
+            scale: 1.0,
+        },
+        ..rows[0]
+    };
+    let joint = solve_cb_delivery_fx_basis_h_borrow_and_oas(
+        &[duplicated, diagnostic],
+        &CbHybridDeliveryDecompositionConfig {
+            fixed: [Some(0.012), Some(0.04), Some(0.008)],
+            ..cfg.clone()
+        },
+    )
+    .unwrap()
+    .fit;
+    assert_eq!(joint.model_quotes[0], joint.model_quotes[1]);
+    assert_eq!(joint.quote_jacobian[0], joint.quote_jacobian[1]);
+    assert!((joint.quote_jacobian[0][2] + joint.model_quotes[0] * durations[0][2]).abs() < 1e-9);
     let prior = calibrate_cb_cross_currency_ah_delivery_panel_joint(
         &[rows[0], rows[2]],
         &CbHybridDeliveryCalibrationConfig {
@@ -4379,6 +5577,42 @@ fn w12_eb_five_stage_basis_telescopes_on_frozen_row_geometry() {
     assert!(a.stage_values[2] >= a.stage_values[1]);
     assert!(a.stage_values[4] < a.stage_values[3]);
     assert!(r.quote_sensitivities.is_none());
+    // The straight debt stage is live. A frozen election no longer owns bond coupons.
+    let delivery = ResolvedConversionDelivery {
+        election_date: c.valuation_date,
+        settlement_date: c.valuation_date.add_days(30),
+        shares: 0.0,
+        fixed_cash: 100.0,
+        election_value_for_recovery: 100.0,
+    };
+    let mut reference: Option<([f64; 5], [f64; 5])> = None;
+    for rate in [0.0, 0.365] {
+        let c = eb_opening_coupon(&c, rate);
+        let mut rows = [EbTwoNameDeliveryPanelRow {
+            contract: &c,
+            instrument: EbTwoNamePanelInstrument::Bond(EbTwoNameClaim::FrozenDelivery {
+                delivery: &delivery,
+                state: EbNameState::BothAlive,
+            }),
+            ..rows[0]
+        }];
+        let fit = calibrate_eb_two_name_delivery_panel_joint(&rows, &cfg.calibration).unwrap();
+        rows[0].quote = DeliveryFitQuote::CashPerPosition {
+            target: fit.model_quotes[0],
+            weight: 1.0,
+            scale: 1.0,
+        };
+        let basis = solve_eb_two_name_oas_pledge_and_cojump_basis(&rows, &cfg).unwrap();
+        let a = &basis.attribution[0];
+        if let Some((prices, spreads)) = reference {
+            for i in 0..5 {
+                let added = if i == 0 { 0.1 } else { 0.0 };
+                assert!((a.stage_values[i] - prices[i] - added).abs() < 1e-10);
+                assert!((a.stage_debt_equivalent_oas[i] - spreads[i]).abs() < 1e-10);
+            }
+        }
+        reference = Some((a.stage_values, a.stage_debt_equivalent_oas));
+    }
 }
 
 #[test]
@@ -6145,4 +7379,1134 @@ fn smooth_ad_cb_par_scale_positive_otm_delta_forced_conversion_and_afv_agreement
         "expired call wrongly capped seasoned CB: price={}",
         g_itm.approx_price
     );
+}
+
+#[test]
+fn eb_rolling_diagnostic_quotes_and_fit_consistency() {
+    w16_eb_anchor(|row, cfg| {
+        let rows = [
+            EbRollingPanelRow {
+                row_id: "diagnostic",
+                quote: DeliveryFitQuote::CashPerPosition {
+                    target: 0.5,
+                    weight: 0.0,
+                    scale: 1.0,
+                },
+                ..row
+            },
+            row,
+        ];
+        let panel = prepare_eb_rolling_panel(&rows, &cfg).unwrap();
+        let fit = calibrate_eb_rolling_pledge_panel_joint(&panel).unwrap().fit;
+        let risk = checked_eb_rolling_panel_quote_risk(&panel, &fit).unwrap();
+        assert_eq!(risk.status, EbRollingPanelRiskStatus::Available);
+        let inverse = risk.by_quote.unwrap();
+        assert_eq!(inverse[0], [0.0]);
+        assert!((inverse[1][0] + 0.15_f64.exp()).abs() < 1e-13);
+        for change in 0..4 {
+            let mut bad = fit.clone();
+            bad.primal_rollbacks = 0;
+            match change {
+                0 => bad.standardized_residuals[1] = 1.0,
+                1 => bad.quote_jacobian[1][0] = 42.0,
+                2 => {
+                    bad.model_quotes[0] = 0.5;
+                    bad.standardized_residuals[0] = 0.0;
+                }
+                _ => bad.branch_status[1] = DeliveryDerivativeStatus::InterpolationKnot,
+            }
+            assert!(checked_eb_rolling_panel_quote_risk(&panel, &bad).is_err());
+        }
+    });
+}
+
+#[test]
+fn eb_rolling_duplicate_anchors_report_the_data_rank_even_with_a_prior() {
+    w16_eb_anchor(|row, mut cfg| {
+        cfg.solver.initial_shifts = vec![0.0; 2];
+        cfg.solver.bounds = vec![(-0.01, 0.01); 2];
+        cfg.solver.scales = vec![1.0; 2];
+        cfg.solver.prior_center = vec![0.0; 2];
+        cfg.solver.prior_precision = vec![0.0, 1.0];
+        let loads = [
+            row.loadings[0],
+            EbRollingPanelLoading {
+                column: 1,
+                ..row.loadings[0]
+            },
+        ];
+        let rows = [
+            EbRollingPanelRow {
+                loadings: &loads,
+                ..row
+            },
+            EbRollingPanelRow {
+                row_id: "duplicate",
+                loadings: &loads,
+                ..row
+            },
+        ];
+        let panel = prepare_eb_rolling_panel(&rows, &cfg).unwrap();
+        let fit = calibrate_eb_rolling_pledge_panel_joint(&panel).unwrap();
+        assert_eq!(fit.fit.effective_rank, 1);
+        assert_eq!(fit.quote_risk.effective_rank, 1);
+        assert!(fit.quote_risk.by_quote.is_none());
+    });
+}
+
+#[test]
+fn eb_rolling_rejects_inconsistent_marked_hazard_shapes_and_pillars() {
+    w16_eb_anchor(|row, cfg| {
+        let mut model = row.model.clone();
+        model.intensities.issuer_only.clear();
+        let broken = [EbRollingPanelRow {
+            model: &model,
+            ..row
+        }];
+        assert!(prepare_eb_rolling_panel(&broken, &cfg).is_err());
+        let loads = [EbRollingPanelLoading {
+            parameter: EbRollingPanelParameter::CommonHazardAtFixedMarginalsPillar(1),
+            ..row.loadings[0]
+        }];
+        let broken = [EbRollingPanelRow {
+            loadings: &loads,
+            ..row
+        }];
+        assert!(prepare_eb_rolling_panel(&broken, &cfg).is_err());
+    });
+}
+
+#[test]
+fn eb_rolling_joint_survival_combines_all_primitive_tangents_in_one_column() {
+    w16_eb_anchor(|row, mut cfg| {
+        cfg.solver.bounds[0] = (-1e-18, 1e-18);
+        let mut loads = [
+            EbRollingPanelLoading {
+                parameter: EbRollingPanelParameter::IssuerMarginalHazardPillar(0),
+                coefficient: 0.125,
+                ..row.loadings[0]
+            },
+            EbRollingPanelLoading {
+                parameter: EbRollingPanelParameter::UnderlyingMarginalHazardPillar(0),
+                coefficient: -1e16,
+                ..row.loadings[0]
+            },
+            EbRollingPanelLoading {
+                coefficient: 1e16,
+                ..row.loadings[0]
+            },
+        ];
+        for _ in 0..3 {
+            loads.rotate_left(1);
+            let rows = [EbRollingPanelRow {
+                instrument: EbRollingPanelInstrument::Anchor(EbTwoNameAnchor::JointSurvival {
+                    time: 1.0,
+                }),
+                loadings: &loads,
+                ..row
+            }];
+            let p = prepare_eb_rolling_panel(&rows, &cfg).unwrap();
+            let e = evaluate_eb_rolling_panel(&p, &[0.0]).unwrap();
+            let expected = -0.125 * (-0.25_f64).exp();
+            assert!((e.quote_jacobian[0][0] - expected).abs() < 1e-14);
+            assert!((e.cash_jacobian[0][0] - expected).abs() < 1e-14);
+        }
+    });
+}
+fn with_w9_delivery_row(run: impl FnOnce(CbDeliveryPanelRow<'_>, CbDeliveryCalibrationConfig)) {
+    let (c, m) = w9_delivery_row_fixture(2, 2);
+    let policy = ConversionDeliveryPolicy {
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        default_settlement: PendingDefaultSettlement::Zero,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let mut cfg = CbDeliveryCalibrationConfig {
+        initial_shifts: vec![0.01],
+        bounds: vec![(0.01, 0.01)],
+        ..Default::default()
+    };
+    cfg.pide.afv.spot_nodes = 15;
+    cfg.pide.afv.time_steps = 8;
+    cfg.pide.afv.smoothing_width = 0.0;
+    run(
+        CbDeliveryPanelRow {
+            contract: &c,
+            market: &m,
+            jumps: None,
+            delivery: &policy,
+            clauses: &DeliveryClauseConfig::default(),
+            claim: DeliveryPanelClaim::LiveConvertible,
+            quote: DeliveryFitQuote::CashPerPosition {
+                target: 200.0,
+                weight: 1.0,
+                scale: 1.0,
+            },
+            spreads: DeliverySpreads {
+                include_pending_share_oas: true,
+                ..Default::default()
+            },
+            loadings: &[],
+            oas_reference: None,
+        },
+        cfg,
+    )
+}
+
+#[test]
+fn w9_delivery_rejects_malformed_discount_pillar_before_trial() {
+    with_w9_delivery_row(|row, cfg| {
+        let mut market = row.market.clone();
+        market.discount_curve.discounts.pop();
+        let loadings = [DeliveryParameterLoading {
+            parameter: DeliveryFitParameter::Market(JumpRiskParameter::DiscountPillar(2)),
+            column: 0,
+            coefficient: 1.0,
+        }];
+        assert!(
+            calibrate_cb_delivery_clause_panel_joint(
+                &[CbDeliveryPanelRow {
+                    market: &market,
+                    loadings: &loadings,
+                    ..row
+                }],
+                &cfg
+            )
+            .is_err()
+        );
+    });
+}
+
+#[test]
+fn w9_delivery_loading_cancellation_keeps_the_price_and_derivative() {
+    with_w9_delivery_row(|row, cfg| {
+        let price = |coefficients: &[f64]| {
+            let loadings: Vec<_> = coefficients
+                .iter()
+                .map(|&coefficient| DeliveryParameterLoading {
+                    parameter: DeliveryFitParameter::LiquidityOas,
+                    column: 0,
+                    coefficient,
+                })
+                .collect();
+            calibrate_cb_delivery_clause_panel_joint(
+                &[CbDeliveryPanelRow {
+                    loadings: &loadings,
+                    ..row
+                }],
+                &cfg,
+            )
+            .unwrap()
+        };
+        let single = price(&[1.0]);
+        for coefficients in [[1e16, 1.0, -1e16], [1e16, -1e16, 1.0], [-1e16, 1.0, 1e16]] {
+            let grouped = price(&coefficients);
+            assert_eq!(grouped.model_quotes, single.model_quotes);
+            assert_eq!(grouped.quote_jacobian, single.quote_jacobian);
+            assert_eq!(grouped.cash_jacobian, single.cash_jacobian);
+        }
+    });
+}
+
+#[test]
+fn w9_delivery_cancels_parallel_and_pillar_shifts_before_exponentiation() {
+    with_w9_delivery_row(|row, cfg| {
+        let mut market = row.market.clone();
+        market.discount_curve =
+            ql_curves::DiscountCurve::new(row.contract.valuation_date, vec![1.0], vec![1.0]);
+        let base = CbDeliveryPanelRow {
+            market: &market,
+            ..row
+        };
+        let loadings = [
+            (JumpRiskParameter::ParallelRate, 1e6),
+            (JumpRiskParameter::DiscountPillar(0), -1e6),
+        ]
+        .map(|(p, coefficient)| DeliveryParameterLoading {
+            parameter: DeliveryFitParameter::Market(p),
+            column: 0,
+            coefficient,
+        });
+        let clean = calibrate_cb_delivery_clause_panel_joint(&[base], &cfg).unwrap();
+        let fit = calibrate_cb_delivery_clause_panel_joint(
+            &[CbDeliveryPanelRow {
+                loadings: &loadings,
+                ..base
+            }],
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(clean.model_quotes, fit.model_quotes);
+        assert_eq!(fit.quote_jacobian, vec![vec![0.0]]);
+    })
+}
+
+#[test]
+fn w9_delivery_immutable_oas_accepts_the_exact_reference_endpoint() {
+    with_w9_delivery_row(|row, cfg| {
+        let loadings = [DeliveryParameterLoading {
+            parameter: DeliveryFitParameter::LiquidityOas,
+            column: 0,
+            coefficient: 1.0,
+        }];
+        let reference = DeliveryOasReference {
+            market: row.market,
+            jumps: None,
+            spreads: row.spreads,
+            bracket: (0.01, 0.20),
+        };
+        let base = CbDeliveryPanelRow {
+            loadings: &loadings,
+            ..row
+        };
+        let plain = calibrate_cb_delivery_clause_panel_joint(&[base], &cfg).unwrap();
+        let fit = calibrate_cb_delivery_clause_panel_joint(
+            &[CbDeliveryPanelRow {
+                oas_reference: Some(reference),
+                quote: DeliveryFitQuote::Bond {
+                    quote: quote(0.01, QuoteConvention::Oas),
+                    scale: 1.0,
+                },
+                ..base
+            }],
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(fit.model_quotes, [0.01]);
+        assert!((fit.quote_jacobian[0][0] - 1.0).abs() < 1e-12);
+        assert!(fit.primal_rollbacks <= 4 * plain.primal_rollbacks);
+    })
+}
+
+#[test]
+fn w9_inexact_spread_fit_does_not_publish_an_inverse() {
+    with_w9_delivery_row(|row, cfg| {
+        let loadings = [DeliveryParameterLoading {
+            parameter: DeliveryFitParameter::LiquidityOas,
+            column: 0,
+            coefficient: 1.0,
+        }];
+        let initial = calibrate_cb_delivery_clause_panel_joint(&[row], &cfg)
+            .unwrap()
+            .model_quotes[0];
+        let spread = CbDeliveryOasBorrowConfig {
+            max_iterations: 1,
+            gradient_tolerance: 1e-30,
+            quote_tolerance: 0.1,
+            fixed: [None, Some(0.0)],
+            pide: cfg.pide,
+            ..Default::default()
+        };
+        let fit = solve_cb_delivery_oas_and_implied_borrow(
+            &[CbDeliveryPanelRow {
+                loadings: &loadings,
+                quote: DeliveryFitQuote::CashPerPosition {
+                    target: initial - 0.03,
+                    weight: 1.0,
+                    scale: 1.0,
+                },
+                ..row
+            }],
+            &spread,
+        )
+        .unwrap();
+        assert!(!fit.converged);
+        assert!(fit.quote_sensitivities.is_none(), "{fit:?}");
+    })
+}
+
+#[test]
+fn w9_delivery_inverse_tracks_the_scaled_parameter_units() {
+    with_w9_delivery_row(|row, cfg| {
+        let (long, market) = w9_delivery_row_fixture(7, 2);
+        let other = CbDeliveryPanelRow {
+            contract: &long,
+            market: &market,
+            ..row
+        };
+        let targets = calibrate_cb_delivery_clause_panel_joint(&[row, other], &cfg)
+            .unwrap()
+            .model_quotes;
+        let solve = |units: f64| {
+            let loadings = [
+                DeliveryParameterLoading {
+                    parameter: DeliveryFitParameter::LiquidityOas,
+                    column: 0,
+                    coefficient: units,
+                },
+                DeliveryParameterLoading {
+                    parameter: DeliveryFitParameter::DeliveryBorrow,
+                    column: 1,
+                    coefficient: 1.0,
+                },
+            ];
+            let rows = [row, other]
+                .into_iter()
+                .zip(&targets)
+                .map(|(r, &target)| CbDeliveryPanelRow {
+                    loadings: &loadings,
+                    quote: DeliveryFitQuote::CashPerPosition {
+                        target,
+                        weight: 1.0,
+                        scale: 1.0,
+                    },
+                    ..r
+                })
+                .collect::<Vec<_>>();
+            let config = CheckedCbDeliveryOasBorrowConfig {
+                base: CbDeliveryOasBorrowConfig {
+                    bounds: [(-0.2 / units, 0.5 / units), (-0.2, 0.5)],
+                    scales: [1.0 / units, 1.0],
+                    pide: cfg.pide,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let fit = checked_solve_cb_delivery_oas_and_implied_borrow(&rows, &config).unwrap();
+            assert!(fit.converged && fit.identifiable);
+            fit.quote_sensitivities
+                .expect("scaled, well-conditioned fit")
+        };
+        let base = solve(1.0);
+        for units in [1e-10, 1e10] {
+            for (shifted, original) in solve(units).iter().zip(&base) {
+                assert!((shifted[0] * units - original[0]).abs() < 1e-10);
+                assert!((shifted[1] - original[1]).abs() < 1e-10);
+            }
+        }
+    })
+}
+#[test]
+fn w13_rolling_cancellation_preserves_a_small_base_hazard() {
+    with_w9_delivery_row(|row, _| {
+        let mut market = row.market.clone();
+        market.credit_curve = Some(
+            ql_credit::SurvivalProbabilityCurve::try_new(
+                market.valuation_date,
+                vec![1.0],
+                vec![0.2],
+            )
+            .unwrap(),
+        );
+        let loading = [
+            (JumpRiskParameter::ParallelHazard, 1e16),
+            (JumpRiskParameter::HazardPillar(0), -1e16),
+        ]
+        .map(|(p, coefficient)| CbRollingPanelLoading {
+            parameter: CbRollingDeliveryRiskParameter::Market(p),
+            column: 0,
+            coefficient,
+        });
+        let config = CbRollingPanelCalibrationConfig {
+            solver: CbHybridDeliveryCalibrationConfig {
+                initial_shifts: vec![1.0],
+                bounds: vec![(1.0, 1.0)],
+                ..Default::default()
+            },
+        };
+        let target = (-0.2f64).exp();
+        let numerics = w13_panel_numerics();
+        let bond = CbRollingDeliveryPanelRow {
+            market: &market,
+            contract: row.contract,
+            jumps: None,
+            delivery: row.delivery,
+            clauses: row.clauses,
+            spreads: DeliverySpreads::default(),
+            future_sessions: &[],
+            numerics: &numerics,
+            loadings: &loading,
+            quote: DeliveryFitQuote::CashPerPosition {
+                target,
+                weight: 1.0,
+                scale: 1.0,
+            },
+            instrument: CbRollingPanelInstrument::Anchor(EbTwoNameAnchor::Survival {
+                name: EbCreditName::Issuer,
+                time: 1.0,
+            }),
+            oas_reference: None,
+        };
+        let report = calibrate_cb_rolling_delivery_panel_joint(&[bond], &config).unwrap();
+        assert!(
+            (report.model_quotes[0] - target).abs() < 2e-14,
+            "{report:?}"
+        );
+        assert_eq!(report.quote_jacobian, vec![vec![0.0]]);
+    })
+}
+
+#[test]
+fn w13_rolling_basis_excludes_opening_coupon_from_the_spread_clock() {
+    with_w9_delivery_row(|row, _| {
+        let mut spec = row.contract.spec.spec.clone();
+        let today = row.contract.valuation_date;
+        spec.conversion.mandatory_conversion_date = None;
+        spec.coupons = vec![
+            CouponPeriod {
+                start_date: spec.issue_date,
+                end_date: today,
+                payment_date: today,
+                kind: CouponKind::Fixed { rate: 0.365 },
+                day_count: DayCountConvention::Act365Fixed,
+                ex_coupon_days: 0,
+                fixing_date: None,
+            },
+            CouponPeriod {
+                start_date: today,
+                end_date: spec.maturity_date,
+                payment_date: spec.maturity_date,
+                kind: CouponKind::Fixed { rate: 0.0 },
+                day_count: DayCountConvention::Act365Fixed,
+                ex_coupon_days: 0,
+                fixing_date: None,
+            },
+        ];
+        let c = resolve_contract(
+            spec.validate().unwrap(),
+            &row.contract.calendar,
+            today,
+            None,
+        )
+        .unwrap();
+        let mut market = row.market.clone();
+        market.spot = 50.0;
+        market.equity_surface.as_mut().unwrap().spot = 50.0;
+        market.borrow_curve = None;
+        let numerics = w13_panel_numerics();
+        let mut bond = CbRollingDeliveryPanelRow {
+            market: &market,
+            contract: &c,
+            jumps: None,
+            delivery: row.delivery,
+            clauses: row.clauses,
+            spreads: DeliverySpreads {
+                liquidity_oas: 0.05,
+                ..Default::default()
+            },
+            future_sessions: &[],
+            numerics: &numerics,
+            loadings: &[],
+            quote: DeliveryFitQuote::CashPerPosition {
+                target: 100.0,
+                weight: 1.0,
+                scale: 1.0,
+            },
+            instrument: CbRollingPanelInstrument::Bond,
+            oas_reference: None,
+        };
+        let calibration = CbRollingPanelCalibrationConfig {
+            solver: CbHybridDeliveryCalibrationConfig {
+                initial_shifts: vec![0.0],
+                bounds: vec![(0.0, 0.0)],
+                ..Default::default()
+            },
+        };
+        let target = calibrate_cb_rolling_delivery_panel_joint(&[bond], &calibration)
+            .unwrap()
+            .model_quotes[0];
+        bond.quote = DeliveryFitQuote::CashPerPosition {
+            target,
+            weight: 1.0,
+            scale: 1.0,
+        };
+        let basis = solve_cb_rolling_clause_delivery_basis(
+            &[bond],
+            &CbRollingClauseDeliveryBasisConfig {
+                calibration,
+                quote_tolerance: 1e-8,
+                attribution_oas_bracket: (-10.0, 10.0),
+            },
+        )
+        .unwrap();
+        let a = &basis.attribution[0];
+        assert!(
+            (a.stage_values[0] - 100.1).abs() < 1e-9,
+            "{:?}",
+            a.stage_values
+        );
+        for (&value, &oas) in a.stage_values.iter().zip(&a.stage_debt_equivalent_oas) {
+            assert!((value - 0.1 - 100.0 * (-oas * 2.0 / 365.0).exp()).abs() < 1e-9);
+        }
+    })
+}
+#[test]
+fn w9_zero_weight_diagnostics_do_not_overflow_the_loss() {
+    with_w9_delivery_row(|row, cfg| {
+        let diagnostic = CbDeliveryPanelRow {
+            quote: DeliveryFitQuote::CashPerPosition {
+                target: 1e200,
+                weight: 0.0,
+                scale: 1.0,
+            },
+            ..row
+        };
+        let single = calibrate_cb_delivery_clause_panel_joint(&[row], &cfg).unwrap();
+        let both = calibrate_cb_delivery_clause_panel_joint(&[row, diagnostic], &cfg).unwrap();
+        assert_eq!(single.weighted_objective, both.weighted_objective);
+        assert_eq!(both.standardized_residuals[1], -1e200);
+    })
+}
+
+#[test]
+fn w9_fixed_spreads_still_validate_the_original_bounds() {
+    with_w9_delivery_row(|row, cfg| {
+        let config = CbDeliveryOasBorrowConfig {
+            bounds: [(f64::NAN, 0.2), (-0.2, 0.2)],
+            fixed: [Some(0.0), Some(0.0)],
+            pide: cfg.pide,
+            ..Default::default()
+        };
+        assert!(solve_cb_delivery_oas_and_implied_borrow(&[row], &config).is_err());
+    })
+}
+
+#[test]
+fn w9_one_fitted_column_spans_many_primitive_pillars() {
+    with_w9_delivery_row(|row, cfg| {
+        let mut market = row.market.clone();
+        let n = 33;
+        market.credit_curve = Some(
+            ql_credit::SurvivalProbabilityCurve::try_new(
+                market.valuation_date,
+                (1..=n).map(|d| d as f64 / 365.0).collect(),
+                vec![0.1; n],
+            )
+            .unwrap(),
+        );
+        let loadings: Vec<_> = (0..n)
+            .map(|i| DeliveryParameterLoading {
+                parameter: DeliveryFitParameter::Market(JumpRiskParameter::HazardPillar(i)),
+                column: 0,
+                coefficient: if i == 32 { 2.0 } else { 1.0 },
+            })
+            .collect();
+        let claim = ResolvedConversionDelivery {
+            election_date: market.valuation_date,
+            settlement_date: market.valuation_date.add_days(n as i32),
+            shares: 0.0,
+            fixed_cash: 10.0,
+            election_value_for_recovery: 10.0,
+        };
+        let pending = CbDeliveryPanelRow {
+            market: &market,
+            claim: DeliveryPanelClaim::FrozenDelivery(&claim),
+            loadings: &loadings,
+            ..row
+        };
+        let fit = calibrate_cb_delivery_clause_panel_joint(&[pending], &cfg).unwrap();
+        let pv = 10.0 * (-(0.1f64 * 33.0 + 0.01 * 34.0) / 365.0).exp();
+        assert!((fit.model_quotes[0] - pv).abs() < 2e-10);
+        assert!((fit.quote_jacobian[0][0] + pv * 34.0 / 365.0).abs() < 2e-10);
+        assert_eq!(fit.quote_jacobian, fit.cash_jacobian);
+        assert_eq!(fit.primal_rollbacks, 2);
+        assert_eq!(fit.transport_steps, 2 * n);
+    })
+}
+
+#[test]
+fn w9_inactive_prior_skips_unrepresentable_distance() {
+    with_w9_delivery_row(|row, mut cfg| {
+        let plain = calibrate_cb_delivery_clause_panel_joint(&[row], &cfg).unwrap();
+        cfg.initial_shifts[0] = 1e308;
+        cfg.bounds[0] = (1e308, 1e308);
+        cfg.prior_center[0] = -1e308;
+        let shifted = calibrate_cb_delivery_clause_panel_joint(&[row], &cfg).unwrap();
+        assert_eq!(plain.weighted_objective, shifted.weighted_objective);
+    })
+}
+
+#[test]
+fn scalar_calibration_does_not_depend_on_the_common_quote_weight() {
+    let (c, m) = fixture(10.0);
+    let price = value(
+        &c,
+        &shifted(&m, 0.0, 0.04),
+        model(),
+        QuoteConvention::DirtyPrice,
+    );
+    for weight in [1.0, 1e-12, 1e-180, 1e200] {
+        let oas_obj = CbCalibrationObjective {
+            convention: QuoteConvention::Oas,
+            ..Default::default()
+        };
+        let target = CalibrationQuote {
+            weight,
+            ..quote(0.01, QuoteConvention::Oas)
+        };
+        let oas = CbCalibrator::implied_oas(&c, &m, model(), &target, &oas_obj).unwrap();
+        assert!((oas.parameter - 0.01).abs() < 1e-10, "{oas:?}");
+        let vol_obj = CbCalibrationObjective {
+            convention: QuoteConvention::DirtyPrice,
+            ..Default::default()
+        };
+        let target = CalibrationQuote {
+            weight,
+            ..quote(price, QuoteConvention::DirtyPrice)
+        };
+        let vol = CbCalibrator::implied_volatility(&c, &m, model(), &target, &vol_obj).unwrap();
+        let multi =
+            CbCalibrator::implied_volatility_quotes(&c, &m, model(), &[target], &vol_obj).unwrap();
+        assert!((vol.parameter - 0.34).abs() < 1e-9);
+        assert!((multi.parameter - vol.parameter).abs() < 1e-10, "{multi:?}");
+        assert!((multi.residual / weight - multi.diagnostics.residuals[0]).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn oas_quote_slope_respects_small_interior_hazards_and_scaled_curvature() {
+    let (c, mut m) = fixture(10.0);
+    for (delta, hazard, weight, expected) in [
+        (None, 0.025, 1.0, 0.5),
+        (Some(1e-14), 0.025, 1.0, 0.5),
+        (None, 1e-12, 1.0, 0.5),
+        (None, 0.0, 1.0, 0.0),
+        (None, 0.025, 1e180, 0.5),
+        (None, 0.025, 1e-180, 0.5),
+    ] {
+        m.credit_curve.as_mut().unwrap().hazard_rates.fill(hazard);
+        let row = CbPanelObservationRow {
+            contract: &c,
+            market: &m,
+            quote: CalibrationQuote {
+                weight,
+                ..quote(0.0, QuoteConvention::Oas)
+            },
+            quote_scale: 1.0,
+        };
+        let cfg = CbPanelCalibrationConfig {
+            model: model(),
+            prior_weight: weight,
+            huber_delta: delta,
+            ..Default::default()
+        };
+        let fit = calibrate_cb_panel_joint(&[row], &cfg).unwrap();
+        assert!(fit.converged);
+        assert_eq!(fit.data_jacobian_rank, 1);
+        // The interior score is w(x−y)+wx, so dx/dy=1/2 for all positive w.
+        assert!(
+            (fit.quote_sensitivities_doas_dy[0] - expected).abs() < 1e-14,
+            "{fit:?}"
+        );
+        assert_eq!(fit.quote_sensitivities_dvol_dy, [0.0]);
+    }
+}
+
+#[test]
+fn checked_native_quote_rejects_nonfinite_inputs_and_scales_before_overflow() {
+    let (mut c, m) = fixture(10.0);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for convention in [
+            QuoteConvention::DirtyPrice,
+            QuoteConvention::CleanPrice,
+            QuoteConvention::Yield,
+        ] {
+            assert!(model_quote_value_with_market(&c, &m, bad, convention).is_err());
+        }
+    }
+    c.spec.spec.face_per_unit = 1e308;
+    assert_eq!(
+        model_quote_value(&c, 1e308, QuoteConvention::DirtyPrice),
+        100.0
+    );
+    assert_eq!(
+        model_quote_value_with_market(&c, &m, 1e308, QuoteConvention::DirtyPrice).unwrap(),
+        100.0
+    );
+    c.spec.spec.face_per_unit = 0.0;
+    assert!(model_quote_value_with_market(&c, &m, 1.0, QuoteConvention::DirtyPrice).is_err());
+}
+
+#[test]
+fn jump_panel_checks_malformed_curves_scaled_loss_and_reference_endpoints() {
+    let (c, m) = fixture(12.0);
+    let mut row = CbPanelObservationRow {
+        contract: &c,
+        market: &m,
+        quote: quote(100.0, QuoteConvention::DirtyPrice),
+        quote_scale: 1.0,
+    };
+    let mut cfg = w8_fit_config(
+        vec![JumpRiskParameter::ParallelRate],
+        vec![0.0],
+        vec![(-0.2, 0.2)],
+    );
+    let mut malformed = m.clone();
+    malformed.discount_curve.discounts.clear();
+    let pillar = w8_fit_config(
+        vec![JumpRiskParameter::DiscountPillar(0)],
+        vec![0.0],
+        vec![(-0.05, 0.05)],
+    );
+    assert!(
+        calibrate_jump_afv_pide(
+            &CbPanelObservationRow {
+                market: &malformed,
+                ..row
+            },
+            &pillar
+        )
+        .is_err()
+    );
+    row.quote.target = 1e200;
+    assert!(matches!(
+        calibrate_jump_afv_pide(&row, &cfg),
+        Err(CbPricingError::NonFiniteResult)
+    ));
+    row.quote.weight = 1e-200;
+    let f = calibrate_jump_afv_pide(&row, &cfg).unwrap();
+    assert!((f.weighted_objective / 5e199 - 1.0).abs() < 1e-12);
+    row.quote = quote(0.0, QuoteConvention::Oas);
+    for bracket in [(0.0, 0.2), (-0.2, 0.0)] {
+        cfg.oas_reference = Some(JumpOasReference {
+            model: cfg.initial_model,
+            shift_mode: OasShiftMode::ParallelRatesAndCredit,
+            bracket,
+        });
+        let f = calibrate_jump_afv_pide(&row, &cfg).unwrap();
+        assert_eq!(f.repriced_quotes, [0.0]);
+        assert!((f.quote_jacobian[0][0] - 1.0).abs() < 1e-12);
+    }
+    cfg.pide.afv.spot_nodes = 13;
+    cfg.pide.afv.time_steps = 5;
+    cfg.pide.jump_nodes = 5;
+    cfg.oas_reference.as_mut().unwrap().bracket = (-0.2, 0.2);
+    for shift in [0.0, 0.075] {
+        cfg.initial_values[0] = shift;
+        let single = calibrate_jump_afv_pide(&row, &cfg).unwrap();
+        let other = CbPanelObservationRow {
+            quote: quote(0.01, QuoteConvention::Oas),
+            quote_scale: 0.25,
+            ..row
+        };
+        let panel = calibrate_cb_jump_panel_joint(&[row, other, row], &cfg).unwrap();
+        assert_eq!(panel.primal_solves, single.primal_solves);
+        assert_eq!(panel.repriced_quotes, [single.repriced_quotes[0]; 3]);
+        assert!((panel.standardized_residuals[1] - (shift - 0.01) / 0.25).abs() < 1e-11);
+        assert!(
+            panel
+                .quote_jacobian
+                .iter()
+                .all(|r| (r[0] - 1.0).abs() < 1e-11)
+        );
+        if shift == 0.0 {
+            assert_eq!(panel.repriced_quotes[0], 0.0);
+            assert!(panel.primal_solves <= 4);
+        }
+    }
+    cfg.oas_reference.as_mut().unwrap().shift_mode = OasShiftMode::CreditOnly;
+    // The lower endpoint now produces a negative hazard in the reference law.
+    assert!(matches!(
+        calibrate_jump_afv_pide(&row, &cfg),
+        Err(CbPricingError::InvalidRequest(_))
+    ));
+}
+
+#[test]
+fn eb_rolling_verified_reports_reject_changed_data_and_basis_risk() {
+    w16_eb_anchor(|row, cfg| {
+        let rows = [row];
+        let panel = prepare_eb_rolling_panel(&rows, &cfg).unwrap();
+        let mut fit = calibrate_eb_rolling_pledge_panel_joint(&panel).unwrap();
+        for change in 0..7 {
+            let mut bad = fit.fit.clone();
+            match change {
+                0 => bad.effective_rank = 0,
+                1 => bad.data_singular_values[0] *= 2.0,
+                2 => bad.condition_number = f64::NAN,
+                3 => bad.identifiable = false,
+                4 => bad.weighted_objective = 1.0,
+                5 => bad.prior_used = true,
+                _ => bad.projected_gradient_inf_norm = 1.0,
+            }
+            assert!(
+                checked_eb_rolling_panel_quote_risk(&panel, &bad).is_err(),
+                "risk {change}"
+            );
+        }
+        fit.quote_risk.by_quote.as_mut().unwrap()[0][0] = 42.0;
+        assert!(attribute_eb_rolling_pledge_panel_basis(&panel, fit, (-1.0, 1.0)).is_err());
+    });
+}
+
+#[test]
+fn joint_fit_keeps_the_solution_and_diagnostic_units_when_all_weights_change() {
+    let (c, m) = fixture(10.0);
+    let price = value(
+        &c,
+        &shifted(&m, 0.01, 0.04),
+        model(),
+        QuoteConvention::DirtyPrice,
+    );
+    for weight in [1.0, 1e-12, 1e-180, 1e180] {
+        let q = [
+            (0.01, QuoteConvention::Oas),
+            (price, QuoteConvention::DirtyPrice),
+        ]
+        .map(|(target, kind)| CalibrationQuote {
+            weight,
+            ..quote(target, kind)
+        });
+        let rows = q.map(|quote| CbPanelObservationRow {
+            contract: &c,
+            market: &m,
+            quote,
+            quote_scale: 1.0,
+        });
+        let cfg = CbPanelCalibrationConfig {
+            model: model(),
+            ..Default::default()
+        };
+        let fit = calibrate_cb_panel_joint(&rows, &cfg).unwrap();
+        assert!(fit.converged, "{fit:?}");
+        assert!((fit.oas_shift - 0.01).abs() < 1e-8);
+        assert!((fit.volatility_shift - 0.04).abs() < 1e-8);
+        let one = calibrate_cb_panel_joint(
+            &rows[..1],
+            &CbPanelCalibrationConfig {
+                prior_weight: weight,
+                ..cfg
+            },
+        )
+        .unwrap();
+        assert!((one.oas_shift - 0.005).abs() < 1e-9);
+        let report = CbCalibrator::calibrate_joint_oas_and_volatility_lm(
+            &c,
+            &m,
+            model(),
+            &q,
+            &CbCalibrationObjective {
+                oas_shift_mode: OasShiftMode::CreditOnly,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(report.converged);
+        assert!((report.oas - 0.01).abs() < 1e-8 && (report.volatility - 0.34).abs() < 1e-8);
+        let expected = report
+            .residuals
+            .iter()
+            .map(|r| 0.5 * weight * r * r)
+            .sum::<f64>();
+        assert!(
+            (report.weighted_objective - expected).abs() <= 1e-12 * expected.max(f64::MIN_POSITIVE)
+        );
+    }
+}
+
+#[test]
+fn eb_duplicate_affine_loadings_and_diagnostic_quotes_preserve_survival() {
+    w16_eb_anchor(|r, _| {
+        let mut cfg = EbTwoNameDeliveryCalibrationConfig {
+            solver: CbHybridDeliveryCalibrationConfig {
+                initial_shifts: vec![0.01],
+                bounds: vec![(0.01, 0.01)],
+                scales: vec![1.0],
+                prior_center: vec![0.0],
+                prior_precision: vec![0.0],
+                ..Default::default()
+            },
+            numerics: EbTwoNamePideConfig {
+                spot_nodes: 9,
+                time_steps_per_year: 4,
+                ..Default::default()
+            },
+        };
+        let l = EbTwoNameParameterLoading {
+            column: 0,
+            parameter: EbTwoNameFitParameter::IssuerMarginalHazardPillar(0),
+            coefficient: 1.0,
+        };
+        let duplicate = [
+            EbTwoNameParameterLoading {
+                coefficient: 1e20,
+                ..l
+            },
+            l,
+            EbTwoNameParameterLoading {
+                coefficient: -1e20,
+                ..l
+            },
+        ];
+        let row = EbTwoNameDeliveryPanelRow {
+            contract: r.contract,
+            market: r.market,
+            model: r.model,
+            delivery: r.delivery,
+            pledge: None,
+            clauses: r.clauses,
+            spreads: r.spreads,
+            instrument: EbTwoNamePanelInstrument::Anchor(EbTwoNameAnchor::Survival {
+                name: EbCreditName::Issuer,
+                time: 1.0,
+            }),
+            quote: r.quote,
+            loadings: &duplicate,
+            oas_reference: None,
+        };
+        let f = calibrate_eb_two_name_delivery_panel_joint(&[row], &cfg).unwrap();
+        assert!((f.model_quotes[0] - (-0.16_f64).exp()).abs() < 1e-14);
+        assert!(
+            (f.quote_jacobian[0][0] + f.model_quotes[0]).abs() < 1e-14,
+            "{:?}",
+            f.quote_jacobian
+        );
+        let diagnostic = EbTwoNameDeliveryPanelRow {
+            quote: DeliveryFitQuote::CashPerPosition {
+                target: 1e200,
+                weight: 0.0,
+                scale: 1.0,
+            },
+            ..row
+        };
+        let g = calibrate_eb_two_name_delivery_panel_joint(&[row, diagnostic], &cfg).unwrap();
+        assert_eq!(f.weighted_objective, g.weighted_objective);
+        let tiny = [EbTwoNameParameterLoading {
+            coefficient: 1e-20,
+            ..l
+        }];
+        cfg.solver.bounds[0] = (-2e19, 0.01);
+        let invalid = EbTwoNameDeliveryPanelRow {
+            loadings: &tiny,
+            ..row
+        };
+        assert!(calibrate_eb_two_name_delivery_panel_joint(&[invalid], &cfg).is_err());
+    });
+}
+
+fn eb_opening_coupon(c: &ResolvedConvertibleBond, rate: f64) -> ResolvedConvertibleBond {
+    let today = c.valuation_date;
+    let mut s = c.spec.spec.clone();
+    s.coupons[0].start_date = today;
+    s.coupons.insert(
+        0,
+        CouponPeriod {
+            start_date: s.issue_date,
+            end_date: today,
+            payment_date: today,
+            kind: CouponKind::Fixed { rate },
+            day_count: DayCountConvention::Act365Fixed,
+            ex_coupon_days: 0,
+            fixing_date: None,
+        },
+    );
+    resolve_contract(s.validate().unwrap(), &c.calendar, today, None).unwrap()
+}
+
+#[test]
+fn eb_live_basis_treats_the_opening_coupon_as_immediate_cash() {
+    w16_eb_anchor(|r, mut cfg| {
+        cfg.solver.bounds[0] = (0.0, 0.0);
+        let mut reference: Option<([f64; 7], [f64; 7])> = None;
+        for rate in [0.0, 0.365] {
+            let c = eb_opening_coupon(r.contract, rate);
+            let rows = [EbRollingPanelRow {
+                contract: &c,
+                instrument: EbRollingPanelInstrument::Bond(EbRollingPledgeClaim::LiveConvertible),
+                ..r
+            }];
+            let panel = prepare_eb_rolling_panel(&rows, &cfg).unwrap();
+            let fit = calibrate_eb_rolling_pledge_panel_joint(&panel).unwrap();
+            let result = attribute_eb_rolling_pledge_panel_basis(&panel, fit, (-1.0, 1.0)).unwrap();
+            let a = &result.live_bond_attribution[0];
+            if let Some((prices, spreads)) = reference {
+                for i in 0..7 {
+                    assert!((a.dirty_stage_values[i] - prices[i] - 0.1).abs() < 1e-10);
+                    assert!((a.debt_equivalent_oas[i] - spreads[i]).abs() < 1e-11);
+                }
+            }
+            reference = Some((a.dirty_stage_values, a.debt_equivalent_oas));
+        }
+    });
+}
+
+#[test]
+fn afv_ift_recovers_joint_parameters_across_cash_denominations() {
+    for face in [100.0, 1e-8, 1e85] {
+        let (base, m) = fixture(11.0);
+        let mut spec = base.spec.spec.clone();
+        spec.face_per_unit = face;
+        spec.conversion.initial_ratio = face / 11.;
+        spec.conversion.window_start = spec.maturity_date;
+        let c = resolve_contract(
+            spec.validate().unwrap(),
+            &base.calendar,
+            base.valuation_date,
+            None,
+        )
+        .unwrap();
+        let afv_config = AfvPdeConfig {
+            spot_nodes: 41,
+            time_steps: 30,
+            smoothing_width: face * 1e-7,
+            ..Default::default()
+        };
+        let target = price_afv_pde(
+            &c,
+            &shifted(&m, 0.012, 0.025),
+            &afv_config,
+            &DiagnosticsRequest {
+                include_convergence: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fit = calibrate_afv_joint_vol_hazard_with_ift(
+            &c,
+            &m,
+            target.total_price,
+            target.bond_floor,
+            &AfvIftJointCalibrationConfig {
+                afv_config,
+                tolerance: face * 1e-9,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(fit.converged, "face={face:e}");
+        assert!(
+            (fit.implied_volatility - 0.325).abs() < 2e-7,
+            "face={face:e} vol={}",
+            fit.implied_volatility
+        );
+        assert!((fit.hazard_spread_shift - 0.012).abs() < 2e-7);
+        assert_eq!(fit.pde_solves, fit.iterations + 1);
+    }
+}
+
+#[test]
+fn one_year_yield_preserves_unit_cash_at_tiny_face() {
+    let (base, m) = fixture(11.0);
+    for face in [100.0, 1e-307] {
+        let mut spec = base.spec.spec.clone();
+        spec.face_per_unit = face;
+        spec.conversion.initial_ratio = face / 11.;
+        spec.holder_puts.push(HolderPutWindow {
+            start_date: spec.maturity_date,
+            end_date: spec.maturity_date,
+            price: face * 1.02,
+            notice_days: 0,
+            clean_price: false,
+            trigger: None,
+        });
+        let c = resolve_contract(
+            spec.validate().unwrap(),
+            &base.calendar,
+            base.valuation_date,
+            None,
+        )
+        .unwrap();
+        // One year remains. The full coupon accrued over the 366-day leap year.
+        let coupon = 2.0 * 366.0 / 365.0;
+        let expected = (100.0 + coupon) / 98.0 - 1.0;
+        let p = face * 0.98;
+        let q = model_quote_value(&c, p, QuoteConvention::Yield);
+        let checked = model_quote_value_with_market(&c, &m, p, QuoteConvention::Yield).unwrap();
+        let analytics = bond_yield_analytics(&c, &m, 98.0, None).unwrap();
+        assert!((q - expected).abs() < 1e-12);
+        assert!((checked - expected).abs() < 1e-12);
+        assert!((analytics.modified_duration.unwrap() - 1.0 / (1.0 + expected)).abs() < 1e-12);
+        assert!(
+            (analytics.put_ytm_pre_tax.unwrap() - ((102.0 + coupon) / 98.0 - 1.0)).abs() < 1e-12
+        );
+    }
 }

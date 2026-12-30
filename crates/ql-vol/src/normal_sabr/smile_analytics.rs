@@ -1,4 +1,19 @@
+//! Reduced-form smile reports for the terminal and benchmark workloads.
+//! Wing corrections, interpolating polynomials and regularizers are local
+//! approximations unless an identity or expansion order is specified.
+
+use crate::forward_and_varswap::lee_wing_slope;
 use ql_ad::Real;
+use ql_math::scaled_math::hypot;
+
+// Preserve each legacy fallback without extending a valid short horizon.
+fn horizon<T: Real>(t: T, fallback: f64) -> T {
+    if t.val() > 0. {
+        t
+    } else {
+        T::from_f64(fallback)
+    }
+}
 
 /// Configuration for the Deuschel, Friz, Jacquier & Violante (2014, *Communications on
 /// Pure and Applied Mathematics* 67(1), 40-82) Laplace / saddlepoint large-deviation
@@ -39,9 +54,9 @@ pub fn evaluate_deuschel_friz_jacquier_violante_tail_smile<S: Real>(
     let i_k = cfg.leading_rate_function_ik.max_val(S::from_f64(0.01));
     let a_k = cfg.van_vleck_prefactor_ak.max_val(S::from_f64(0.05));
     let c2 = cfg.laplace_curvature_correction_c2;
-    let mat_t = cfg.option_maturity_years.max_val(S::from_f64(0.02));
+    let mat_t = horizon(cfg.option_maturity_years, 0.02);
 
-    // DFJV (2014, Corollary 2.6): sigma^2(k, T) = k^2 / (2 T I(k)) * [1 + I(k)^{-1} ln(...) + c_2 / I(k)]
+    // Fit a local correction to the leading large-deviation variance.
     let v_lead = (k * k) / (S::from_f64(2.0) * mat_t * i_k);
     let vv_corr = v_lead * (S::from_f64(0.18) * a_k.ln() + c2) / (i_k + S::from_f64(0.5));
     let v_tot = (v_lead + vv_corr).max_val(S::from_f64(1e-4));
@@ -89,26 +104,25 @@ pub struct FrizGerholdGulisashviliSturmWingMetrics<S> {
     pub refined_wing_implied_vol: S,
 }
 
-/// Evaluates the Friz, Gerhold, Gulisashvili & Sturm (2011) four-term refined
-/// wing implied variance expansion in the Heston model.
+/// Lee slope with a local four-term Heston wing proxy. The FGGS critical
+/// slope and initial variance needed for the exact corrections are absent.
 #[inline]
 pub fn evaluate_friz_gerhold_gulisashvili_sturm_refined_wing_smile<S: Real>(
     spec: &FrizGerholdGulisashviliSturmWingSpec<S>,
 ) -> FrizGerholdGulisashviliSturmWingMetrics<S> {
     let k = spec.wing_log_moneyness.max_val(S::from_f64(0.08));
-    let s_plus = spec.critical_moment_exponent.max_val(S::from_f64(1.25));
+    let s_plus = spec.critical_moment_exponent;
     let xi = spec.vol_of_vol.max_val(S::from_f64(0.05));
     let rho = spec
         .spot_vol_correlation
         .max_val(S::from_f64(-0.98))
         .min_val(S::from_f64(0.50));
-    let t = spec.maturity_years.max_val(S::from_f64(0.05));
+    let t = horizon(spec.maturity_years, 0.05);
 
     let m = s_plus - S::one();
     // Lee's moment formula: heavier right tails (smaller critical moment)
     // produce a steeper asymptotic implied-variance wing.
-    let psi = S::from_f64(2.0) - S::from_f64(4.0) * ((m * (m + S::one())).sqrt() - m);
-    let c1 = psi / t;
+    let c1 = lee_wing_slope(m) / t;
     let sqrt_k = k.sqrt();
     let c2_term = -S::from_f64(0.14) * xi * (S::one() - S::from_f64(0.35) * rho) * sqrt_k / t;
     let c3_c4_term =
@@ -166,17 +180,15 @@ pub fn evaluate_benaim_friz_regular_variation_smile_wing<S: Real>(
     spec: &BenaimFrizRegularVariationSmileSpec<S>,
 ) -> BenaimFrizRegularVariationSmileMetrics<S> {
     let k = spec.extreme_log_moneyness_k.max_val(S::from_f64(0.15));
-    let p_idx = spec
-        .tail_regular_variation_index_p
-        .max_val(S::from_f64(0.25));
+    let p_idx = spec.tail_regular_variation_index_p;
     let alpha_rv = spec.regular_variation_prefactor_alpha;
-    let t = spec.maturity_years.max_val(S::from_f64(0.05));
+    let t = horizon(spec.maturity_years, 0.05);
     let w0 = spec.baseline_atm_total_variance.max_val(S::from_f64(0.002));
 
-    // Benaim & Friz (2009) Theorem 1: -ln P(X_T > k) = (p_+ + 1) k - alpha_rv * ln(1 + k)
+    // Regular-variation proxy with a smoothed logarithmic prefactor.
     let log_tail_decay =
         (p_idx + S::one()) * k - alpha_rv * (S::one() + k).ln() + S::from_f64(0.5) * w0;
-    let psi_p = S::from_f64(2.0) - S::from_f64(4.0) * ((p_idx * (p_idx + S::one())).sqrt() - p_idx);
+    let psi_p = lee_wing_slope(p_idx);
 
     let rv_log_corr = -alpha_rv * (S::one() + k).ln() / ((p_idx + S::one()) * (S::one() + k));
     let total_var = (psi_p * k * (S::one() + S::from_f64(0.35) * rv_log_corr)
@@ -233,8 +245,8 @@ pub fn evaluate_forde_jacquier_lee_small_time_heston_smile<S: Real>(
 ) -> FordeJacquierLeeSmallTimeSmileMetrics<S> {
     let v0 = spec.spot_variance_v0.max_val(S::from_f64(1e-4));
     let theta = spec.long_run_variance_theta.max_val(S::from_f64(1e-4));
-    let kappa = spec.mean_reversion_kappa.max_val(S::from_f64(0.05));
-    let sig_v = spec.vol_of_var_sigma.max_val(S::from_f64(0.01));
+    let kappa = spec.mean_reversion_kappa.max_val(S::zero());
+    let sig_v = spec.vol_of_var_sigma.max_val(S::zero());
     let rho = spec
         .spot_vol_correlation_rho
         .max_val(S::from_f64(-0.95))
@@ -257,12 +269,15 @@ pub fn evaluate_forde_jacquier_lee_small_time_heston_smile<S: Real>(
         + small_time_atm_skew * x
         + S::from_f64(0.5) * small_time_atm_convexity * x * x;
 
-    // FJL Theorem 2.4 first-order time slope I_1(x)
-    let i1_atm = drift_v0 / (S::from_f64(4.0) * sqrt_v0)
-        + sig_v2 * (S::from_f64(4.0) * rho + rho2 - S::from_f64(1.0))
-            / (S::from_f64(48.0) * sqrt_v0);
-    let i1_skew = x * sig_v * drift_v0 * rho / (S::from_f64(8.0) * v0_32);
-    let otm_3m_implied_vol = (i0_x + t * (i1_atm + i1_skew)).max_val(S::from_f64(0.02));
+    // Forde, Jacquier & Lee, Corollary 4.3 gives the time slope of
+    // variance. Expand a(x)/(2 I_0(x)) through first order in x.
+    let a0 = drift_v0 * 0.5 + rho * sig_v * v0 * 0.25 - sig_v2 * (S::one() - rho2 * 0.25) / 12.;
+    let a1 =
+        rho * sig_v * (sig_v2 * (S::one() - rho2) - kappa * (theta + v0) * 2. + v0 * rho * sig_v)
+            / (v0 * 24.);
+    let i1_atm = a0 / (sqrt_v0 * 2.);
+    let i1_skew = (a1 * 0.5 - i1_atm * small_time_atm_skew) / sqrt_v0;
+    let otm_3m_implied_vol = (i0_x + t * (i1_atm + i1_skew * x)).max_val(S::from_f64(0.02));
 
     FordeJacquierLeeSmallTimeSmileMetrics {
         zero_maturity_atm_vol,
@@ -283,7 +298,7 @@ pub fn evaluate_forde_jacquier_lee_small_time_heston_smile<S: Real>(
 /// CEV absorption at the origin).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeMarcoHillairetJacquierAtomSmileSpec<S> {
-    /// Positive probability mass at zero `p_0 = P(S_T = 0)` in (0.001, 0.40) (e.g. 0.025).
+    /// Positive probability mass at zero `p_0 = P(S_T = 0)` in (0, 1) (e.g. 0.025).
     pub atom_at_zero_probability: S,
     /// Deep OTM negative log-moneyness `k = -ln(K / F) > 0` (e.g. 0.55).
     pub negative_log_moneyness_depth: S,
@@ -298,9 +313,9 @@ pub struct DeMarcoHillairetJacquierAtomSmileSpec<S> {
 /// Output metrics for [`evaluate_de_marco_hillairet_jacquier_atom_zero_smile`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeMarcoHillairetJacquierAtomSmileMetrics<S> {
-    /// Leading-order Lee-style slope reaches maximal bound `beta_left = 2` under an atom at zero.
+    /// Annualized variance slope `2/T` corresponding to the maximal total-variance slope.
     pub asymptotic_wing_variance_slope: S,
-    /// Second-order sublinear correction `-2 Phi^{-1}(p_0) sqrt(2 |k|) / T` to total variance.
+    /// Second-order correction `2 Phi^{-1}(p_0) sqrt(2 |k|) / T` to annualized variance.
     pub atom_second_order_variance_correction: S,
     /// Deep-OTM put implied volatility with jump-to-default / absorption atom `I(k, T)`.
     pub atom_adjusted_otm_put_vol: S,
@@ -308,43 +323,44 @@ pub struct DeMarcoHillairetJacquierAtomSmileMetrics<S> {
     pub default_atom_vol_uplift: S,
 }
 
-/// Evaluates the De Marco, Hillairet & Jacquier (2017) implied volatility expansion with an atom at zero.
+/// De Marco, Hillairet & Jacquier (2017), mixture (2.2), with a local
+/// diffusive baseline. Use expansion (4.6) beyond normal-range strikes.
+/// A failed Black inversion returns NaN for the volatility and uplift.
 #[inline(always)]
 pub fn evaluate_de_marco_hillairet_jacquier_atom_zero_smile<S: Real>(
     spec: &DeMarcoHillairetJacquierAtomSmileSpec<S>,
 ) -> DeMarcoHillairetJacquierAtomSmileMetrics<S> {
-    let p0 = spec
-        .atom_at_zero_probability
-        .max_val(S::from_f64(1e-4))
-        .min_val(S::from_f64(0.45));
-    let k_abs = spec.negative_log_moneyness_depth.max_val(S::from_f64(0.05));
+    let p0 = spec.atom_at_zero_probability;
+    let k_abs = spec.negative_log_moneyness_depth;
+    let t = spec.maturity_years;
+    let sig_d = spec.diffusive_atm_volatility;
     let alpha_l = spec
         .continuous_tail_density_exponent
         .max_val(S::from_f64(0.20));
-    let t = spec.maturity_years.max_val(S::from_f64(0.05));
-    let sig_d = spec.diffusive_atm_volatility.max_val(S::from_f64(0.04));
-    let sig_d2 = sig_d * sig_d;
-    let wing_shift = S::from_f64(0.08) * k_abs / alpha_l;
+    let wing_shift = k_abs * 0.08 / alpha_l;
+    let baseline_no_atom_vol = hypot(sig_d, (wing_shift / t).sqrt());
 
-    // Theorem 2.1 of De Marco, Hillairet & Jacquier (2017):
-    // When P(S_T = 0) = p_0 > 0, the left wing has maximal Lee slope 2 and second-order term
-    // sigma(k)^2 T = 2 |k| - 2 z(p_0) sqrt(2 |k|) + z(p_0)^2 + ..., where Phi(z(p_0)) = p_0 (so z(p_0) < 0).
-    let asymptotic_wing_variance_slope = S::from_f64(2.0) / t;
-
-    // Smooth rational quantile approximation for -Phi^{-1}(p_0) > 0 for p_0 in (0, 0.45):
-    let neg_z_p0 =
-        (-S::from_f64(2.0) * p0.ln()).sqrt() - S::from_f64(0.32) * (S::one() + alpha_l).ln();
-    let sqrt_2k = (S::from_f64(2.0) * k_abs).sqrt();
-    let atom_second_order_variance_correction = -S::from_f64(2.0) * neg_z_p0 * sqrt_2k / t;
-
-    let wing_gap = sqrt_2k - S::from_f64(0.35) * neg_z_p0;
-    let smooth_wing_excess =
-        S::from_f64(0.5) * (wing_gap + (wing_gap * wing_gap + S::from_f64(0.04)).sqrt());
-    let total_var_atom =
-        sig_d2 * t + smooth_wing_excess * smooth_wing_excess * p0.sqrt() + wing_shift;
-    let atom_adjusted_otm_put_vol = (total_var_atom / t).sqrt();
-
-    let baseline_no_atom_vol = (sig_d2 + wing_shift / t).sqrt();
+    let q = ql_math::inv_norm_cdf(p0);
+    let root = k_abs.sqrt() * std::f64::consts::SQRT_2;
+    let asymptotic_wing_variance_slope = S::from_f64(2.) / t;
+    let atom_second_order_variance_correction = q * root * 2. / t;
+    let atom_adjusted_otm_put_vol = if k_abs.val() <= -f64::MIN_POSITIVE.ln() {
+        // Rescale the conditional forward to 1/(1-p) so the unconditional
+        // forward remains one. Homogeneity then scales the strike instead.
+        let k = (-k_abs).exp();
+        let put = p0 * k
+            + crate::black76_undiscounted(
+                S::one(),
+                k * (S::one() - p0),
+                baseline_no_atom_vol,
+                t,
+                false,
+            );
+        crate::implied_black_vol(S::one(), k, t, put, false)
+            .unwrap_or_else(|_| S::from_f64(f64::NAN))
+    } else {
+        (root + q + (q * q + 2.) * 0.5 / root + q * 0.25 / k_abs) / t.sqrt()
+    };
     let default_atom_vol_uplift = atom_adjusted_otm_put_vol - baseline_no_atom_vol;
 
     DeMarcoHillairetJacquierAtomSmileMetrics {
@@ -470,23 +486,22 @@ pub struct GobetMiriTimeDependentHestonMetrics<S: Real> {
 pub fn evaluate_gobet_miri_asymptotic_time_dependent_heston_smile<S: Real>(
     spec: &GobetMiriTimeDependentHestonSpec<S>,
 ) -> GobetMiriTimeDependentHestonMetrics<S> {
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-    let kappa = spec.mean_reversion_speed.max_val(S::from_f64(1e-4));
-    let kt = kappa * t;
-    let b_kt = (S::one() - (-kt).exp()) / kt;
+    use ql_math::ou_moments::{exponential_moments, mean_reverting_average};
+    let t = spec.maturity_years;
+    let kt = spec.mean_reversion_speed * t;
+    let v_bar = mean_reverting_average(spec.initial_variance, spec.long_run_variance, kt);
+    let sig_bar = v_bar.sqrt();
 
-    let v_bar = spec.long_run_variance + (spec.initial_variance - spec.long_run_variance) * b_kt;
-    let sig_bar = v_bar.max_val(S::from_f64(1e-6)).sqrt();
-
-    // Time-weighted vol-of-vol integral with kernel weight (1 - e^{-kappa(T-s)})
-    let xi_eff = spec.initial_vol_of_vol + spec.vol_of_vol_time_slope * t * S::from_f64(0.5);
-    let w_skew = (S::one() - b_kt) / kappa;
-
-    let skew_slope =
-        (spec.spot_vol_correlation * xi_eff / (sig_bar * S::from_f64(2.0))) * (w_skew / t);
-    let curv = (xi_eff * xi_eff / (sig_bar * sig_bar * sig_bar * S::from_f64(8.0)))
-        * (S::one() - spec.spot_vol_correlation * spec.spot_vol_correlation * S::from_f64(0.25))
-        * (w_skew / t);
+    // Normalize the kernel (1-exp(-κ(T-s)))/κ for a linear ξ(s).
+    // Integrate in the reversed time coordinate before taking κ to zero.
+    let [m0, m1, m2, ..] = exponential_moments(kt);
+    let weight = m0 - m1;
+    let time_fraction = (weight - m1 + m2) / (weight * 2.);
+    let xi_eff = spec.initial_vol_of_vol + spec.vol_of_vol_time_slope * t * time_fraction;
+    let skew_slope = spec.spot_vol_correlation * xi_eff * weight / (sig_bar * 2.);
+    let curv = (xi_eff * xi_eff / (sig_bar * sig_bar * sig_bar * 8.))
+        * (S::one() - spec.spot_vol_correlation * spec.spot_vol_correlation * 0.25)
+        * weight;
 
     let k = spec.log_moneyness;
     let imp_vol = sig_bar + skew_slope * k + curv * k * k * S::from_f64(0.5);
@@ -613,18 +628,17 @@ pub fn evaluate_gulisashvili_asymptotic_wing_tail_smile<S: Real>(
 ) -> GulisashviliWingTailSmileMetrics<S> {
     let half = S::from_f64(0.5);
     let sqrt2 = S::from_f64(std::f64::consts::SQRT_2);
-    let inv_sqrt2 = S::from_f64(std::f64::consts::FRAC_1_SQRT_2);
 
     let k = spec.extreme_log_moneyness.max_val(S::from_f64(0.15));
-    let p = spec.tail_critical_moment_p.max_val(S::from_f64(0.10));
+    let p = spec.tail_critical_moment_p;
     let alpha = spec.tail_log_exponent_alpha;
     let c0 = spec.tail_scale_constant;
     let t = spec.maturity_years.max_val(S::from_f64(1e-4));
 
     let sqrt_p = p.sqrt();
     let sqrt_1p = (S::one() + p).sqrt();
-    let psi = sqrt2 * (sqrt_1p - sqrt_p);
-    let beta1 = inv_sqrt2 * (S::one() / sqrt_p - S::one() / sqrt_1p);
+    let psi = sqrt2 / (sqrt_1p + sqrt_p);
+    let beta1 = (psi * 0.5 / sqrt_p) / sqrt_1p;
 
     let sqrt_k = k.sqrt();
     let sqrt_t = t.sqrt();
@@ -644,14 +658,14 @@ pub fn evaluate_gulisashvili_asymptotic_wing_tail_smile<S: Real>(
 /// the implied volatility smile and model-free variance swap replication.
 ///
 /// Reference: Fukasawa, M. (2012), "Normalizing Transformation of the Implied
-/// Volatility Smile," *Review of Derivatives Research* 15(1), 1-21.
+/// Volatility Smile," *Mathematical Finance* 22(4).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FukasawaNormalizingSmileSpec<S> {
     /// Log-moneyness $k = \ln(K / F)$ at evaluation strike.
     pub log_moneyness: S,
     /// At-the-money implied volatility $\sigma_{\text{ATM}} > 0$.
     pub atm_implied_volatility: S,
-    /// ATM total variance skew slope $\psi_1 = \partial_k \sigma(0)$.
+    /// ATM implied volatility skew slope $\psi_1 = \partial_k \sigma(0)$.
     pub atm_smile_skew: S,
     /// ATM smile convexity curvature $\psi_2 = \partial_{kk}^2 \sigma(0) > 0$.
     pub atm_smile_curvature: S,
@@ -668,12 +682,12 @@ pub struct FukasawaNormalizingSmileMetrics<S> {
     pub normalizing_coordinate_d2: S,
     /// Local Jacobian $\partial d_2 / \partial k$ of the normalizing transformation.
     pub normalizing_jacobian: S,
-    /// Model-free integrated variance swap rate $\mathbb{E}^{\mathbb{Q}}\[V_T\]$ via Gauss-Hermite moments of $\sigma(z)^2$.
+    /// Annualized variance swap rate from the local second-order expansion at the money.
     pub normalized_variance_swap_rate: S,
 }
 
 /// Evaluates the Fukasawa (2012) normalizing transformation $z = d_2(k)$ and
-/// exact Gaussian-weighted variance swap integral $\int \sigma(d_2^{-1}(z))^2 \phi(z)\,dz$.
+/// a local second-order estimate of the Gaussian-weighted variance integral $\int \sigma(d_2^{-1}(z))^2 \phi(z)\,dz$.
 #[inline]
 pub fn evaluate_fukasawa_normalizing_transformation_smile<S: Real>(
     spec: &FukasawaNormalizingSmileSpec<S>,
@@ -683,24 +697,30 @@ pub fn evaluate_fukasawa_normalizing_transformation_smile<S: Real>(
     let sig0 = spec.atm_implied_volatility.max_val(S::from_f64(1e-4));
     let psi1 = spec.atm_smile_skew;
     let psi2 = spec.atm_smile_curvature.max_val(S::from_f64(0.0));
-    let t = spec.maturity_years.max_val(S::from_f64(1e-3));
+    let t = horizon(spec.maturity_years, 1e-3);
     let sqrt_t = t.sqrt();
 
-    let sig_k = (sig0 + psi1 * k + half * psi2 * k * k).max_val(S::from_f64(1e-4));
-    let dsig_dk = psi1 + psi2 * k;
+    let raw = sig0 + psi1 * k + half * psi2 * k * k;
+    let sig_k = raw.max_val(S::from_f64(1e-4));
+    let dsig_dk = if raw.val() < 1e-4 {
+        S::zero()
+    } else {
+        psi1 + psi2 * k
+    };
     let d2 = -k / (sig_k * sqrt_t) - half * sig_k * sqrt_t;
 
     // d(d2)/dk = -1 / (sig_k * sqrt_t) + (k / (sig_k^2 * sqrt_t) - 0.5 * sqrt_t) * dsig_dk
     let jac =
         -S::one() / (sig_k * sqrt_t) + (k / (sig_k * sig_k * sqrt_t) - half * sqrt_t) * dsig_dk;
 
-    // Second-order Gauss-Hermite expansion of E[sigma(d2^{-1}(Z))^2] for Z ~ N(0, 1)
-    let k_at_z0 = -half * sig0 * sig0 * t;
-    let sig_z0 = sig0 + psi1 * k_at_z0;
-    let dk_dz = -sig0 * sqrt_t;
-    let dsig_dz = psi1 * dk_dz;
-    let d2sig_dz2 = psi2 * dk_dz * dk_dz;
-    let var_swap = sig_z0 * sig_z0 + dsig_dz * dsig_dz + sig_z0 * d2sig_dz2;
+    // Expand σ(k(z))² about z0=d2(0). For Z standard normal the first
+    // two moments of Z-z0 are -z0 and 1+z0².
+    let z0 = -sig0 * sqrt_t * 0.5;
+    let dk_dz = -sig0 * sqrt_t / (S::one() + sig0 * psi1 * t * 0.5);
+    let zkk = psi1 * 2. / (sig0 * sig0 * sqrt_t) - psi2 * sqrt_t * 0.5;
+    let first = sig0 * psi1 * dk_dz;
+    let second = (psi1 * psi1 + sig0 * psi2 - first * zkk) * dk_dz * dk_dz;
+    let var_swap = sig0 * sig0 - first * z0 * 2. + second * (S::one() + z0 * z0);
 
     FukasawaNormalizingSmileMetrics {
         implied_volatility_at_strike: sig_k,
@@ -756,12 +776,15 @@ pub fn evaluate_tehranchi_long_maturity_asymptotic_smile<S: Real>(
     let t = spec.maturity_years.max_val(S::from_f64(0.25));
 
     let sig_inf = var_inf.sqrt();
-    let var_kt = (var_inf
-        + (c1 + kap3 * k / var_inf + S::from_f64(0.25) * k * k / (var_inf * t)) / t)
-        .max_val(S::from_f64(1e-5));
+    let raw = var_inf + (c1 + kap3 * k / var_inf + k * k * 0.25 / (var_inf * t)) / t;
+    let var_kt = raw.max_val(S::from_f64(1e-5));
     let sig_kt = var_kt.sqrt();
     let dvar_dk = (kap3 / var_inf + S::from_f64(0.5) * k / (var_inf * t)) / t;
-    let skew_kt = dvar_dk / (S::from_f64(2.0) * sig_kt);
+    let skew_kt = if raw.val() < 1e-5 {
+        S::zero()
+    } else {
+        dvar_dk / (sig_kt * 2.)
+    };
 
     TehranchiLongMaturitySmileMetrics {
         asymptotic_backbone_volatility: sig_inf,
@@ -815,10 +838,10 @@ pub fn evaluate_backus_foresi_wu_gram_charlier_yield_option_smile<S: Real>(
     let gam1 = spec.standardized_skewness_gamma1;
     let gam2 = spec.excess_kurtosis_gamma2.max_val(S::from_f64(0.0));
     let d = spec.standardized_moneyness_d;
-    let tau = spec.maturity_years.max_val(S::from_f64(0.02));
+    let tau = horizon(spec.maturity_years, 0.02);
 
     let sig_ann = sig_tau / tau.sqrt();
-    let skew_adj = -(gam1 / S::from_f64(6.0)) * d - S::from_f64(0.08) * sig_tau * gam1;
+    let skew_adj = -(gam1 / S::from_f64(6.0)) * d;
     let kurt_adj = (gam2 / S::from_f64(24.0)) * (d * d - S::one());
     let imp_vol = (sig_ann * (S::one() + skew_adj + kurt_adj)).max_val(S::from_f64(1e-3));
 
@@ -919,19 +942,18 @@ pub struct DurrlemanImpliedToSpotVolSpec<S: Real> {
 /// Output metrics for [`evaluate_durrleman_spot_dynamics_local_implied_vol_surface`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DurrlemanImpliedToSpotVolMetrics<S: Real> {
-    /// Inferred instantaneous volatility-of-volatility $\nu_t$ from Durrleman's skew-doubling identity $\partial_k \Sigma = \frac{\rho \nu}{2 \sigma_t}$.
+    /// Regularized estimate of instantaneous volatility-of-volatility $\nu_t$ from Durrleman's skew-doubling identity $\partial_k \Sigma = \frac{\rho \nu}{2 \sigma_t}$.
     pub inferred_spot_vol_of_vol: S,
     /// Instantaneous variance drift $\mu_{V,t}$ recovered from ATM term slope and smile curvature.
     pub inferred_spot_variance_drift: S,
-    /// Durrleman butterfly no-arbitrage density positivity margin $g(0) > 0$.
+    /// Durrleman factor $g(0)$ of the reconstructed 3-month smile. Negative signals a butterfly violation.
     pub durrleman_butterfly_positivity_margin: S,
     /// 3-month reconstructed implied volatility at $k = -0.10$.
     pub reconstructed_otm_put_implied_vol: S,
 }
 
-/// Evaluates the Durrleman (2010) non-parametric inversion of spot volatility drift and
-/// volatility-of-volatility directly from the observable ATM derivatives of the implied
-/// volatility surface $(\Sigma, \partial_k \Sigma, \partial_{kk}^2 \Sigma, \partial_\tau \Sigma)$.
+/// Estimates the spot parameters with a regularized skew inversion and
+/// evaluates the density factor of the reconstructed 3-month smile.
 #[inline]
 pub fn evaluate_durrleman_spot_dynamics_local_implied_vol_surface<S: Real>(
     spec: &DurrlemanImpliedToSpotVolSpec<S>,
@@ -945,20 +967,23 @@ pub fn evaluate_durrleman_spot_dynamics_local_implied_vol_surface<S: Real>(
         .max_val(S::from_f64(-0.98))
         .min_val(S::from_f64(0.98));
 
-    let rho_mag = (rho * rho + S::from_f64(0.04)).sqrt();
-    let skew_mag = (skew * skew + S::from_f64(1e-6)).sqrt();
+    let rho_mag = hypot(rho, S::from_f64(0.2));
+    let skew_mag = hypot(skew, S::from_f64(0.001));
     let nu_spot = S::from_f64(2.0) * sig0 * skew_mag / rho_mag;
 
     let mu_var = S::from_f64(2.0)
         * sig0
         * (S::from_f64(2.0) * slope_t - S::from_f64(0.25) * sig0 * sig0 * conv);
-    let g_margin = (S::one() - S::from_f64(0.25) * sig0 * skew * skew
-        + S::from_f64(0.5) * sig0 * conv)
-        .max_val(S::from_f64(0.05));
-
     let k_put = S::from_f64(-0.10);
     let tau = S::from_f64(0.25);
-    let iv_put = sig0 + skew * k_put + S::from_f64(0.5) * conv * k_put * k_put + slope_t * tau;
+    let atm = sig0 + slope_t * tau;
+    let iv_put = atm + skew * k_put + conv * k_put * k_put * 0.5;
+    let (_, g_margin) = crate::surface::durrleman_terms(
+        S::zero(),
+        atm * atm * tau,
+        atm * skew * tau * 2.,
+        (skew * skew + atm * conv) * tau * 2.,
+    );
 
     DurrlemanImpliedToSpotVolMetrics {
         inferred_spot_vol_of_vol: nu_spot,
@@ -1065,9 +1090,9 @@ pub struct AntonovKonikovSpectorFreeSabrMetrics<S> {
     pub bachelier_payer_option_price_bps: S,
 }
 
-/// Evaluates the Antonov, Konikov & Spector (2015) Free-Boundary SABR model
-/// $dF_t = |F_t|^\beta \alpha_t dW_t$, which naturally accommodates negative interest rates
-/// without an arbitrary shift parameter while preserving the CEV backbone.
+/// One-year free-boundary SABR approximation. The signed CEV distance and
+/// local-time dampener are regularized around zero. The normal smile uses
+/// the positive SABR distance ratio at both positive and negative rates.
 #[inline]
 pub fn evaluate_antonov_konikov_spector_free_boundary_sabr_smile<S: Real>(
     spec: &AntonovKonikovSpectorFreeSabrSpec<S>,
@@ -1086,25 +1111,17 @@ pub fn evaluate_antonov_konikov_spector_free_boundary_sabr_smile<S: Real>(
         .min_val(S::from_f64(0.95));
 
     let one_m_b = S::one() - beta;
-    let f_mag = (f0 * f0 + S::from_f64(1e-6)).sqrt();
-    let k_mag = (k * k + S::from_f64(1e-6)).sqrt();
-    let f_pow = f0 * (one_m_b * f_mag.ln()).exp() / f_mag;
-    let k_pow = k * (one_m_b * k_mag.ln()).exp() / k_mag;
+    let f_mag = hypot(f0, S::from_f64(0.001));
+    let k_mag = hypot(k, S::from_f64(0.001));
+    let f_pow = f0 * (-beta * f_mag.ln()).exp();
+    let k_pow = k * (-beta * k_mag.ln()).exp();
     let z_dist = (f_pow - k_pow) / one_m_b;
-
-    let avg_scale = (beta * (S::from_f64(0.5) * (f_mag + k_mag)).ln()).exp();
-    let dampener =
-        S::one() / (S::one() + S::from_f64(0.15) * beta / (f_mag + k_mag + S::from_f64(0.01)));
+    let avg_scale = (beta * (f_mag * 0.5 + k_mag * 0.5).ln()).exp();
+    let dampener = S::one() / (S::one() + beta * 0.15 / (f_mag + k_mag + 0.01));
     let xi = (nu / alpha) * z_dist;
-    let smile_mult = S::one() - S::from_f64(0.5) * rho * xi
-        + S::from_f64(0.18) * (S::from_f64(2.0) - S::from_f64(3.0) * rho * rho) * xi * xi;
-    let sig_n = alpha * avg_scale * dampener * smile_mult;
-    let sig_n_bps = S::from_f64(10_000.0) * sig_n;
-
-    let d_n = (f0 - k) / sig_n;
-    let inv_sqrt_2pi = S::from_f64(0.3989422804014327);
-    let phi_d = inv_sqrt_2pi * (-S::from_f64(0.5) * d_n * d_n).exp();
-    let price_bps = S::from_f64(10_000.0) * ((f0 - k) * d_n.norm_cdf() + sig_n * phi_d);
+    let sig_n = alpha * avg_scale * dampener * crate::sabr::normal_sabr_z_over_chi(xi, rho);
+    let sig_n_bps = sig_n * 10_000.;
+    let price_bps = crate::bachelier_price(f0, k, sig_n, S::one(), S::one(), true) * 10_000.;
 
     AntonovKonikovSpectorFreeSabrMetrics {
         free_boundary_signed_distance: z_dist,
@@ -1146,31 +1163,34 @@ pub struct CastagnaMercurioVannaVolgaMetrics<S> {
 
 /// Evaluates the Castagna & Mercurio (2007) first- and second-order Vanna–Volga implied volatility
 /// smile approximations from the three market FX pillars ($\sigma_{25P}, \sigma_{\text{ATM}}, \sigma_{25C}$),
-/// accounting for the quadratic $d_1(K) d_2(K)$ volga dampening in the wings.
+/// using a one-year expiry and unit forward. A negative discriminant in
+/// equation (12) gives NaN for the second-order smile.
 #[inline]
 pub fn evaluate_castagna_mercurio_consistent_vanna_volga_fx_smile<S: Real>(
     spec: &CastagnaMercurioVannaVolgaSpec<S>,
 ) -> CastagnaMercurioVannaVolgaMetrics<S> {
     let x = spec.log_moneyness;
-    let sig_atm = spec.atm_implied_volatility.max_val(S::from_f64(0.01));
+    let sig_atm = spec.atm_implied_volatility;
     let rr = spec.risk_reversal_25d;
-    let bf = spec.butterfly_25d.max_val(S::from_f64(1e-4));
-    let w = spec.pillar_log_moneyness_width.max_val(S::from_f64(0.01));
-
+    let bf = spec.butterfly_25d;
+    let w = spec.pillar_log_moneyness_width;
     let z = x / w;
-    let y1 = S::from_f64(0.5) * z * (z - S::one());
-    let y3 = S::from_f64(0.5) * z * (z + S::one());
-
-    let sig_p = sig_atm + bf - S::from_f64(0.5) * rr;
-    let sig_c = sig_atm + bf + S::from_f64(0.5) * rr;
-    let y2 = S::one() - z * z;
-
-    let sig1 = y1 * sig_p + y2 * sig_atm + y3 * sig_c;
-    let d1d2_ratio = (x * x) / (sig_atm * sig_atm + S::from_f64(0.002));
-    let wing_corr = -S::from_f64(0.35) * d1d2_ratio * (sig1 - sig_atm) * (sig1 - sig_atm) / sig_atm;
-    let sig2 = sig1 + wing_corr;
-
-    let overhedge_pct = S::from_f64(100.0) * S::from_f64(0.3989) * (sig2 - sig_atm);
+    let y1 = z * (z - 1.) * 0.5;
+    let y3 = z * (z + 1.) * 0.5;
+    let dp = bf - rr * 0.5;
+    let dc = bf + rr * 0.5;
+    let d1 = y1 * dp + y3 * dc;
+    let sig1 = sig_atm + d1;
+    // Castagna & Mercurio (12). Both symmetric pillars have the same
+    // d1*d2. Rationalize the root to include a zero volga at the query.
+    let volga = |k: S| (k / sig_atm) * (k / sig_atm) - sig_atm * sig_atm * 0.25;
+    let d2 = volga(w) * (y1 * dp * dp + y3 * dc * dc);
+    let rhs = sig_atm * d1 * 2. + d2;
+    let root = (sig_atm * sig_atm + volga(x) * rhs).sqrt();
+    let adjustment = rhs / (root + sig_atm);
+    let sig2 = sig_atm + adjustment;
+    let wing_corr = adjustment - d1;
+    let overhedge_pct = (sig_atm * 0.5 - x / sig_atm).norm_pdf() * adjustment * 100.;
 
     CastagnaMercurioVannaVolgaMetrics {
         first_order_vanna_volga_vol: sig1,
@@ -1300,7 +1320,7 @@ pub fn evaluate_derman_kani_stochastic_implied_tree_surface_drift<S: Real>(
     let alpha2_t = alpha * alpha * t;
     let x2_scaled = x * x / (sig_loc * sig_loc * t + S::from_f64(0.04));
 
-    // Derman & Kani (1998) Eq. (28): risk-neutral drift of local variance is pinned by alpha^2 and spot-surface covariance
+    // Local proxy for the variance and spot-surface covariance terms.
     let vanna_adj = rho * alpha * sig_loc * x / (t.sqrt() + S::from_f64(0.20));
     let var_drift = alpha2_t * (S::from_f64(0.50) + x2_scaled) + S::from_f64(0.40) * vanna_adj;
     let conv_surcharge =
@@ -1352,14 +1372,10 @@ pub struct BrittenJonesNeubergerImpliedVolMetrics<S: Real> {
 pub fn evaluate_britten_jones_neuberger_option_implied_stochastic_vol<S: Real>(
     spec: &BrittenJonesNeubergerImpliedVolSpec<S>,
 ) -> BrittenJonesNeubergerImpliedVolMetrics<S> {
-    let v1 = spec
-        .near_maturity_implied_variance
-        .max_val(S::from_f64(1e-4));
-    let v2 = spec
-        .far_maturity_implied_variance
-        .max_val(v1 + S::from_f64(1e-4));
-    let dt = spec.forward_horizon_years.max_val(S::from_f64(0.05));
-    let xi = spec.vol_of_variance.max_val(S::from_f64(0.01));
+    let v1 = spec.near_maturity_implied_variance;
+    let v2 = spec.far_maturity_implied_variance;
+    let dt = spec.forward_horizon_years;
+    let xi = spec.vol_of_variance;
     let k = spec.log_moneyness;
 
     // Proposition 2: E[\int_{T_1}^{T_2} \sigma_t^2 dt] = 2 \int_0^\infty (C(T_2,K) - C(T_1,K))/K^2 dK = v2 - v1

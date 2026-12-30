@@ -1,7 +1,7 @@
 mod common;
 
 use common::near;
-use ql_ad::{Dual2, Real};
+use ql_ad::{Dual2, Real, TapeScope, TapeVar};
 use ql_curves::{Compounding, FlatForwardCurve, InterestRate};
 use ql_instruments::{DatedBondPrice as P, DatedFixedBond, DatedFixedCoupon, DatedPrincipal};
 use ql_models::HullWhite1F;
@@ -123,6 +123,24 @@ fn same_day_sinking_cash_simultaneous_bounds_and_their_true_hessian() {
             near(v.dirty_per_100.d2[i][j], y.d2[i][j], 2e-8)
         }
     }
+    let guard = TapeScope::guard_with_hessian();
+    let vol = TapeScope::with_active(|g| g.input(sigma.val));
+    let c = TapeVar::from_f64;
+    let reverse = bond(Some(c(call.val)), Some(c(put.val)), 26., false)
+        .price(
+            market(vol, 3),
+            &FlatForwardCurve::new(e, c(r.val)),
+            c(0.002),
+        )
+        .unwrap()
+        .dirty_per_100;
+    let (_, grad, hess) = guard
+        .stop()
+        .unwrap()
+        .value_grad_and_hessian(&reverse, &[vol]);
+    near(reverse.val(), y.val, 1e-12);
+    near(grad[0], y.d1[0], 9e-11);
+    near(hess[0][0], y.d2[0][0], 2e-8);
     near(
         b.price(market(sigma, 401), &yc, D::from_value(0.002))
             .unwrap()
@@ -143,6 +161,35 @@ fn same_day_sinking_cash_simultaneous_bounds_and_their_true_hessian() {
         .unwrap();
     near(pin.dirty_per_100.val, (call * dp(u)).val, 1e-13);
 }
+#[test]
+fn simultaneous_rights_at_one_recorded_quote_pay_the_discounted_strike() {
+    let guard = TapeScope::guard_with_hessian();
+    let [call, independent, vol] =
+        TapeScope::with_active(|t| [98., 98., 0.025].map(|x| t.input(x)));
+    let c = TapeVar::from_f64;
+    let [e, ..] = dates();
+    let yc = FlatForwardCurve::new(e, c(0.03));
+    let m = market(vol, 3);
+    let moving = bond(Some(call), Some(independent), 26., false);
+    let before = TapeScope::with_active(|g| g.len());
+    assert!(matches!(
+        moving.price(m, &yc, c(0.002)),
+        Err(ql_rates::DatedCallableBondError::InvalidTerms)
+    ));
+    assert_eq!(before, TapeScope::with_active(|g| g.len()));
+    let pv = bond(Some(call), Some(call), 26., false)
+        .price(m, &yc, c(0.002))
+        .unwrap()
+        .dirty_per_100;
+    let df = (-0.032_f64 * 743. / 365.).exp();
+    near(pv.val(), 98. * df, 1e-12);
+    near(
+        guard.stop().unwrap().gradient_from(pv).gradient(call),
+        df,
+        1e-12,
+    );
+}
+
 #[test]
 fn mixed_later_signs_retain_generic_grid_instead_of_forcing_one_boundary() {
     let [e, ..] = dates();
@@ -300,4 +347,43 @@ fn tiny_positive_vol_multi_cash_keeps_strike_delta_and_curvature() {
             + 70. * (m.model.b_factor(t, 4.) - dr).val);
     near(v.d1[0], 0.5, 3e-14);
     near(v.d2[0][0] * mass, -1. / std::f64::consts::TAU.sqrt(), 3e-13);
+}
+
+#[test]
+fn the_first_grid_notice_has_no_price_jump_as_the_call_crosses_parity() {
+    let [at, _, n, r, h] = dates();
+    let yc = FlatForwardCurve::new(at, 0.03);
+    let forward = 100. * (-0.03_f64 * ((h - r) as f64 / 365.)).exp();
+    let z = DatedFixedBond::try_new(
+        at,
+        vec![],
+        vec![DatedPrincipal {
+            payment_date: h,
+            face_repaid: 100.,
+            amount: 100.,
+        }],
+    )
+    .unwrap();
+    // A second right forces rollback through the first grid notice.
+    for mode in [Mode::Grid, Mode::SplitExerciseCells, Mode::ConditionalFinal] {
+        let q = |x| {
+            let events = vec![
+                right(n, r, Some(x), None),
+                right(h.add_days(-3), h, None, Some(0.7)),
+            ];
+            DatedCallableBond::new(z.clone(), events)
+                .unwrap()
+                .price_with_mode(market(0.02, 101), &yc, 0., mode)
+                .unwrap()
+                .currency_npv
+        };
+        let diff = q(forward + 1e-8) - q(forward - 1e-8);
+        assert!((0. ..=2e-8).contains(&diff), "{mode:?} moved by {diff}");
+        let k = 1e-19;
+        near(
+            q(k),
+            k * (-0.03_f64 * ((r - at) as f64 / 365.)).exp(),
+            2e-32,
+        );
+    }
 }

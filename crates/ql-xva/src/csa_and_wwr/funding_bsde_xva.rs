@@ -1,6 +1,9 @@
 //! Funding valuation adjustments (FVA/FCA/FBA), DVA overlap, tax valuation adjustments (TVA),
 //! semi-replication, and nonlinear XVA BSDE formulations.
 
+use super::{
+    annuity, default_probability, diffusion, gaussian_charge, midpoints, probability_positive,
+};
 use ql_ad::Real;
 
 // Gregory (2020) & Albanese–Andersen (2014) Asymmetric Funding Valuation Adjustment
@@ -36,25 +39,27 @@ pub fn evaluate_gregory_albanese_fva_fca_fba_overlap<T: Real>(
 ) -> GregoryAlbaneseFvaOverlapReport<T> {
     let epe = spec.expected_positive_exposure_epe.max_val(T::zero());
     let ene = spec.expected_negative_exposure_ene.max_val(T::zero());
-    let lgd_b = (T::one() - spec.bank_recovery_rate_rb).max_val(T::from_f64(0.05));
+    let lgd_b = (T::one() - spec.bank_recovery_rate_rb).max_val(T::zero());
     let lam_b = spec.bank_cds_hazard_rate_lambda_b.max_val(T::zero());
     let s_def = lam_b * lgd_b;
     let s_borrow = s_def + spec.bond_cds_liquidity_basis_s_liq;
     let s_lend = spec.treasury_deposit_spread_s_dep;
 
-    let tot_disc = (spec.risk_free_rate_r + lam_b).max_val(T::from_f64(1e-4));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
+    let t = spec.maturity_years_t.max_val(T::zero());
     let risky_annuity =
-        spec.counterparty_survival_weight * (T::one() - (-tot_disc * t).exp()) / tot_disc;
+        spec.counterparty_survival_weight * annuity(spec.risk_free_rate_r + lam_b, t);
 
     let fca = s_borrow * epe * risky_annuity;
     let fba = s_lend * ene * risky_annuity;
     let dva = s_def * ene * risky_annuity;
 
     // Gregory (2020, Ch. 15) / Burgard-Kjaer: smooth harmonic overlap between bank default spread and lending spread:
-    let s_def_pos = s_def.max_val(T::from_f64(1e-6));
-    let s_lend_pos = s_lend.max_val(T::from_f64(1e-6));
-    let overlap_spread = (s_def_pos * s_lend_pos) / (s_def_pos + s_lend_pos);
+    let lend = s_lend.max_val(T::zero());
+    let overlap_spread = if s_def.val() + lend.val() == 0.0 {
+        T::zero()
+    } else {
+        s_def * (lend / (s_def + lend))
+    };
     let overlap = overlap_spread * ene * risky_annuity;
     let net_fva_dva = fca - fba - dva + overlap;
 
@@ -102,33 +107,18 @@ pub struct BurgardKjaerSemiReplicationXvaReport<T: Real = f64> {
 pub fn evaluate_burgard_kjaer_semi_replication_fva_cva_dva<T: Real>(
     spec: &BurgardKjaerSemiReplicationXvaSpec<T>,
 ) -> BurgardKjaerSemiReplicationXvaReport<T> {
-    let epe = spec
-        .expected_positive_exposure_epe
-        .max_val(T::from_f64(0.0));
-    let ene = spec
-        .expected_negative_exposure_ene
-        .max_val(T::from_f64(0.0));
-    let lam_c = spec
-        .counterparty_hazard_rate_lambda_c
-        .max_val(T::from_f64(1e-4));
-    let lgd_c = spec
-        .counterparty_lgd_c
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(1.0));
-    let lam_b = spec.bank_hazard_rate_lambda_b.max_val(T::from_f64(1e-4));
-    let lgd_b = spec
-        .bank_lgd_b
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(1.0));
+    let epe = spec.expected_positive_exposure_epe.max_val(T::zero());
+    let ene = spec.expected_negative_exposure_ene.max_val(T::zero());
+    let lam_c = spec.counterparty_hazard_rate_lambda_c.max_val(T::zero());
+    let lgd_c = spec.counterparty_lgd_c.max_val(T::zero()).min_val(T::one());
+    let lam_b = spec.bank_hazard_rate_lambda_b.max_val(T::zero());
+    let lgd_b = spec.bank_lgd_b.max_val(T::zero()).min_val(T::one());
     let gamma_f = spec
         .bank_funding_shortfall_fraction_gamma_f
-        .max_val(T::from_f64(0.0))
-        .min_val(T::from_f64(1.0));
-    let r = spec.ois_discount_rate_r.max_val(T::from_f64(0.001));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
-
-    let total_disc = r + lam_c + lam_b;
-    let annuity = (T::one() - (-total_disc * t).exp()) / total_disc;
+        .max_val(T::zero())
+        .min_val(T::one());
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let annuity = annuity(spec.ois_discount_rate_r + lam_c + lam_b, t);
 
     let cva = lam_c * lgd_c * epe * annuity;
     let dva = lam_b * lgd_b * ene * annuity;
@@ -200,10 +190,8 @@ pub struct GreenKenyonTvaAnalytics<T: Real> {
 pub fn evaluate_green_kenyon_tax_valuation_adjustment_tva<T: Real>(
     spec: &GreenKenyonTvaSpec<T>,
 ) -> GreenKenyonTvaAnalytics<T> {
-    const PERIODS: usize = 4;
-    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-    let dt = t_mat / T::from_f64(PERIODS as f64);
-
+    let t_mat = spec.maturity_years_t.max_val(T::zero());
+    let dt = t_mat * 0.25;
     let r_tot = spec.ois_discount_rate_r
         + spec.counterparty_hazard_rate_lambda_c
         + spec.bank_hazard_rate_lambda_b;
@@ -216,18 +204,12 @@ pub fn evaluate_green_kenyon_tax_valuation_adjustment_tva<T: Real>(
     let mut fca = T::zero();
     let mut fba = T::zero();
 
-    for m in 1..=PERIODS {
-        let tm = (T::from_f64(m as f64) - T::from_f64(0.5)) * dt;
-        let humped = (T::one() + T::from_f64(0.5) * tm) * (-T::from_f64(0.35) * tm).exp();
-        let epe_m = spec.initial_epe0 * humped;
-        let ene_m = spec.initial_ene0 * humped;
-
-        let df_surv = (-r_tot * tm).exp();
-        let w_humped = dt * df_surv * humped;
-        cva += w_humped * lgd_lam_c * spec.initial_epe0;
-        dva += w_humped * lgd_lam_b * spec.initial_ene0;
-        fca += dt * df_surv * spec.unsecured_funding_spread_sf * epe_m;
-        fba += dt * df_surv * spec.unsecured_funding_spread_sf * ene_m;
+    for (tm, _, df) in midpoints(r_tot, t_mat) {
+        let w = dt * df * ((T::one() + tm * 0.5) * (tm * -0.35).exp());
+        cva += w * lgd_lam_c * spec.initial_epe0;
+        dva += w * lgd_lam_b * spec.initial_ene0;
+        fca += w * spec.unsecured_funding_spread_sf * spec.initial_epe0;
+        fba += w * spec.unsecured_funding_spread_sf * spec.initial_ene0;
     }
 
     let pre_tax_xva = cva - dva + fca - fba;
@@ -294,19 +276,15 @@ pub struct BurgardKjaerSemiReplicationFundingStrategyXvaAnalytics<T: Real> {
 pub fn evaluate_burgard_kjaer_semi_replication_funding_strategy_xva<T: Real>(
     spec: &BurgardKjaerSemiReplicationFundingStrategyXvaSpec<T>,
 ) -> BurgardKjaerSemiReplicationFundingStrategyXvaAnalytics<T> {
-    const PERIODS: usize = 4;
-    let dt = T::one();
-    let lam_c = spec
-        .counterparty_hazard_rate_lambda_c
-        .max_val(T::from_f64(1e-5));
-    let lam_b = spec.bank_hazard_rate_lambda_b.max_val(T::from_f64(1e-5));
+    let lam_c = spec.counterparty_hazard_rate_lambda_c.max_val(T::zero());
+    let lam_b = spec.bank_hazard_rate_lambda_b.max_val(T::zero());
     let lgd_c = spec
         .loss_given_default_lgd
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
+        .max_val(T::zero())
+        .min_val(T::one());
     let lgd_b = (T::one() - spec.own_bond_recovery_r_b)
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.95));
+        .max_val(T::zero())
+        .min_val(T::one());
     let alpha = spec
         .semi_replication_hedge_weight_alpha
         .max_val(T::zero())
@@ -325,8 +303,7 @@ pub fn evaluate_burgard_kjaer_semi_replication_funding_strategy_xva<T: Real>(
     let mut dva = T::zero();
     let mut fca = T::zero();
 
-    for m in 1..=PERIODS {
-        let tm = (T::from_f64(m as f64) - T::from_f64(0.5)) * dt;
+    for (tm, _, dt_df) in midpoints(r_tot, T::from_f64(4.0)) {
         let epe_m = spec.risk_free_derivative_value_v0
             * (T::one() + T::from_f64(0.35) * tm)
             * (-T::from_f64(0.25) * tm).exp();
@@ -334,8 +311,6 @@ pub fn evaluate_burgard_kjaer_semi_replication_funding_strategy_xva<T: Real>(
             * (T::one() + T::from_f64(0.25) * tm)
             * (-T::from_f64(0.30) * tm).exp();
 
-        let df_surv = (-r_tot * tm).exp();
-        let dt_df = dt * df_surv;
         cva += dt_df * lgd_lam_c * epe_m;
         dva += dt_df * lgd_b * lam_b * ene_m;
         let effective_fca_spread = one_m_alpha_sf + alpha_sf_lgd_lam_c * tm;
@@ -409,13 +384,13 @@ pub fn evaluate_hull_white_burgard_kjaer_fva_dva2_separation<T: Real>(
     let s_def = lam_b * lgd_b;
     let s_tot = s_def + s_liq;
     let eff_disc = r + lam_c + lam_b;
-    let risky_annuity = (T::one() - (-eff_disc * t).exp()) / eff_disc;
+    let risky_annuity = annuity(eff_disc, t);
 
     let fca = s_tot * epe * risky_annuity;
     let dva2 = s_def * epe * risky_annuity;
     let fba = s_liq * ene * risky_annuity;
     let fva_desk = fca - fba;
-    let fva_sh = fca - dva2 - fba;
+    let fva_sh = s_liq * (epe - ene) * risky_annuity;
 
     HullWhiteBurgardKjaerFvaWindfallAnalytics {
         gross_funding_cost_adjustment_fca: fca,
@@ -461,44 +436,39 @@ pub struct CrepeyBichuchCapponiNonlinearXvaBsdeAnalytics<T: Real> {
     pub xva_adjusted_all_in_price: T,
 }
 
-/// Evaluates the Crépey (2015, *Math. Finance* 25(1)) & Bichuch, Capponi & Sturm
-/// (2018, *Math. Finance* 28(2)) recursive nonlinear XVA BSDE with asymmetric
-/// unsecured borrowing ($s_f^+$) and lending ($s_f^-$) rates.
+/// One funding update on a Gaussian mark of variance $\sigma_V^2 T/3$.
+/// The two loss-adjusted credit spreads approximate the joint discount rate.
+/// A positive mark is a receivable. Continuous reusable VM covers both the
+/// credit loss and the funding need, with no margin gap. See
+/// [Bichuch, Capponi & Sturm, Eq. 12](https://arxiv.org/pdf/1608.02690#page=11).
 #[inline]
 pub fn evaluate_crepey_bichuch_capponi_nonlinear_xva_bsde<T: Real>(
     spec: &CrepeyBichuchCapponiNonlinearXvaBsdeSpec<T>,
 ) -> CrepeyBichuchCapponiNonlinearXvaBsdeAnalytics<T> {
-    let one = T::one();
-
     let v0 = spec.clean_derivative_mtm_v0;
-    let uncoll = (one - spec.collateralization_fraction_alpha).max_val(T::zero());
-    let sb = spec
-        .unsecured_borrowing_spread_s_b
-        .max_val(T::from_f64(1e-5));
+    let uncoll = (T::one() - spec.collateralization_fraction_alpha)
+        .max_val(T::zero())
+        .min_val(T::one());
+    let sb = spec.unsecured_borrowing_spread_s_b.max_val(T::zero());
     let sl = spec.unsecured_lending_spread_s_l.max_val(T::zero());
-    let sc = spec
-        .counterparty_default_spread_s_c
-        .max_val(T::from_f64(1e-5));
-    let sh = spec.hedger_default_spread_s_h.max_val(T::from_f64(1e-5));
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-
-    let std_v =
-        spec.exposure_volatility_sigma_v.max_val(T::from_f64(1e-4)) * (t / T::from_f64(3.0)).sqrt();
-    let epe0 = crate::bachelier_pos_mean(v0, std_v);
-    let ene0 = epe0 - v0;
-
-    let discount_rate = sc + sh + sb;
-    let t_eff = (one - (-discount_rate * t).exp()) / discount_rate;
-
-    let cva_dva = sc * epe0 - sh * ene0;
-    let theta_1 = (cva_dva + uncoll * (sb * epe0 - sl * ene0)) * t_eff;
-
-    let v_adj = v0 - theta_1;
-    let epe1 = crate::bachelier_pos_mean(v_adj, std_v);
-    let ene1 = epe1 - v_adj;
-
-    let theta_bsde = (cva_dva + uncoll * (sb * epe1 - sl * ene1)) * t_eff;
-    let wedge = theta_bsde - theta_1;
+    let sc = spec.counterparty_default_spread_s_c.max_val(T::zero());
+    let sh = spec.hedger_default_spread_s_h.max_val(T::zero());
+    let t = spec.maturity_years_t.max_val(T::zero());
+    let std_v = diffusion(spec.exposure_volatility_sigma_v.max_val(T::zero()), t / 3.);
+    let charge = gaussian_charge(v0, std_v);
+    let t_eff = uncoll * annuity(sc + sh, t);
+    let funding = charge(sb, sl);
+    let theta_1 = (charge(sc, sh) + funding) * t_eff;
+    // Integrate the funding slope across a narrow shift. Subtracting
+    // rounded marks would erase the feedback near full collateral.
+    let change = if theta_1.val().abs() < 1e-7 * std_v.val().max(v0.val().abs()) {
+        let mid = v0 - theta_1 * 0.5;
+        -theta_1 * (sb * probability_positive(mid, std_v) + sl * probability_positive(-mid, std_v))
+    } else {
+        gaussian_charge(v0 - theta_1, std_v)(sb, sl) - funding
+    };
+    let wedge = change * t_eff;
+    let theta_bsde = theta_1 + wedge;
     let v_all_in = v0 - theta_bsde;
 
     CrepeyBichuchCapponiNonlinearXvaBsdeAnalytics {
@@ -554,10 +524,8 @@ pub fn evaluate_andersen_duffie_song_debt_overhang_fva<T: Real>(
     spec: &AndersenDuffieSongShareholderFvaOverhangSpec<T>,
 ) -> AndersenDuffieSongShareholderFvaOverhangAnalytics<T> {
     let one = T::one();
-    let phi = spec
-        .uncollateralized_funding_need_phi
-        .max_val(T::from_f64(1e-4));
-    let sd = spec.dealer_credit_spread_s_d.max_val(T::from_f64(1e-5));
+    let phi = spec.uncollateralized_funding_need_phi.max_val(T::zero());
+    let sd = spec.dealer_credit_spread_s_d.max_val(T::zero());
     let q = spec
         .upfront_marginal_debt_issuance_share_q
         .min_val(one)
@@ -567,11 +535,11 @@ pub fn evaluate_andersen_duffie_song_debt_overhang_fva<T: Real>(
         .min_val(one)
         .max_val(T::zero());
     let beta_vd = spec.asset_swap_covariance_beta_v;
-    let r = spec.risk_free_rate_r.max_val(T::from_f64(1e-4));
     let eta = spec.marginal_capital_return_hurdle_eta.max_val(T::zero());
-    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
-
-    let pv_annuity = (one - (-r * t).exp()) / r;
+    let pv_annuity = annuity(
+        spec.risk_free_rate_r,
+        spec.maturity_years_t.max_val(T::zero()),
+    );
     let creditor_transfer_rate = q * (one - alpha) * sd - beta_vd * sd;
     let deadweight_rate = (one - q) * eta;
 
@@ -624,18 +592,18 @@ pub struct BrunnermeierOehmkeMaturityRatRaceXvaAnalytics<T: Real> {
 pub fn evaluate_brunnermeier_oehmke_maturity_rat_race_rollover_xva<T: Real>(
     spec: &BrunnermeierOehmkeMaturityRatRaceXvaSpec<T>,
 ) -> BrunnermeierOehmkeMaturityRatRaceXvaAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let sig_i = spec.interim_signal_volatility.max_val(T::from_f64(0.02));
+    let one = T::one();
+    let sig_i = spec.interim_signal_volatility.max_val(T::zero());
     let fire_disc = spec
         .fire_sale_liquidation_discount
-        .max_val(T::from_f64(0.02))
-        .min_val(T::from_f64(0.95));
+        .max_val(T::zero())
+        .min_val(one);
     let alpha_st = spec
         .short_term_debt_fraction
-        .max_val(T::from_f64(0.05))
-        .min_val(T::from_f64(0.98));
-    let s_base = spec.baseline_long_term_spread_bps.max_val(T::from_f64(5.0));
-    let eta = spec.rollover_fragility_intensity.max_val(T::from_f64(0.02));
+        .max_val(T::zero())
+        .min_val(one);
+    let s_base = spec.baseline_long_term_spread_bps.max_val(T::zero());
+    let eta = spec.rollover_fragility_intensity.max_val(T::zero());
 
     // Short-term creditors reprice or withdraw on negative interim news sig_i,
     // shifting liquidation loss onto remaining long-term creditors
@@ -686,16 +654,16 @@ pub struct PallaviciniPeriniBrigoFundingReport<T: Real> {
     pub residual_closeout_cva_bps: T,
     /// Total nonlinear master XVA valuation adjustment (in bps).
     pub total_nonlinear_xva_bps: T,
-    /// Funding mitigation efficiency ratio relative to uncollateralized non-rehypothecated exposure.
+    /// Fraction of baseline FCA and CVA saved before CSA remuneration.
     pub funding_mitigation_efficiency: T,
     /// Total XVA charge across collateralization fractions `[0.0, 0.35, 0.70, 1.0]` (in bps).
     pub collateralization_sweep_xva_bps: [T; 4],
 }
 
-/// Evaluates the Pallavicini, Perini & Brigo (2012) master funding, collateral and close-out XVA equation.
-///
-/// Reference: Pallavicini, A., Perini, D. & Brigo, D. (2012), *"Funding, Collateral and Hedging:
-/// Uncovering the Mechanics and the Subtleties of Funding Valuation Adjustments"*, *Risk Books* / *arXiv:1210.3811*.
+/// Flat 18% receivable over 4.2 effective years with continuous margin and
+/// no close-out gap. All VM secures the claim. Only reusable VM funds it.
+/// At full coverage and reuse, only collateral remuneration remains, as in
+/// [Pallavicini, Perini & Brigo, Eq. 10](https://arxiv.org/pdf/1210.3811#page=17).
 #[inline]
 pub fn evaluate_pallavicini_perini_brigo_nonlinear_funding_collateral_xva<T: Real>(
     cfg: &PallaviciniPeriniBrigoFundingConfig<T>,
@@ -705,8 +673,8 @@ pub fn evaluate_pallavicini_perini_brigo_nonlinear_funding_collateral_xva<T: Rea
         .max_val(T::zero())
         .min_val(T::one());
     let c_spread = cfg.csa_remuneration_spread;
-    let s_f_plus = cfg.treasury_borrowing_spread.max_val(T::from_f64(1e-4));
-    let s_c = cfg.counterparty_credit_spread.max_val(T::from_f64(1e-4));
+    let s_f_plus = cfg.treasury_borrowing_spread.max_val(T::zero());
+    let s_c = cfg.counterparty_credit_spread.max_val(T::zero());
     let theta_rehyp = cfg
         .rehypothecation_fraction
         .max_val(T::zero())
@@ -722,8 +690,7 @@ pub fn evaluate_pallavicini_perini_brigo_nonlinear_funding_collateral_xva<T: Rea
         let lva = base_scale * a_col * c_spread;
         let funding_exposure_mult = T::one() - a_col * theta_rehyp;
         let fca_a = fca_uncoll * funding_exposure_mult;
-        let closeout_residual = T::one() - T::from_f64(0.85) * a_col;
-        let cva_a = cva_uncoll * closeout_residual;
+        let cva_a = cva_uncoll * (T::one() - a_col);
         let total = lva + fca_a + cva_a;
         (lva, fca_a, cva_a, total)
     };
@@ -736,9 +703,11 @@ pub fn evaluate_pallavicini_perini_brigo_nonlinear_funding_collateral_xva<T: Rea
     ) = compute_for_alpha(alpha);
 
     let uncoll_xva = fca_uncoll + cva_uncoll;
-    let funding_mitigation_efficiency = T::one()
-        - (uncollateralized_funding_cost_bps + residual_closeout_cva_bps)
-            / uncoll_xva.max_val(T::from_f64(1e-4));
+    let funding_mitigation_efficiency = if uncoll_xva.val() == 0.0 {
+        T::zero()
+    } else {
+        alpha * (fca_uncoll * theta_rehyp + cva_uncoll) / uncoll_xva
+    };
 
     let sweep = [0.0, 0.35, 0.70, 1.0];
     let collateralization_sweep_xva_bps: [T; 4] = std::array::from_fn(|idx| {
@@ -788,32 +757,24 @@ pub struct ElKarouiPengQuenezNonlinearBsdeFundingReport<T> {
     pub nonlinear_bsde_total_xva_bps: T,
 }
 
-/// Evaluates the El Karoui–Peng–Quenez (1997) nonlinear BSDE asymmetric funding XVA model.
+/// El Karoui–Peng–Quenez (1997), Example 1.1, with signed cash B expressed
+/// per unit notional. Funding costs −R_b B when borrowing and −R_l B when
+/// lending (including the zero-balance tie). The ambiguity penalty is κ‖Z‖.
+/// The comparison and total retain the illustrative 2.4, 0.8 and 0.35 weights.
 #[inline(always)]
 pub fn evaluate_el_karoui_peng_quenez_asymmetric_rate_bsde_xva<T: Real>(
     cfg: &ElKarouiPengQuenezNonlinearBsdeFundingConfig<T>,
 ) -> ElKarouiPengQuenezNonlinearBsdeFundingReport<T> {
-    let rb = cfg
-        .uncollateralized_borrowing_rate
-        .max_val(T::from_f64(0.001));
-    let rl = cfg.lending_placement_rate.max_val(T::from_f64(0.0005));
-    let spread = (rb - rl).max_val(T::from_f64(0.0005));
     let bal = cfg.net_cash_account_balance;
-    let z_vol = cfg
-        .hedging_portfolio_volatility_z
-        .max_val(T::from_f64(0.01));
-    let kappa = cfg.ambiguity_aversion_kappa.max_val(T::from_f64(0.01));
-
-    let smooth_abs = (bal * bal + T::from_f64(0.01)).sqrt();
-    let borrowing_shortfall = T::from_f64(0.5) * (smooth_abs - bal);
-    let lending_surplus = T::from_f64(0.5) * (smooth_abs + bal);
-
-    let asymmetric_funding_driver_bps = T::from_f64(10000.0)
-        * (rb * borrowing_shortfall
-            + rl * (lending_surplus + T::from_f64(0.15))
-            + spread * T::from_f64(0.40) * borrowing_shortfall);
-    let ambiguity_volatility_penalty_bps =
-        T::from_f64(10000.0) * kappa * z_vol * (T::one() + T::from_f64(4.5) * spread);
+    let rate = if bal.val() < 0.0 {
+        cfg.uncollateralized_borrowing_rate
+    } else {
+        cfg.lending_placement_rate
+    };
+    let z_vol = cfg.hedging_portfolio_volatility_z.max_val(T::zero());
+    let kappa = cfg.ambiguity_aversion_kappa.max_val(T::zero());
+    let asymmetric_funding_driver_bps = -bal * rate * 10_000.0;
+    let ambiguity_volatility_penalty_bps = kappa * z_vol * 10_000.0;
     let comparison_theorem_upper_price_wedge_bps = T::from_f64(2.4)
         * (asymmetric_funding_driver_bps + ambiguity_volatility_penalty_bps)
         * (T::one() + T::from_f64(0.8) * kappa * z_vol);
@@ -863,18 +824,16 @@ pub struct BrigoLiuPallaviciniSlothFundingBsdeReport<S> {
 pub fn evaluate_brigo_liu_pallavicini_sloth_nonlinear_funding_bsde<S: Real>(
     cfg: &BrigoLiuPallaviciniSlothFundingBsdeSpec<S>,
 ) -> BrigoLiuPallaviciniSlothFundingBsdeReport<S> {
-    let v_pos = cfg.positive_exposure_profile.max_val(S::from_f64(1e-4));
-    let v_neg = cfg.negative_exposure_profile.max_val(S::from_f64(1e-4));
-    let s_borrow = cfg.treasury_borrowing_spread_bps.max_val(S::from_f64(1.0));
-    let s_asym = cfg
-        .borrowing_lending_asymmetry_bps
-        .max_val(S::from_f64(0.5));
+    let v_pos = cfg.positive_exposure_profile.max_val(S::zero());
+    let v_neg = cfg.negative_exposure_profile.max_val(S::zero());
+    let s_borrow = cfg.treasury_borrowing_spread_bps.max_val(S::zero());
+    let s_asym = cfg.borrowing_lending_asymmetry_bps.max_val(S::zero());
     let uncoll = cfg
         .uncollateralized_exposure_fraction
-        .max_val(S::from_f64(0.02))
-        .min_val(S::from_f64(0.99));
+        .max_val(S::zero())
+        .min_val(S::one());
+    let s_lend = (s_borrow - s_asym).max_val(S::zero());
 
-    let s_lend = (s_borrow - s_asym).max_val(S::from_f64(0.5));
     let fca_bps = uncoll * v_pos * s_borrow;
     let fba_bps = uncoll * v_neg * s_lend;
 
@@ -923,31 +882,24 @@ pub struct MoriniPrampoliniRiskyFundingReport<S> {
     pub net_risky_funding_adjustment_bps: S,
 }
 
-/// Evaluates the Morini & Prampolini (2011) risky funding, DVA & liquidity charge decomposition.
+/// First-order annual charge in bp from
+/// [Morini & Prampolini, Eqs. 8 and 11](https://mpra.ub.uni-muenchen.de/23555/1/riskyfunding.pdf#page=8).
+/// The lender's own default component cancels against the funding windfall.
+/// The borrower receives DVA once, plus the liquidity saving on the proceeds.
 #[inline]
 pub fn evaluate_morini_prampolini_risky_funding_dva_liquidity<S: Real>(
     cfg: &MoriniPrampoliniRiskyFundingSpec<S>,
 ) -> MoriniPrampoliniRiskyFundingReport<S> {
-    let e_pos = cfg.positive_asset_exposure.max_val(S::from_f64(1e-4));
-    let e_neg = cfg.negative_liability_exposure.max_val(S::from_f64(1e-4));
-    let lam_b = cfg.bank_default_intensity_bps.max_val(S::from_f64(1.0));
-    let liq_b = cfg
-        .bank_funding_liquidity_basis_bps
-        .max_val(S::from_f64(0.5));
-    let rec_b = cfg
-        .bank_recovery_rate
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.90));
-
-    let lgd_b = S::one() - rec_b;
-    // Standard unilateral DVA benefit on liability exposure
-    let dva_bps = lgd_b * lam_b * e_neg;
-    // Morini & Prampolini (2011): a bank cannot monetize its own default spread in funding assets;
-    // the credit component of borrowing cost (lgd_b * lam_b * e_pos) offsets DVA
-    let overlap_bps = lgd_b * lam_b * e_pos * (S::from_f64(0.75) + S::from_f64(0.25) * rec_b);
-    // Pure funding liquidity basis l_B is a real deadweight cost on positive funding need
-    let pure_liq_bps = liq_b * (e_pos + S::from_f64(0.25) * e_neg);
-    let net_fva_dva_bps = pure_liq_bps + overlap_bps - dva_bps;
+    let e_pos = cfg.positive_asset_exposure.max_val(S::zero());
+    let e_neg = cfg.negative_liability_exposure.max_val(S::zero());
+    let lam_b = cfg.bank_default_intensity_bps.max_val(S::zero());
+    let liq_b = cfg.bank_funding_liquidity_basis_bps.max_val(S::zero());
+    let rec_b = cfg.bank_recovery_rate.max_val(S::zero()).min_val(S::one());
+    let default_spread = (S::one() - rec_b) * lam_b;
+    let dva_bps = default_spread * e_neg;
+    let overlap_bps = default_spread * e_pos;
+    let pure_liq_bps = liq_b * (e_pos - e_neg);
+    let net_fva_dva_bps = pure_liq_bps - dva_bps;
 
     MoriniPrampoliniRiskyFundingReport {
         accounting_dva_benefit_bps: dva_bps,
@@ -986,36 +938,29 @@ pub struct DumitrescuQuenezSulemGameBsdeReport<S> {
     pub equilibrium_game_option_value: S,
 }
 
-/// Evaluates the Dumitrescu, Quenez & Sulem (2017) doubly reflected BSDE defaultable game option.
+/// One-step defaultable game approximation with smoothed time value
+/// and exact projection to the two contractual exercise obstacles.
 #[inline]
 pub fn evaluate_dumitrescu_quenez_sulem_defaultable_game_bsde_xva<S: Real>(
     cfg: &DumitrescuQuenezSulemGameBsdeSpec<S>,
 ) -> DumitrescuQuenezSulemGameBsdeReport<S> {
     let v_cont = cfg.continuation_derivative_value;
     let l_obs = cfg.holder_lower_exercise_obstacle;
-    let u_obs = cfg
-        .issuer_upper_cancellation_obstacle
-        .max_val(l_obs + S::from_f64(1.0));
-    let lam_bps = cfg
-        .bilateral_default_intensity_bps
-        .max_val(S::from_f64(1.0));
-    let fund_bps = cfg.imperfect_funding_spread_bps.max_val(S::from_f64(0.5));
+    let u_obs = cfg.issuer_upper_cancellation_obstacle.max_val(l_obs);
+    let lam_bps = cfg.bilateral_default_intensity_bps.max_val(S::zero());
+    let fund_bps = cfg.imperfect_funding_spread_bps.max_val(S::zero());
+    let driver_adj = (lam_bps * 0.45 + fund_bps * 0.85) * ((u_obs - l_obs) * 0.5) * 1e-4;
 
-    // Smooth reflection against lower obstacle L_t and upper obstacle U_t
+    // Reflect the intrinsic gap at par. Apply the profile multipliers only
+    // to the extra time value from the two-unit smoothing width.
     let gap_l = l_obs - v_cont;
-    let ex_prem = S::from_f64(0.5)
-        * (gap_l + (gap_l * gap_l + S::from_f64(4.0)).sqrt())
-        * (S::one() + S::from_f64(0.0005) * lam_bps);
     let gap_u = v_cont - u_obs;
-    let cancel_red = S::from_f64(0.5)
-        * (gap_u + (gap_u * gap_u + S::from_f64(4.0)).sqrt())
-        * (S::one() + S::from_f64(0.0008) * fund_bps);
-
-    // Nonlinear BSDE driver from bilateral default jump and imperfect funding spread
-    let driver_adj = S::from_f64(0.0001)
-        * (S::from_f64(0.45) * lam_bps + S::from_f64(0.85) * fund_bps)
-        * (S::from_f64(0.5) * (u_obs - l_obs));
-    let game_val = v_cont + ex_prem - cancel_red - driver_adj;
+    let lower = ql_ad::smooth_positive_part(-gap_l.abs(), 2.0).0 * (S::one() + lam_bps * 0.0005);
+    let upper = ql_ad::smooth_positive_part(-gap_u.abs(), 2.0).0 * (S::one() + fund_bps * 0.0008);
+    let raw = v_cont.max_val(l_obs).min_val(u_obs) + lower - upper - driver_adj;
+    let game_val = raw.max_val(l_obs).min_val(u_obs);
+    let ex_prem = gap_l.max_val(S::zero()) + lower + (l_obs - raw).max_val(S::zero());
+    let cancel_red = gap_u.max_val(S::zero()) + upper + (raw - u_obs).max_val(S::zero());
 
     DumitrescuQuenezSulemGameBsdeReport {
         holder_early_exercise_premium: ex_prem,
@@ -1060,28 +1005,15 @@ pub struct AlbaneseAndersenFvaWealthTransferReport<S> {
 pub fn evaluate_albanese_andersen_fva_shareholder_wealth_transfer<S: Real>(
     cfg: &AlbaneseAndersenFvaWealthTransferSpec<S>,
 ) -> AlbaneseAndersenFvaWealthTransferReport<S> {
-    let epe = cfg
-        .expected_funding_borrowing_exposure
-        .max_val(S::from_f64(0.5));
-    let ene = cfg
-        .expected_funding_lending_exposure
-        .max_val(S::from_f64(0.5));
-    let s_b = cfg
-        .bank_unsecured_credit_spread_bps
-        .max_val(S::from_f64(1.0));
-    let s_liq = cfg
-        .treasury_liquidity_buffer_spread_bps
-        .max_val(S::from_f64(0.5));
-    let dur = cfg.effective_portfolio_duration.max_val(S::from_f64(0.2));
-
-    // Albanese & Andersen (2014): FCA = EPE * (s_B + s_liq) * T,
-    // while the credit-spread part of FBA (ENE * s_B * T) is a DVA2 windfall to bondholders at default,
-    // so shareholders only benefit from the pure liquidity spread s_liq on ENE!
-    let fca = epe * ((s_b + s_liq) * S::from_f64(1e-4)) * dur;
-    let dva2_fba = ene * (s_b * S::from_f64(1e-4)) * dur;
-    let liq_fba = ene * (s_liq * S::from_f64(1e-4)) * dur;
-    let sh_fva = fca - liq_fba;
-    let sym_fva = fca - (dva2_fba + liq_fba);
+    let epe = cfg.expected_funding_borrowing_exposure.max_val(S::zero());
+    let ene = cfg.expected_funding_lending_exposure.max_val(S::zero());
+    let s_b = cfg.bank_unsecured_credit_spread_bps.max_val(S::zero());
+    let s_liq = cfg.treasury_liquidity_buffer_spread_bps.max_val(S::zero());
+    let pv = cfg.effective_portfolio_duration.max_val(S::zero()) * 1e-4;
+    let fca = epe * (s_b + s_liq) * pv;
+    let dva2_fba = ene * s_b * pv;
+    let sh_fva = (epe * s_b + (epe - ene) * s_liq) * pv;
+    let sym_fva = (epe - ene) * (s_b + s_liq) * pv;
 
     AlbaneseAndersenFvaWealthTransferReport {
         funding_cost_adjustment_fca: fca,
@@ -1130,15 +1062,15 @@ pub struct BieleckiRutkowskiHedgerFundingMetrics<S> {
 pub fn evaluate_bielecki_rutkowski_hedger_funding_collateral_bsde<S: Real>(
     spec: &BieleckiRutkowskiHedgerFundingSpec<S>,
 ) -> BieleckiRutkowskiHedgerFundingMetrics<S> {
-    let v0 = spec.clean_derivative_mtm.max_val(S::from_f64(1.0));
+    let v0 = spec.clean_derivative_mtm;
     let a_col = spec
         .collateralization_fraction
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
+        .max_val(S::zero())
+        .min_val(S::one());
     let s_fund = spec
         .treasury_borrowing_lending_spread_bps
-        .max_val(S::from_f64(1.0))
-        / S::from_f64(10_000.0);
+        .max_val(S::zero())
+        * 1e-4;
     let s_col = spec.collateral_remuneration_basis_bps / S::from_f64(10_000.0);
     let s_repo = spec.hedge_repo_basis_bps / S::from_f64(10_000.0);
 
@@ -1203,17 +1135,11 @@ pub struct CastagnaFundingLiquidityXvaMetrics<S> {
 pub fn evaluate_castagna_asymmetric_funding_liquidity_value<S: Real>(
     spec: &CastagnaFundingLiquidityXvaSpec<S>,
 ) -> CastagnaFundingLiquidityXvaMetrics<S> {
-    let epe = spec
-        .expected_positive_funding_bps
-        .max_val(S::from_f64(10.0));
-    let ene = spec
-        .expected_negative_funding_bps
-        .max_val(S::from_f64(10.0));
-    let s_liq = spec
-        .bank_pure_funding_liquidity_bps
-        .max_val(S::from_f64(1.0));
-    let s_cds = spec.bank_own_cds_spread_bps.max_val(S::from_f64(2.0));
-    let t_f = spec.funding_horizon_years.max_val(S::from_f64(0.25));
+    let epe = spec.expected_positive_funding_bps.max_val(S::zero());
+    let ene = spec.expected_negative_funding_bps.max_val(S::zero());
+    let s_liq = spec.bank_pure_funding_liquidity_bps.max_val(S::zero());
+    let s_cds = spec.bank_own_cds_spread_bps.max_val(S::zero());
+    let t_f = spec.funding_horizon_years.max_val(S::zero());
 
     let liq_factor = (s_liq / S::from_f64(10_000.0)) * t_f;
     let pure_funding_liquidity_va_bps = epe * liq_factor;
@@ -1270,43 +1196,33 @@ pub struct BichuchCapponiSturmXvaBandMetrics<S: Real> {
     pub mid_xva_adjusted_value: S,
 }
 
-/// Evaluates the Bichuch, Capponi & Sturm (2018) arbitrage-free nonlinear BSDE XVA interval.
+/// Frozen Gaussian band with 3% base discount and a repo hedge of 40% of
+/// the terminal standard deviation. Positive payoffs are owed by the issuer.
+/// Bid and ask are adjustments added to the clean claim. See
+/// [Bichuch, Capponi & Sturm, Eqs. 12 and 20–21](https://arxiv.org/pdf/1608.02690#page=15).
 #[inline]
 pub fn evaluate_bichuch_capponi_sturm_arbitrage_free_xva_band<S: Real>(
     spec: &BichuchCapponiSturmXvaBandSpec<S>,
 ) -> BichuchCapponiSturmXvaBandMetrics<S> {
-    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
-    let uncoll = (S::one() - spec.csa_collateral_fraction).max_val(S::from_f64(0.02));
+    let t = spec.maturity_years.max_val(S::zero());
+    let uncoll = (S::one() - spec.csa_collateral_fraction)
+        .max_val(S::zero())
+        .min_val(S::one());
     let v0 = spec.clean_derivative_value;
-    let disp = spec.exposure_volatility * t.sqrt() * S::from_f64(0.4);
-    let half = S::from_f64(0.5);
-    let bps = S::from_f64(10_000.0);
-
-    let abs_v0 = (v0 * v0 + S::from_f64(0.0004)).sqrt();
-    let pos_exp = ((v0 + abs_v0) * half + disp) * uncoll;
-    let neg_exp = ((-v0 + abs_v0) * half + disp) * uncoll;
-
-    let tot_hazard =
-        (spec.counterparty_lgd_hazard + spec.institution_lgd_hazard + S::from_f64(0.03))
-            .max_val(S::from_f64(1e-4));
-    let eff_dur = (S::one() - (-tot_hazard * t).exp()) / tot_hazard;
-
-    let bilateral_cva =
-        (spec.counterparty_lgd_hazard * pos_exp - spec.institution_lgd_hazard * neg_exp) * eff_dur;
-
-    let repo_disp = spec.repo_hedge_spread * disp;
-    let fva_ask = (spec.funding_borrowing_spread * pos_exp - spec.funding_lending_spread * neg_exp
-        + repo_disp)
-        * eff_dur;
-    let fva_bid = (spec.funding_lending_spread * pos_exp
-        - spec.funding_borrowing_spread * neg_exp
-        - repo_disp)
-        * eff_dur;
-
-    let xva_ask = bilateral_cva + fva_ask;
-    let xva_bid = bilateral_cva + fva_bid;
-    let band_width = xva_ask - xva_bid;
-    let mid_val = v0 - (xva_ask + xva_bid) * half;
+    let width = diffusion(spec.exposure_volatility, t);
+    let charge = gaussian_charge(v0, width);
+    let bps = S::from_f64(10_000.);
+    let tot_hazard = spec.counterparty_lgd_hazard + spec.institution_lgd_hazard + 0.03;
+    let eff_dur = annuity(tot_hazard, t);
+    let credit = charge(spec.institution_lgd_hazard, spec.counterparty_lgd_hazard);
+    let sb = spec.funding_borrowing_spread;
+    let sl = spec.funding_lending_spread;
+    let repo = spec.repo_hedge_spread * width * 0.4;
+    let xva_bid = (-(credit + charge(sb, sl)) * uncoll - repo) * eff_dur;
+    let xva_ask = (-(credit + charge(sl, sb)) * uncoll + repo) * eff_dur;
+    let gross = charge(S::one(), -S::one());
+    let band_width = ((sb - sl) * uncoll * gross + repo * 2.) * eff_dur;
+    let mid_val = v0 - (credit + (sb + sl) * 0.5 * v0) * uncoll * eff_dur;
 
     BichuchCapponiSturmXvaBandMetrics {
         buyer_bid_xva_bps: xva_bid * bps,
@@ -1357,24 +1273,20 @@ pub struct KenyonPostCrisisBasisXvaMetrics<S: Real> {
 pub fn evaluate_kenyon_post_crisis_stochastic_basis_xva<S: Real>(
     spec: &KenyonPostCrisisBasisXvaSpec<S>,
 ) -> KenyonPostCrisisBasisXvaMetrics<S> {
-    let r_ois = spec.ois_discount_rate.max_val(S::from_f64(1e-4));
-    let b_lois = spec.libor_ois_basis_spread.max_val(S::from_f64(1e-5));
-    let sig_b = spec.basis_spread_volatility.max_val(S::from_f64(1e-5));
-    let rho_bl = spec
+    let basis = spec.libor_ois_basis_spread;
+    let sigma = spec.basis_spread_volatility.max_val(S::zero());
+    let rho = spec
         .basis_hazard_correlation
         .max_val(S::from_f64(-0.95))
         .min_val(S::from_f64(0.95));
-    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
-    let t = spec.maturity_years.max_val(S::from_f64(0.10));
-
-    let pv01 = (S::one() - (-r_ois * t).exp()) / r_ois;
-    let det_exp_bps = S::from_f64(10_000.0) * b_lois * pv01;
-    let conv_bps = S::from_f64(10_000.0) * S::from_f64(0.5) * sig_b * sig_b * t * pv01;
-
-    let pd = S::one() - (-lam_c * t).exp();
-    let lgd = S::from_f64(0.60);
-    let base_cva_bps = lgd * det_exp_bps * pd;
-    let wwr_surcharge_bps = base_cva_bps * rho_bl * (sig_b / b_lois) * t.sqrt() * S::from_f64(0.45);
+    let lam = spec.counterparty_hazard_rate.max_val(S::zero());
+    let t = spec.maturity_years.max_val(S::zero());
+    let scale = annuity(spec.ois_discount_rate, t) * 10_000.0;
+    let det_exp_bps = scale * basis;
+    let conv_bps = scale * 0.5 * sigma * sigma * t;
+    let loss = default_probability(lam, t) * 0.60;
+    let base_cva_bps = loss * det_exp_bps;
+    let wwr_surcharge_bps = loss * scale * rho * sigma * t.sqrt() * 0.45;
     let total_xva_bps = base_cva_bps + conv_bps + wwr_surcharge_bps;
 
     KenyonPostCrisisBasisXvaMetrics {
@@ -1426,23 +1338,18 @@ pub struct BieleckiCrepeyMarkovianBsdeXvaMetrics<S: Real> {
 pub fn evaluate_bielecki_crepey_markovian_bsde_bilateral_xva<S: Real>(
     spec: &BieleckiCrepeyMarkovianBsdeXvaSpec<S>,
 ) -> BieleckiCrepeyMarkovianBsdeXvaMetrics<S> {
-    let p_clean = spec.clean_exposure_value.max_val(S::from_f64(0.10));
+    let p_clean = spec.clean_exposure_value.max_val(S::zero());
     let alpha_csa = spec
         .csa_collateralization_ratio
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-    let s_fund = spec.asymmetric_funding_spread.max_val(S::from_f64(1e-5));
-    let lam_c = spec
-        .counterparty_default_intensity
-        .max_val(S::from_f64(1e-4));
-    let var_h = spec
-        .unhedged_jump_residual_variance
-        .max_val(S::from_f64(1e-5));
-    let t = spec.maturity_years.max_val(S::from_f64(0.10));
-
+        .max_val(S::zero())
+        .min_val(S::one());
+    let s_fund = spec.asymmetric_funding_spread.max_val(S::zero());
+    let lam_c = spec.counterparty_default_intensity.max_val(S::zero());
+    let var_h = spec.unhedged_jump_residual_variance.max_val(S::zero());
+    let t = spec.maturity_years.max_val(S::zero());
     let uncoll_gap = p_clean * (S::one() - alpha_csa);
     let lgd = S::from_f64(0.60);
-    let eff_annuity = (S::one() - (-(lam_c + s_fund) * t).exp()) / (lam_c + s_fund);
+    let eff_annuity = annuity(lam_c + s_fund, t);
 
     let gap_cva = lgd * uncoll_gap * lam_c * eff_annuity;
     let bsde_fva = uncoll_gap * s_fund * eff_annuity * (S::one() + S::from_f64(0.25) * alpha_csa);
@@ -1498,26 +1405,20 @@ pub struct HullWhiteFvaDvaIrrelevanceWedgeMetrics<S: Real> {
 pub fn evaluate_hull_white_fva_dva_funding_spread_irrelevance_wedge<S: Real>(
     spec: &HullWhiteFvaDvaIrrelevanceWedgeSpec<S>,
 ) -> HullWhiteFvaDvaIrrelevanceWedgeMetrics<S> {
-    let efe = spec.expected_funding_exposure.max_val(S::from_f64(0.50));
-    let s_fund = spec
-        .dealer_total_funding_spread_bps
-        .max_val(S::from_f64(5.0));
-    let s_def = spec
-        .dealer_default_risk_spread_bps
-        .max_val(S::from_f64(2.0))
-        .min_val(s_fund * S::from_f64(0.95));
-    let t_f = spec.effective_funding_maturity.max_val(S::from_f64(0.25));
+    let efe = spec.expected_funding_exposure.max_val(S::zero());
+    let s_fund = spec.dealer_total_funding_spread_bps.max_val(S::zero());
+    let s_def = spec.dealer_default_risk_spread_bps.max_val(S::zero());
+    let t_f = spec.effective_funding_maturity.max_val(S::zero());
     let om_dva2 = spec
         .dva2_accounting_offset_fraction
-        .max_val(S::from_f64(0.02))
-        .min_val(S::from_f64(0.98));
+        .max_val(S::zero())
+        .min_val(S::one());
 
     let pv_scale = efe * t_f * S::from_f64(1e-4);
     let gross_fva = pv_scale * s_fund;
     let dva2_benefit = pv_scale * s_def;
     let pure_liq_fva = pv_scale * (s_fund - s_def);
-    // Shareholder perspective includes full gross FVA minus recognized DVA2; economic value excludes DVA2 transfer
-    let shareholder_wedge = gross_fva - om_dva2 * dva2_benefit;
+    let shareholder_wedge = pure_liq_fva + (S::one() - om_dva2) * dva2_benefit;
 
     HullWhiteFvaDvaIrrelevanceWedgeMetrics {
         gross_desk_fva_charge: gross_fva,

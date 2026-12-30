@@ -822,6 +822,17 @@ fn committed_w15_cash_claim_uses_real_five_regime_backend_and_reserved_work() {
     } else {
         panic!("smooth OAS identity");
     }
+    for x in [0.08, 0.2] {
+        let mut budget = work();
+        let e = evaluate_bond_halt_queue_panel(&p, &[x], &mut budget).unwrap();
+        assert!((e.rows[0].native_quote - x).abs() < 2e-12);
+        let BondHaltQueueTangent::Smooth(d) = e.rows[0].quote_derivatives[0] else {
+            panic!("smooth OAS identity")
+        };
+        near(d, 1.0);
+        assert!(budget.used()[0] <= 12);
+        assert_eq!(budget.used()[1], budget.reserved_backend_work());
+    }
     assert!(evaluate_bond_halt_queue_panel(&p, &[-0.1], &mut w).is_err());
     assert!(w.used()[0] > 4);
     let mut unsupported = contract.clone();
@@ -878,4 +889,141 @@ fn nearly_dependent_spectrum_is_gated_by_condition_not_augmented_rank() {
         BondHaltQueueRiskAvailability::IllConditioned
     ));
     assert!(r.by_quote.is_none());
+}
+
+#[test]
+fn public_fit_metadata_and_actual_jet_are_verified_independently() {
+    let e = Affine::new(vec![vec![1.0]]);
+    let mut cfg = config(&[0.0]);
+    cfg.validate_refinement = true;
+    let p = prepare_bond_halt_queue_panel(&rows(&[0.0]), &cfg, &e).unwrap();
+    let f = calibrate_bond_halt_queue_panel_joint(&p, &mut work()).unwrap();
+    let controls = risk(BondHaltQueueRiskMethod::ExactSquareIft);
+    for change in 0..11 {
+        let mut bad = f.clone();
+        match change {
+            0 => bad.evaluation.rows[0].quote_derivatives[0] = BondHaltQueueTangent::Smooth(2.0),
+            1 => bad.evaluation.rows[0].dirty_cash = Some(2.0),
+            2 => bad.evaluation.rows[0].cash_component = Some(1.0),
+            3 => bad.evaluation.objective = 1.0,
+            4 => bad.data_singular_values[0] = 2.0,
+            5 => bad.data_rank = 0,
+            6 => bad.augmented_rank = 0,
+            7 => bad.projected_gradient_inf = 0.1,
+            8 => bad.termination = BondHaltQueueTermination::NoDescent,
+            9 => bad.refinement_quote_changes = Some(vec![0.1]),
+            _ => {
+                bad.evaluation.rows[0].native_quote = 1e-12;
+                bad.evaluation.standardized_residuals[0] = 1e-12;
+                bad.evaluation.objective = 0.5e-24;
+                bad.projected_gradient_inf = 1e-12;
+            }
+        }
+        assert!(
+            checked_bond_halt_queue_panel_quote_risk(&p, &bad, &controls).is_err(),
+            "risk {change}"
+        );
+        assert!(
+            attribute_bond_halt_queue_panel_basis(&p, &bad, "r0", None, &mut work()).is_err(),
+            "basis {change}"
+        );
+    }
+    let different = Affine::new(vec![vec![2.0]]);
+    let p = prepare_bond_halt_queue_panel(&rows(&[0.0]), &cfg, &different).unwrap();
+    assert!(checked_bond_halt_queue_panel_quote_risk(&p, &f, &controls).is_err());
+}
+
+#[test]
+fn scaled_native_inverse_survives_intermediate_overflow() {
+    let e = Affine::new(vec![vec![1e200]]);
+    let mut cfg = config(&[0.0]);
+    cfg.coordinates[0].scale_x = 1e150;
+    let mut r = rows(&[0.0]);
+    r[0].scale = 1e200;
+    let p = prepare_bond_halt_queue_panel(&r, &cfg, &e).unwrap();
+    let f = calibrate_bond_halt_queue_panel_joint(&p, &mut work()).unwrap();
+    let inv = checked_bond_halt_queue_panel_quote_risk(
+        &p,
+        &f,
+        &risk(BondHaltQueueRiskMethod::ExactSquareIft),
+    )
+    .unwrap()
+    .by_quote
+    .unwrap();
+    near(inv[0][0] * 1e200, 1.0);
+}
+
+#[test]
+fn debt_strip_uses_exact_endpoint_spreads() {
+    let mut e = Affine::new(vec![vec![1.0]]);
+    e.stages = Some([95.0; 6]);
+    let cfg = config(&[0.0]);
+    let p = prepare_bond_halt_queue_panel(&rows(&[0.0]), &cfg, &e).unwrap();
+    let f = calibrate_bond_halt_queue_panel_joint(&p, &mut work()).unwrap();
+    for bracket in [(-1.0, 0.0), (0.0, 1.0)] {
+        let strip = BondHaltQueueDebtStrip {
+            times: vec![1.0],
+            discounted_promised_cash: vec![95.0],
+            bracket,
+            root_tolerance: 1e-6,
+        };
+        let b =
+            attribute_bond_halt_queue_panel_basis(&p, &f, "r0", Some(&strip), &mut work()).unwrap();
+        let Some(BondHaltQueueSpreadBasis::Available { stages, .. }) = b.spread_basis else {
+            panic!("missing endpoint")
+        };
+        assert_eq!(stages, [0.0; 6]);
+    }
+}
+
+#[test]
+fn scaled_projection_matches_independent_two_factor_normal_equations() {
+    let e = Affine::new(vec![vec![1.0, 0.0], vec![0.0, 2.0], vec![1.0, 1.0]]);
+    let mut cfg = config(&[0.0, 0.0]);
+    cfg.coordinates[0].scale_x = 0.125;
+    cfg.coordinates[1].scale_x = 4.0;
+    let mut r = rows(&[0.0; 3]);
+    for (row, (weight, scale)) in r.iter_mut().zip([(4.0, 2.0), (9.0, 3.0), (16.0, 2.0)]) {
+        row.weight = weight;
+        row.scale = scale;
+    }
+    let p = prepare_bond_halt_queue_panel(&r, &cfg, &e).unwrap();
+    let f = calibrate_bond_halt_queue_panel_joint(&p, &mut work()).unwrap();
+    let projection = checked_bond_halt_queue_panel_quote_risk(
+        &p,
+        &f,
+        &risk(BondHaltQueueRiskMethod::WeightedProjection),
+    )
+    .unwrap();
+    assert!(projection.scaled_backward_residual.unwrap() < 1e-12);
+    // In native units the normal matrix is [[5,4],[4,8]], determinant 24.
+    for (column, [x, y]) in
+        projection
+            .by_quote
+            .unwrap()
+            .iter()
+            .zip([[8., -4.], [-8., 10.], [16., 4.]])
+    {
+        near(column[0], x / 24.0);
+        near(column[1], y / 24.0);
+    }
+}
+
+#[test]
+fn standardized_loss_is_finite_when_raw_price_or_square_overflows() {
+    let cfg = config(&[0.0]);
+    for (value, target, scale, weight, expected) in [
+        (f64::MAX, -f64::MAX, f64::MAX, 1.0, 2.0),
+        (1e200, 0.0, 1.0, 1e-200, 5e199),
+        (1e-200, 0.0, 1.0, 1e200, 5e-201),
+    ] {
+        let mut e = Affine::new(vec![vec![1.0]]);
+        e.intercept[0] = value;
+        let mut r = rows(&[target]);
+        r[0].scale = scale;
+        r[0].weight = weight;
+        let p = prepare_bond_halt_queue_panel(&r, &cfg, &e).unwrap();
+        let evaluation = evaluate_bond_halt_queue_panel(&p, &[0.0], &mut work()).unwrap();
+        near(evaluation.objective / expected, 1.0);
+    }
 }

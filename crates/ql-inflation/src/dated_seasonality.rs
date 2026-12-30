@@ -4,8 +4,9 @@
 //! with normalized positive factors ($\prod_{m=1}^{12} S_m = 1$) anchored at a dated
 //! seasonality base month, plus multi-year non-stationary price factors and direct
 //! 12-month YoY ratio seasonality.
-use crate::{DatedCpiError, MultiplicativeSeasonality, cpi_month_offset, cpi_month_start};
-use ql_ad::Real;
+use crate::{DatedCpiError, MultiplicativeSeasonality, cpi_month_start};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
+use ql_math::scaled_math::{log_ratio, scaled_exp, scaled_ln};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
 
@@ -41,23 +42,96 @@ pub struct DatedMultiplicativeSeasonality {
     mode: SeasonalityMode,
 }
 
-fn normalize_geometric(raw: &[f64]) -> Result<Vec<f64>, DatedSeasonalityError> {
-    if raw.is_empty() || !raw.len().is_multiple_of(12) {
-        return Err(DatedSeasonalityError::InvalidFactors);
+/// The two positive monthly factors, retained separately until annualization.
+#[derive(Clone, Copy)]
+pub(crate) struct SeasonalRatio(pub f64, pub f64);
+
+impl SeasonalRatio {
+    fn value(self) -> Result<f64, DatedSeasonalityError> {
+        let f = self.0 / self.1;
+        (f.is_finite() && f > 0.)
+            .then_some(f)
+            .ok_or(DatedSeasonalityError::InvalidFactors)
     }
-    let mut log_sum = 0.0;
-    for &f in raw {
-        if !f.is_finite() || f <= 0.0 {
+
+    pub(crate) fn ln(self) -> f64 {
+        log_ratio(self.0, self.1)
+    }
+
+    // Only the multiplier is annualized. The adjusted quote is affine in the raw rate.
+    pub(crate) fn adjust<T: Real>(self, raw: T, years: f64) -> Result<T, DatedSeasonalityError> {
+        if self.0 == self.1 {
+            return Ok(raw);
+        }
+        TapeScope::rollback_on_err(|| {
+            let (factor, shift) = if years == 1. {
+                (self.0 / self.1, (self.0 - self.1) / self.1)
+            } else {
+                let shift = (self.ln() / years).exp_m1();
+                (1. + shift, shift)
+            };
+            let adjusted = if raw.val() > -0.5
+                && (0.5..=2.).contains(&factor)
+                && (raw.val() * factor + shift).abs() >= 0.5 * shift.abs()
+            {
+                raw.mul_add(T::from_f64(factor), T::from_f64(shift))
+            } else {
+                // For cancellation or extreme factors, contract gross growth before rounding.
+                let c = ScaledJetCoeff::from_f64;
+                let mut f = c(self.0) / self.1;
+                let mut t = years;
+                // Dyadic year fractions such as a half or quarter reduce to repeated squaring.
+                while t > 0. && t < 1. {
+                    f = f * f;
+                    t *= 2.;
+                }
+                if t != 1. {
+                    f = scaled_exp(scaled_ln(f) / t);
+                }
+                if raw.val() <= -0.5 {
+                    T::sum_products(&[(f, [raw + 1.]), (c(-1.), [T::one()])])
+                } else {
+                    T::sum_products(&[(f, [raw]), (f, [T::one()]), (c(-1.), [T::one()])])
+                }
+            };
+            (adjusted.all_lanes_finite() && adjusted.val() > -1.)
+                .then_some(adjusted)
+                .ok_or(DatedSeasonalityError::InvalidAdjustedRate)
+        })
+    }
+}
+
+fn normalized_factors(mut logs: Vec<f64>) -> Result<Vec<f64>, DatedSeasonalityError> {
+    let mean_log = logs.iter().sum::<f64>() / (logs.len() as f64);
+    for factor in &mut logs {
+        *factor = (*factor - mean_log).exp();
+        if !factor.is_finite() || *factor <= 0. {
             return Err(DatedSeasonalityError::InvalidFactors);
         }
-        log_sum += f.ln();
     }
-    let mean_log = log_sum / (raw.len() as f64);
-    let out: Vec<f64> = raw.iter().map(|&f| (f.ln() - mean_log).exp()).collect();
-    if out.iter().any(|x| !x.is_finite() || *x <= 0.0) {
+    Ok(logs)
+}
+
+fn normalize_geometric(raw: &[f64]) -> Result<Vec<f64>, DatedSeasonalityError> {
+    if raw.is_empty()
+        || !raw.len().is_multiple_of(12)
+        || raw.iter().any(|x| !x.is_finite() || *x <= 0.)
+    {
         return Err(DatedSeasonalityError::InvalidFactors);
     }
-    Ok(out)
+    // Normalize away a common scale before taking logarithms.
+    normalized_factors(raw.iter().map(|&x| log_ratio(x, raw[0])).collect())
+}
+
+fn checked_year(factors: [f64; 12]) -> Result<[f64; 12], DatedSeasonalityError> {
+    if factors.iter().any(|x| !x.is_finite() || *x <= 0.) {
+        return Err(DatedSeasonalityError::InvalidFactors);
+    }
+    let logs = factors.map(f64::ln);
+    if logs.iter().sum::<f64>().exp_m1().abs() > 1e-6 {
+        return Err(DatedSeasonalityError::UnnormalizedProduct);
+    }
+    Ok(logs)
 }
 
 impl DatedMultiplicativeSeasonality {
@@ -68,16 +142,15 @@ impl DatedMultiplicativeSeasonality {
         seasonality_base_date: Date,
         factors: [f64; 12],
     ) -> Result<Self, DatedSeasonalityError> {
-        if factors.iter().any(|x| !x.is_finite() || *x <= 0.0) {
+        let logs = checked_year(factors)?;
+        let scale = (-logs.iter().sum::<f64>() / 12.).exp();
+        let factors = factors.map(|f| f * scale);
+        if factors.iter().any(|f| !f.is_finite() || *f <= 0.) {
             return Err(DatedSeasonalityError::InvalidFactors);
-        }
-        let prod: f64 = factors.iter().product();
-        if !prod.is_finite() || (prod - 1.0).abs() > 1e-6 {
-            return Err(DatedSeasonalityError::UnnormalizedProduct);
         }
         Ok(Self {
             base_month: cpi_month_start(seasonality_base_date)?,
-            factors: normalize_geometric(&factors)?,
+            factors: factors.into(),
             mode: SeasonalityMode::PriceLevel,
         })
     }
@@ -116,25 +189,17 @@ impl DatedMultiplicativeSeasonality {
         seasonality_base_date: Date,
         monthly_steps: [f64; 12],
     ) -> Result<Self, DatedSeasonalityError> {
-        if monthly_steps.iter().any(|x| !x.is_finite() || *x <= 0.0) {
-            return Err(DatedSeasonalityError::InvalidFactors);
-        }
-        let prod: f64 = monthly_steps.iter().product();
-        if !prod.is_finite() || (prod - 1.0).abs() > 1e-6 {
-            return Err(DatedSeasonalityError::UnnormalizedProduct);
-        }
-        let mut log_steps: Vec<f64> = monthly_steps.iter().map(|x| x.ln()).collect();
-        let drift = log_steps.iter().sum::<f64>() / 12.0;
-        for s in &mut log_steps {
-            *s -= drift;
-        }
-        let mut levels = [1.0; 12];
-        let mut acc = 0.0;
+        let steps = checked_year(monthly_steps)?;
+        let drift = steps.iter().sum::<f64>() / 12.;
+        let mut logs = [0.; 12];
         for k in 1..12 {
-            acc += log_steps[k - 1];
-            levels[k] = acc.exp();
+            logs[k] = logs[k - 1] + (steps[k - 1] - drift);
         }
-        Self::from_unnormalized(seasonality_base_date, levels)
+        Ok(Self {
+            base_month: cpi_month_start(seasonality_base_date)?,
+            factors: normalized_factors(logs.into())?,
+            mode: SeasonalityMode::PriceLevel,
+        })
     }
 
     /// Multi-year non-stationary price-level seasonality ($12 \times K$ positive factors,
@@ -174,13 +239,15 @@ impl DatedMultiplicativeSeasonality {
         self.mode
     }
 
+    fn factor_index(&self, month: Date) -> usize {
+        let diff = (i64::from(month.year()) - i64::from(self.base_month.year())) * 12
+            + (i64::from(month.month()) - i64::from(self.base_month.month()));
+        diff.rem_euclid(self.factors.len() as i64) as usize
+    }
+
     /// Raw normalized factor $S(m)$ at the fixing month containing `date`.
     pub fn factor_at(&self, date: Date) -> Result<f64, DatedSeasonalityError> {
-        let m = cpi_month_start(date)?;
-        let diff = (i64::from(m.year()) - i64::from(self.base_month.year())) * 12
-            + (i64::from(m.month()) - i64::from(self.base_month.month()));
-        let idx = diff.rem_euclid(self.factors.len() as i64) as usize;
-        Ok(self.factors[idx])
+        Ok(self.factors[self.factor_index(cpi_month_start(date)?)])
     }
 
     /// QuantLib `MultiplicativePriceSeasonality::isConsistent` check at whole-year
@@ -189,20 +256,30 @@ impl DatedMultiplicativeSeasonality {
         &self,
         curve_base_month: Date,
     ) -> Result<bool, DatedSeasonalityError> {
-        let base = cpi_month_start(curve_base_month)?;
-        let years = self.factors.len() / 12;
-        if years <= 1 {
-            return Ok(true);
-        }
-        let f_base = self.factor_at(base)?;
-        for y in 1..years {
-            let later = cpi_month_offset(base, (y * 12) as i32)?;
-            let f_later = self.factor_at(later)?;
-            if (f_later - f_base).abs() >= 1e-5 {
-                return Ok(false);
+        let i = self.factor_index(cpi_month_start(curve_base_month)?);
+        Ok(self.factors[i % 12..]
+            .iter()
+            .step_by(12)
+            .all(|f| (f - self.factors[i]).abs() < 1e-5))
+    }
+
+    pub(crate) fn cpi_ratio(&self, base: Date, obs: Date) -> SeasonalRatio {
+        SeasonalRatio(
+            self.factors[self.factor_index(obs)],
+            self.factors[self.factor_index(base)],
+        )
+    }
+
+    fn yoy_ratio(&self, base: Date, obs: Date) -> Result<SeasonalRatio, DatedSeasonalityError> {
+        let obs = cpi_month_start(obs)?;
+        Ok(match self.mode {
+            SeasonalityMode::PriceLevel => {
+                let i = self.factor_index(obs);
+                let n = self.factors.len();
+                SeasonalRatio(self.factors[i], self.factors[(i + n - 12) % n])
             }
-        }
-        Ok(true)
+            SeasonalityMode::YoyRate => self.cpi_ratio(cpi_month_start(base)?, obs),
+        })
     }
 
     /// Seasonal CPI level multiplier $S(m_{\text{obs}}) / S(m_{\text{base}})$, equal to `1.0`
@@ -212,15 +289,11 @@ impl DatedMultiplicativeSeasonality {
         curve_base_month: Date,
         obs_date: Date,
     ) -> Result<f64, DatedSeasonalityError> {
-        let base = cpi_month_start(curve_base_month)?;
-        let obs = cpi_month_start(obs_date)?;
-        if obs == base {
-            return Ok(1.0);
-        }
-        let r = self.factor_at(obs)? / self.factor_at(base)?;
-        (r.is_finite() && r > 0.0)
-            .then_some(r)
-            .ok_or(DatedSeasonalityError::InvalidFactors)
+        self.cpi_ratio(
+            cpi_month_start(curve_base_month)?,
+            cpi_month_start(obs_date)?,
+        )
+        .value()
     }
 
     /// Seasonal 1-year growth multiplier for YoY projections:
@@ -231,31 +304,12 @@ impl DatedMultiplicativeSeasonality {
         curve_base_month: Date,
         obs_date: Date,
     ) -> Result<f64, DatedSeasonalityError> {
-        let obs = cpi_month_start(obs_date)?;
-        let r = match self.mode {
-            SeasonalityMode::PriceLevel => {
-                if self.factors.len() == 12 {
-                    1.0
-                } else {
-                    let prior = cpi_month_offset(obs, -12)?;
-                    self.factor_at(obs)? / self.factor_at(prior)?
-                }
-            }
-            SeasonalityMode::YoyRate => {
-                let base = cpi_month_start(curve_base_month)?;
-                if obs == base {
-                    1.0
-                } else {
-                    self.factor_at(obs)? / self.factor_at(base)?
-                }
-            }
-        };
-        (r.is_finite() && r > 0.0)
-            .then_some(r)
-            .ok_or(DatedSeasonalityError::InvalidFactors)
+        self.yoy_ratio(curve_base_month, obs_date)?.value()
     }
 
-    /// Adjust an unadjusted annual zero-inflation rate at `obs_date`.
+    /// Adjust an annual zero rate using the supplied clock between month starts.
+    /// The gross multiplier is `(S(obs) / S(base))^(1 / years)` and the
+    /// factor ratio may exceed binary64 if the final rate is representable.
     pub fn correct_zero_rate<T: Real>(
         &self,
         raw_rate: T,
@@ -275,14 +329,7 @@ impl DatedMultiplicativeSeasonality {
         if !years.is_finite() || years <= 0.0 {
             return Err(DatedSeasonalityError::InvalidAdjustedRate);
         }
-        let ratio = self.cpi_growth_ratio(base, obs)?;
-        if ratio == 1.0 {
-            return Ok(raw_rate);
-        }
-        let z = (raw_rate.ln_1p() + ratio.ln() / years).exp_m1();
-        (z.all_lanes_finite() && z.val() > -1.0)
-            .then_some(z)
-            .ok_or(DatedSeasonalityError::InvalidAdjustedRate)
+        self.cpi_ratio(base, obs).adjust(raw_rate, years)
     }
 
     /// Adjust an unadjusted annual YoY inflation rate: `(1 + raw_rate) * f - 1`.
@@ -295,13 +342,7 @@ impl DatedMultiplicativeSeasonality {
         if !raw_rate.all_lanes_finite() || raw_rate.val() <= -1.0 {
             return Err(DatedSeasonalityError::InvalidAdjustedRate);
         }
-        let ratio = self.yoy_growth_ratio(curve_base_month, obs_date)?;
-        if ratio == 1.0 {
-            return Ok(raw_rate);
-        }
-        let y = raw_rate.mul_add(T::from_f64(ratio), T::from_f64(ratio - 1.0));
-        (y.all_lanes_finite() && y.val() > -1.0)
-            .then_some(y)
-            .ok_or(DatedSeasonalityError::InvalidAdjustedRate)
+        self.yoy_ratio(curve_base_month, obs_date)?
+            .adjust(raw_rate, 1.)
     }
 }

@@ -1,13 +1,13 @@
 use super::*;
+use ql_math::scaled_math::log_ratio;
 use ql_models::GeometricHestonAverageStrike;
 
-// E[terminal stock] minus a floating arithmetic strike made of known prints
-// and terminal observations. Multiply by P(T) before subtracting almost equal
-// legs. A power-of-two stock unit keeps a long schedule out of currency sums.
+// E[terminal stock] minus the known prints and terminal observations.
+// Use the original factors so neither the net coefficient nor the result
+// of subtracting the individual legs has to survive separate rounding.
 fn linear_part(
     spot: f64,
-    q: f64,
-    p: f64,
+    carry: (f64, f64, f64),
     k: f64,
     history: &[f64],
     terminal: usize,
@@ -15,28 +15,23 @@ fn linear_part(
 ) -> Result<f64> {
     let count = (history.len() + terminal) as f64;
     let mult = terminal as f64;
-    let prod = k * mult;
-    let a = count - prod;
-    let bv = a - count;
-    // TwoSum(count,-prod) and the multiplication roundoff. In particular
-    // this keeps a sub-ulp net even when a itself is of ordinary magnitude.
-    let low = (count - (a - bv)) - (prod + bv) - k.mul_add(mult, -prod);
-    let largest = history.iter().copied().fold(spot, f64::max);
-    let unit = f64::from_bits(largest.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE);
-    let mut sum = Sum::default();
-    let mut product = |x: f64, y: f64, z: f64| {
-        let xy = x * y;
-        let v = xy * z;
-        sum.add(v);
-        sum.add(xy.mul_add(z, -v));
-        sum.add(x.mul_add(y, -xy) * z);
+    let (p, q, growth) = carry;
+    let close = growth.abs() < 0.01;
+    let (p, q) = if close { (1., 1.) } else { (p, q) };
+    let w = Wide::from_f64(1.) / total as f64 / p;
+    let mut terms = Vec::with_capacity(history.len() + 4);
+    let mut add_forward = |factor| {
+        terms.push((w, [spot, factor, count, 1.]));
+        terms.push((-w, [spot, factor, mult, k]));
     };
-    product(a, spot / unit, q);
-    product(low, spot / unit, q);
-    for &s in history {
-        product(-k, s / unit, p);
+    add_forward(q);
+    if close {
+        add_forward(growth.exp_m1());
     }
-    finite(unit * ((sum.value() / total as f64) / p))
+    for &s in history {
+        terms.push((-w, [s, p, k, 1.]));
+    }
+    finite(sum_products(&terms))
 }
 
 fn mul_exp(value: f64, exponent: f64) -> f64 {
@@ -186,10 +181,9 @@ impl DatedArithmeticHestonAsian {
         let side = if call { 1. } else { -1. };
         let terminal = n - self.fixings.partition_point(|&d| d < self.exercise);
         let coefficient = (-k).mul_add(terminal as f64, n as f64) / n as f64;
-        if t < self.exercise
-            && ((call && coefficient <= 0.)
-                || (!call && k == 0.)
-                || (terminal == n && !call && k <= 1.))
+        if (!call && k == 0.)
+            || (t < self.exercise
+                && ((call && coefficient <= 0.) || (terminal == n && !call && k <= 1.)))
         {
             return fixed(0.);
         }
@@ -203,7 +197,7 @@ impl DatedArithmeticHestonAsian {
                 .relative_discount(t, self.payment)
                 .map_err(DatedForwardStartError::from)?
         };
-        let cash = |v: f64| fixed(self.notional * (v * df));
+        let cash = |v: f64| fixed((Wide::from_f64(v) * df * self.notional).to_f64());
         let known = self.fixings.partition_point(|&d| d <= t);
         if self.exercise <= t {
             let last = m.observation(t, self.exercise, history)?;
@@ -214,7 +208,7 @@ impl DatedArithmeticHestonAsian {
                 .iter()
                 .map(|&d| m.observation(t, d, history))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            return cash((side * linear_part(last, 1., 1., k, &past, terminal, n)?).max(0.));
+            return cash((side * linear_part(last, (1., 1., 0.), k, &past, terminal, n)?).max(0.));
         }
         if coefficient == 0. && known + terminal == n {
             if known == 0 {
@@ -226,22 +220,10 @@ impl DatedArithmeticHestonAsian {
             }
             return cash(amount.value()); // only a put can reach this branch
         }
-        let carry = |a, b| {
-            let p = m
-                .funding
-                .relative_discount(a, b)
-                .map_err(DatedForwardStartError::from)?;
-            let q = m
-                .dividends
-                .relative_discount(a, b)
-                .map_err(DatedForwardStartError::from)?;
-            Ok::<_, ArithmeticAsianError>((p, q))
-        };
-        let (pt, qt) = carry(t, self.exercise)?;
+        let carry @ (_, _, ct) = m.carry(t, self.exercise)?;
         if !(m.spot.is_finite() && m.spot > 0.) {
             return Err(ArithmeticAsianError::Invalid);
         }
-        let ct = log_ratio(qt, pt);
         let ft = finite(mul_exp(m.spot, ct))?;
         if k == 0. {
             return cash(ft);
@@ -259,7 +241,7 @@ impl DatedArithmeticHestonAsian {
         }
         let absorbing = m.params.v0 == 0. && (m.params.kappa == 0. || m.params.theta == 0.);
         let direct = absorbing || coefficient <= 0.;
-        let affine = linear_part(m.spot, qt, pt, k, &past, terminal, n)?;
+        let affine = linear_part(m.spot, carry, k, &past, terminal, n)?;
         if dates.is_empty() {
             if absorbing && !past.is_empty() && coefficient > 0. {
                 HestonQeStep::new(&m.params, 1., 0.)?;
@@ -282,14 +264,14 @@ impl DatedArithmeticHestonAsian {
             } else {
                 coefficient.ln() + m.spot.ln() + ct - strike.ln()
             };
-            let scale = finite(self.notional * strike)?;
+            let scale = Wide::from_f64(self.notional) * strike * df;
             let v = GeometricHestonAsian {
                 spot: 1.,
                 strike: 1.,
                 expiry_time: expiry,
                 payment_time: payday,
-                discount_expiry: pt,
-                discount_payment: df,
+                discount_expiry: 1.,
+                discount_payment: 1.,
                 observed_count: 0,
                 observed_log_sum: 0.,
                 fixing_times: &[expiry],
@@ -298,8 +280,8 @@ impl DatedArithmeticHestonAsian {
             .price(&m.params, call, per_unit(integration, scale)?)
             .map_err(DatedForwardStartError::from)?;
             return Ok(Estimate {
-                price: finite(scale * v.price)?,
-                estimated_integration_error: finite(scale * v.estimated_error)?,
+                price: finite((scale * v.price).to_f64())?,
+                estimated_integration_error: finite((scale * v.estimated_error).to_f64())?,
                 evaluations: v.evaluations,
                 standard_error: 0.,
                 groups: 0,
@@ -325,8 +307,7 @@ impl DatedArithmeticHestonAsian {
             if !u.is_finite() || u <= times.last().copied().unwrap_or(0.) || u >= expiry {
                 return Err(ArithmeticAsianError::Invalid);
             }
-            let (pi, qi) = carry(d, self.exercise)?;
-            let ri = log_ratio(pi, qi);
+            let ri = -m.carry(d, self.exercise)?.2;
             times.push(u);
             weights.push(w as f64 / n as f64);
             relative.push(ri);
@@ -334,9 +315,8 @@ impl DatedArithmeticHestonAsian {
                 net.add((w as f64 / n as f64) * mul_exp(diff_ratio(k, ri) * m.spot, ct));
             }
             if control || single {
-                let (p, q) = carry(t, d)?;
                 obs_times.extend(std::iter::repeat_n(u, w));
-                carries.extend(std::iter::repeat_n(log_ratio(q, p), w));
+                carries.extend(std::iter::repeat_n(m.carry(t, d)?.2, w));
             }
         }
         if direct {
@@ -345,10 +325,7 @@ impl DatedArithmeticHestonAsian {
         times.push(expiry);
         weights.push(terminal as f64 / n as f64);
         relative.push(0.);
-        let scale = finite(self.notional * m.spot)?;
-        if scale <= 0. {
-            return Err(ArithmeticAsianError::Numerical);
-        }
+        let scale = Wide::from_f64(self.notional) * m.spot * df;
         let mut logsum = Sum::default();
         if control || single {
             for &v in &past {
@@ -362,7 +339,7 @@ impl DatedArithmeticHestonAsian {
             logs / past.len() as f64
         };
         let mut centered = None;
-        let (mut center, mut numerical, mut evaluations) = (0., 0., 0);
+        let (mut center, mut numerical, mut evaluations) = (Wide::ZERO, 0., 0);
         if control || single {
             obs_times.extend(std::iter::repeat_n(expiry, terminal));
             carries.extend(std::iter::repeat_n(ct, terminal));
@@ -372,8 +349,8 @@ impl DatedArithmeticHestonAsian {
                 terminal_log_carry: ct,
                 expiry_time: expiry,
                 payment_time: payday,
-                discount_expiry: pt,
-                discount_payment: df,
+                discount_expiry: 1.,
+                discount_payment: 1.,
                 observed_count: known,
                 observed_log_sum: logs,
                 fixing_times: &obs_times,
@@ -403,12 +380,12 @@ impl DatedArithmeticHestonAsian {
                     per_unit(integration, scale)?,
                 )
                 .map_err(DatedForwardStartError::from)?;
-            center = finite(scale * v.price)?;
-            numerical = finite(scale * v.estimated_error)?;
+            center = scale * v.price;
+            numerical = finite((scale * v.estimated_error).to_f64())?;
             evaluations = v.evaluations;
             if single {
                 return Ok(Estimate {
-                    price: center,
+                    price: finite(center.to_f64())?,
                     standard_error: 0.,
                     estimated_integration_error: numerical,
                     evaluations,
@@ -447,14 +424,14 @@ impl DatedArithmeticHestonAsian {
                 past_log_mean: historic_mean,
                 past_gap: finite(past_gap.value())?,
                 centered,
-                origin: linear_part(m.spot, 1., 1., k, &past, n - known, n)? / m.spot,
+                origin: linear_part(m.spot, (1., 1., 0.), k, &past, n - known, n)? / m.spot,
                 live_coefficient: (-k).mul_add((n - known) as f64, n as f64) / n as f64,
             }),
         };
         let (mean, stderr, groups) = sampling.sample(&times, &law)?;
         Ok(Estimate {
-            price: finite(center + scale * (df * mean))?,
-            standard_error: finite(scale * (df * stderr))?,
+            price: finite((center + scale * mean).to_f64())?,
+            standard_error: finite((scale * stderr).to_f64())?,
             estimated_integration_error: numerical,
             evaluations,
             groups,

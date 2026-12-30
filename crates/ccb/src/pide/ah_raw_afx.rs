@@ -1,3 +1,5 @@
+use super::cross_currency_ah::{domestic_quotes, require_ah_currency, validate_ah_correlations};
+use super::hybrid_delivery::ah_delivery_parity;
 use super::*;
 
 #[derive(Clone, Debug)]
@@ -18,6 +20,7 @@ pub struct AhRawAfxNumerics {
     pub validate_refinement: bool,
 }
 
+/// Three-factor delivery for a CNY contract, with H shares quoted in HKD.
 pub struct AhRawAfxDeliveryConfig<'a> {
     pub h_spot_hkd: f64,
     pub h_volatility: f64,
@@ -80,7 +83,7 @@ impl Default for AhRawAfxNumerics {
     }
 }
 
-fn small_solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Result<Vec<f64>, CbPricingError> {
+fn small_solve<T: Real>(mut a: Vec<Vec<f64>>, mut b: Vec<T>) -> Result<Vec<T>, CbPricingError> {
     let n = b.len();
     for j in 0..n {
         let p = (j..n)
@@ -96,14 +99,19 @@ fn small_solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Result<Vec<f64>, CbPric
             for k in j + 1..n {
                 a[i][k] -= w * a[j][k];
             }
-            b[i] -= w * b[j];
+            let elimination = b[j] * w;
+            b[i] -= elimination;
         }
     }
     for j in (0..n).rev() {
         for k in j + 1..n {
-            b[j] -= a[j][k] * b[k];
+            let elimination = b[k] * a[j][k];
+            b[j] -= elimination;
         }
-        b[j] /= a[j][j];
+        b[j] = b[j] / a[j][j];
+        if !b[j].all_lanes_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
     }
     Ok(b)
 }
@@ -113,10 +121,7 @@ fn small_solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Result<Vec<f64>, CbPric
 pub(crate) fn raw_covariance_factor(
     c: [[JumpJet; 3]; 3],
 ) -> Result<(Vec<[JumpJet; 3]>, [bool; 32]), CbPricingError> {
-    if c.iter()
-        .flatten()
-        .any(|x| !x.val.is_finite() || x.d.iter().any(|d| !d.is_finite()))
-    {
+    if c.iter().flatten().any(|x| !x.all_lanes_finite()) {
         return Err(invalid("nonfinite raw covariance or tangent"));
     }
     let scale = (0..3)
@@ -133,7 +138,7 @@ pub(crate) fn raw_covariance_factor(
     let mut b = Vec::<[JumpJet; 3]>::new();
     for j in 0..3 {
         let pivot = c[j][j] - b.iter().fold(jc(0.0), |s, v| s + v[j] * v[j]);
-        if pivot.val < -tol {
+        if !pivot.all_lanes_finite() || pivot.val < -tol {
             return Err(invalid("raw covariance is not positive semidefinite"));
         }
         if pivot.val <= if pd { 0.0 } else { tol } {
@@ -150,7 +155,9 @@ pub(crate) fn raw_covariance_factor(
     for i in 0..3 {
         for j in 0..3 {
             let reconstructed = b.iter().fold(jc(0.0), |s, v| s + v[i] * v[j]);
-            if (reconstructed.val - c[i][j].val).abs() > 8.0 * tol {
+            if !reconstructed.all_lanes_finite()
+                || (reconstructed.val - c[i][j].val).abs() > 8.0 * tol
+            {
                 return Err(invalid("raw covariance fixed-rank reconstruction failed"));
             }
             for (k, bad) in unavailable.iter_mut().enumerate() {
@@ -234,12 +241,21 @@ pub(crate) fn eval_pending_basis_bridge(
     bridge.evaluate(query_spot).map(|(values, _, _)| values)
 }
 
+fn valid_moment_controls(n: &AhRawAfxNumerics) -> bool {
+    matches!(n.normal_quadrature_order, 3 | 5 | 7)
+        && positive(n.moment_tolerance)
+        && n.max_moment_iterations > 0
+}
+
 fn raw_moment_row(
     mu: [JumpJet; 3],
     cov: [[JumpJet; 3]; 3],
     dt: f64,
     n: &AhRawAfxNumerics,
 ) -> Result<RawMomentRow, CbPricingError> {
+    if !valid_moment_controls(n) || !nonnegative(dt) || mu.iter().any(|x| !x.all_lanes_finite()) {
+        return Err(invalid("invalid raw drift, interval or moment controls"));
+    }
     let (factor, unavailable) = raw_covariance_factor(cov)?;
     let rule = normal_rule(n.normal_quadrature_order);
     let count = rule
@@ -260,6 +276,12 @@ fn raw_moment_row(
             targets[z] = means[i] * means[j] * cov[i][j].exp();
             z += 1;
         }
+    }
+    if targets
+        .iter()
+        .any(|x| !x.all_lanes_finite() || x.val <= 0.0)
+    {
+        return Err(CbPricingError::NonFiniteResult);
     }
     let mut multipliers = Vec::with_capacity(count);
     let mut q = Vec::with_capacity(count);
@@ -285,6 +307,12 @@ fn raw_moment_row(
                 features[z] = m[i] * m[j];
                 z += 1;
             }
+        }
+        if features
+            .iter()
+            .any(|x| !x.all_lanes_finite() || x.val <= 0.0)
+        {
+            return Err(CbPricingError::NonFiniteResult);
         }
         multipliers.push(m);
         q.push(mass);
@@ -348,6 +376,9 @@ fn raw_moment_row(
                 .collect()
         })
         .collect();
+    if features.iter().flatten().any(|x| !x.all_lanes_finite()) {
+        return Err(CbPricingError::NonFiniteResult);
+    }
     let evaluate = |lambda: &[f64]| {
         let logits: Vec<_> = features
             .iter()
@@ -368,7 +399,10 @@ fn raw_moment_row(
                     .sum::<f64>()
             })
             .collect();
-        let hessian: Vec<Vec<_>> = (0..d)
+        (p, mean)
+    };
+    let hessian = |p: &[f64], mean: &[f64]| -> Vec<Vec<f64>> {
+        (0..d)
             .map(|i| {
                 (0..d)
                     .map(|j| {
@@ -379,19 +413,25 @@ fn raw_moment_row(
                     })
                     .collect()
             })
-            .collect();
-        (p, mean, hessian)
+            .collect()
+    };
+    let norm = |v: &[f64]| {
+        v.iter().fold(0.0_f64, |a, x| {
+            if x.is_finite() {
+                a.max(x.abs())
+            } else {
+                f64::INFINITY
+            }
+        })
     };
     let mut lambda = vec![0.0; d];
-    let mut converged = d == 0;
+    let (mut p, mut mean) = evaluate(&lambda);
     for _ in 0..n.max_moment_iterations {
-        let (_, mean, j) = evaluate(&lambda);
-        let norm = mean.iter().fold(0.0_f64, |a, x| a.max(x.abs()));
-        if norm < 1e-10 {
-            converged = true;
+        let error = norm(&mean);
+        if error < 1e-10 {
             break;
         }
-        let step = small_solve(j, mean)?;
+        let step = small_solve(hessian(&p, &mean), mean.clone())?;
         let mut alpha = 1.0;
         let mut accepted = false;
         for _ in 0..30 {
@@ -400,8 +440,10 @@ fn raw_moment_row(
                 .zip(&step)
                 .map(|(a, s)| a - alpha * s)
                 .collect();
-            let (_, res, _) = evaluate(&trial);
-            if res.iter().fold(0.0_f64, |a, x| a.max(x.abs())) < norm {
+            let (trial_p, res) = evaluate(&trial);
+            if norm(&res) < error {
+                p = trial_p;
+                mean = res;
                 lambda = trial;
                 accepted = true;
                 break;
@@ -412,48 +454,50 @@ fn raw_moment_row(
             break;
         }
     }
-    let (p, mean, jac) = evaluate(&lambda);
+    if norm(&mean) >= 1e-10 {
+        return Err(CbPricingError::Solver(
+            "entropic moment Newton iterations exhausted".into(),
+        ));
+    }
     let mut weights: Vec<_> = p.iter().map(|w| jc(*w)).collect();
-    for lane in 0..32 {
-        if unavailable[lane] {
-            continue;
-        }
-        let h: Vec<_> = features
+    if features
+        .iter()
+        .flatten()
+        .any(|f| f.has_nonzero_derivative_lanes())
+    {
+        // In the fixed chart, J dλ = −E[dψ] − Cov(ψ, λ·dψ).
+        // One pivot sequence solves all tangent right-hand sides.
+        let scores: Vec<_> = features
             .iter()
-            .map(|f| {
-                f.iter()
-                    .zip(&lambda)
-                    .map(|(v, l)| l * v.d[lane])
-                    .sum::<f64>()
-            })
+            .map(|f| f.iter().zip(&lambda).fold(jc(0.0), |s, (v, l)| s + *v * *l))
             .collect();
-        let eh = p.iter().zip(&h).map(|(w, h)| w * h).sum::<f64>();
-        // J dλ = dm - E[dφ] - Cov(φ, λ·dφ); here ψ=chart(φ-m).
+        let average = p.iter().zip(&scores).fold(jc(0.0), |s, (w, h)| s + *h * *w);
         let rhs: Vec<_> = (0..d)
             .map(|i| {
-                -p.iter()
-                    .zip(&features)
-                    .zip(&h)
-                    .map(|((w, f), h)| w * (f[i].d[lane] + (f[i].val - mean[i]) * (h - eh)))
-                    .sum::<f64>()
+                let mut rhs = jc(0.0);
+                for ((w, f), h) in p.iter().zip(&features).zip(&scores) {
+                    rhs -= (f[i] + (*h - average) * (f[i].val - mean[i])) * *w;
+                }
+                rhs.val = 0.0;
+                rhs
             })
             .collect();
-        let dl = if d == 0 {
-            vec![]
-        } else {
-            small_solve(jac.clone(), rhs)?
-        };
-        let dlmean = mean.iter().zip(&dl).map(|(a, b)| a * b).sum::<f64>();
-        for k in 0..count {
-            weights[k].d[lane] = p[k]
-                * (h[k] - eh
-                    + features[k]
-                        .iter()
-                        .zip(&dl)
-                        .map(|(f, d)| f.val * d)
-                        .sum::<f64>()
-                    - dlmean);
+        let dl = small_solve(hessian(&p, &mean), rhs)?;
+        let dlmean = mean.iter().zip(&dl).fold(jc(0.0), |s, (a, b)| s + *b * *a);
+        for ((weight, score), f) in weights.iter_mut().zip(scores).zip(&features) {
+            let response = f.iter().zip(&dl).fold(jc(0.0), |s, (f, d)| s + *d * f.val);
+            let dlog = score - average + response - dlmean;
+            weight.d = std::array::from_fn(|j| {
+                if unavailable[j] {
+                    0.0
+                } else {
+                    weight.val * dlog.d[j]
+                }
+            });
         }
+    }
+    if weights.iter().any(|w| !w.all_lanes_finite() || w.val < 0.0) {
+        return Err(CbPricingError::NonFiniteResult);
     }
     let mut residual = 0.0_f64;
     for j in 0..9 {
@@ -461,6 +505,9 @@ fn raw_moment_row(
             .iter()
             .zip(&phi)
             .fold(jc(0.0), |s, (w, f)| s + *w * f[j]);
+        if !actual.all_lanes_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
         residual = residual.max((actual.val - targets[j].val).abs());
         if (actual.val - targets[j].val).abs() > n.moment_tolerance * (1.0 + targets[j].val.abs()) {
             return Err(CbPricingError::Solver(
@@ -477,11 +524,6 @@ fn raw_moment_row(
                 ));
             }
         }
-    }
-    if !converged && d > 0 {
-        return Err(CbPricingError::Solver(
-            "entropic moment Newton iterations exhausted".into(),
-        ));
     }
     let min_weight = p.iter().copied().fold(f64::INFINITY, f64::min);
     Ok(RawMomentRow {
@@ -537,12 +579,17 @@ impl RawAfxContext<'_> {
     fn at(&self, v: &[JumpJet], i: [usize; 3]) -> JumpJet {
         v[(i[0] * self.axes[1].len() + i[1]) * self.axes[2].len() + i[2]]
     }
-    fn interpolation(&self, v: &[JumpJet], x: [JumpJet; 3], lo: [usize; 3]) -> JumpJet {
+    fn interpolation<const N: usize>(
+        &self,
+        values: [&[JumpJet]; N],
+        x: [JumpJet; 3],
+        lo: [usize; 3],
+    ) -> [JumpJet; N] {
         let w: [JumpJet; 3] = std::array::from_fn(|a| {
             (x[a] - self.axis_node(a, lo[a]))
                 / (self.axis_node(a, lo[a] + 1) - self.axis_node(a, lo[a]))
         });
-        let mut out = jc(0.0);
+        let mut out = [jc(0.0); N];
         for mask in 0..8 {
             let mut indices = lo;
             let mut weight = jc(1.0);
@@ -554,12 +601,21 @@ impl RawAfxContext<'_> {
                     weight *= jc(1.0) - w[a];
                 }
             }
-            out += self.at(v, indices) * weight;
+            for (s, v) in out.iter_mut().zip(values) {
+                *s += self.at(v, indices) * weight;
+            }
         }
         out
     }
     fn interp(&self, v: &[JumpJet], x: [JumpJet; 3]) -> Result<JumpJet, CbPricingError> {
-        if x.iter().any(|x| !x.val.is_finite())
+        Ok(self.interpolate([v], x)?[0])
+    }
+    fn interpolate<const N: usize>(
+        &self,
+        values: [&[JumpJet]; N],
+        x: [JumpJet; 3],
+    ) -> Result<[JumpJet; N], CbPricingError> {
+        if x.iter().any(|x| !x.all_lanes_finite())
             || x[0].val < 0.0
             || x[1].val < 0.0
             || x[2].val <= 0.0
@@ -572,10 +628,10 @@ impl RawAfxContext<'_> {
                 .clamp(1, self.axes[a].len() - 1)
                 - 1
         });
-        let mut out = self.interpolation(v, x, lo);
+        let mut out = self.interpolation(values, x, lo);
         // The outermost cell defines a physical affine/bilinear continuation.
         // Check its extension is nonnegative; never clamp a failed tail.
-        if out.val < -1e-10 || !out.val.is_finite() {
+        if out.iter().any(|x| x.val < -1e-10 || !x.val.is_finite()) {
             return Err(invalid(
                 "raw affine upper/lower FX continuation is outside its nonnegative domain",
             ));
@@ -596,8 +652,16 @@ impl RawAfxContext<'_> {
                 }
             }
             if directional != lo {
-                out.d[lane] = self.interpolation(v, x, directional).d[lane];
+                for (s, x) in out
+                    .iter_mut()
+                    .zip(self.interpolation(values, x, directional))
+                {
+                    s.d[lane] = x.d[lane];
+                }
             }
+        }
+        if out.iter().any(|x| !x.all_lanes_finite()) {
+            return Err(CbPricingError::NonFiniteResult);
         }
         Ok(out)
     }
@@ -652,9 +716,7 @@ impl RawAfxContext<'_> {
             ForeignParallelRate,
         );
         let h = self.seed(m.average_hazard_rate(l, r), ParallelHazard);
-        let mut foreign = m.clone();
-        foreign.borrow_curve = Some(c.h_carry_curve.clone());
-        let qh = self.seed(foreign.average_borrow_rate(l, r), HCarry);
+        let qh = self.seed(c.h_carry_curve.average_borrow_rate(l, r), HCarry);
         let qa = self.seed(m.average_borrow_rate(l, r), PrimaryCarry);
         let sig = [
             self.seed(
@@ -702,6 +764,60 @@ impl RawAfxContext<'_> {
             rd - rf,
         ];
         Ok((mu, covariance.map(|r| r.map(|c| c * dt)), rd, h))
+    }
+    fn transition(
+        &self,
+        m: &ConvertibleMarketSnapshot,
+        l: f64,
+        r: f64,
+        leg: Option<usize>,
+    ) -> Result<(RawMomentRow, JumpJet, JumpJet), CbPricingError> {
+        let (mu, cov, rd, h) = self.dynamics(m, l, r, leg)?;
+        let row = raw_moment_row(mu, cov, r - l, self.config.numerics)?;
+        let work = self
+            .dimensions()
+            .checked_mul(row.nodes.len())
+            .and_then(|n| n.checked_mul(33 * 8 * 2))
+            .and_then(|n| n.checked_add(self.work.get()))
+            .filter(|n| *n <= self.config.numerics.max_transport_work)
+            .ok_or_else(|| limit("raw A/H/X transport work"))?;
+        self.work.set(work);
+        self.steps.set(self.steps.get() + 1);
+        self.residual.set(self.residual.get().max(row.residual));
+        self.min_weight
+            .set(self.min_weight.get().min(row.min_weight));
+        let mut unavailable = self.unavailable.get();
+        for j in 0..32 {
+            unavailable[j] |= row.unavailable[j];
+        }
+        self.unavailable.set(unavailable);
+        Ok((row, rd, h))
+    }
+    fn propagate(
+        &self,
+        row: &RawMomentRow,
+        v: &[JumpJet],
+        b: &[JumpJet],
+        discount: [JumpJet; 2],
+        source: JumpJet,
+    ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
+        let mut value = vec![jc(0.0); v.len()];
+        let mut cash = value.clone();
+        for i in 0..v.len() {
+            let x = self.node(i);
+            for (mult, w) in &row.nodes {
+                let target = std::array::from_fn(|j| x[j] * mult[j]);
+                let [total, paid] = self.interpolate([v, b], target)?;
+                value[i] += *w * total;
+                cash[i] += *w * paid;
+            }
+            value[i] = value[i] * discount[0] + source;
+            cash[i] = cash[i] * discount[1] + source;
+            if !value[i].all_lanes_finite() || !cash[i].all_lanes_finite() {
+                return Err(CbPricingError::NonFiniteResult);
+            }
+        }
+        Ok((value, cash))
     }
     fn pending(
         &self,
@@ -791,12 +907,13 @@ impl RawAfxContext<'_> {
                 .market
                 .valuation_date
                 .add_days((w[1] * 365.0).round() as i32);
-            if default == Some(d) {
+            let at_close = (d - e.market.valuation_date) as f64 / 365.0 == w[1];
+            if at_close && default == Some(d) {
                 shares.fill(jc(0.0));
                 share_cash.fill(jc(0.0));
                 cash = jc(0.0);
                 recovery = rp;
-            } else if (d - e.market.valuation_date) as f64 / 365.0 == w[1] {
+            } else if at_close {
                 for action in actions.get(&d).into_iter().flatten().rev() {
                     let factor = pending_action_factor(action, policy)?;
                     let amount = if policy.dividend_entitlement
@@ -823,8 +940,9 @@ impl RawAfxContext<'_> {
                         let (mapped, tie) = action_floor_shadow(x[leg], action, self.left.get());
                         self.knot.set(self.knot.get() || tie);
                         x[leg] = mapped;
-                        shares[i] = self.interp(&old, x)? * factor + fx * amount;
-                        share_cash[i] = self.interp(&old_cash, x)? * factor + fx * amount;
+                        let [share, paid] = self.interpolate([&old, &old_cash], x)?;
+                        shares[i] = share * factor + fx * amount;
+                        share_cash[i] = paid * factor + fx * amount;
                     }
                 }
             }
@@ -833,35 +951,22 @@ impl RawAfxContext<'_> {
                 .zip(&share_cash)
                 .map(|(s, c)| *s - *c)
                 .collect();
-            let (stock, _) = self.transport(
-                e.market,
-                &stock,
-                &vec![jc(0.0); n],
-                w[0],
-                w[1],
-                0.0,
-                Some(leg),
-                self.config.spreads.include_pending_share_oas,
-            )?;
-            let (paid, _) = self.transport(
-                e.market,
-                &share_cash,
-                &share_cash,
-                w[0],
-                w[1],
-                0.0,
-                Some(leg),
-                true,
-            )?;
-            shares = stock.iter().zip(&paid).map(|(s, c)| *s + *c).collect();
-            share_cash = paid;
-            let (_, _, r, h) = self.dynamics(e.market, w[0], w[1], Some(leg))?;
+            let (row, r, h) = self.transition(e.market, w[0], w[1], Some(leg))?;
             let z = self.seed(
                 self.config.spreads.liquidity_oas,
                 HybridDeliveryRiskParameter::LiquidityOas,
             );
             let dt = w[1] - w[0];
             let df = (-(r + h + z) * dt).exp();
+            let stock_df = if self.config.spreads.include_pending_share_oas {
+                df
+            } else {
+                (-(r + h) * dt).exp()
+            };
+            let (stock, paid) =
+                self.propagate(&row, &stock, &share_cash, [stock_df, df], jc(0.0))?;
+            shares = stock.iter().zip(&paid).map(|(s, c)| *s + *c).collect();
+            share_cash = paid;
             cash *= df;
             recovery = df * recovery + h * rp * jet_annuity(r + h + z, dt);
         }
@@ -883,6 +988,9 @@ impl RawAfxContext<'_> {
     }
 }
 impl DeliveryTransport for RawAfxContext<'_> {
+    fn uses_primary_conversion(&self) -> bool {
+        self.config.choice != AhDualConversionChoice::HOnly
+    }
     fn dimensions(&self) -> usize {
         self.axes.iter().map(Vec::len).product()
     }
@@ -893,7 +1001,13 @@ impl DeliveryTransport for RawAfxContext<'_> {
         let cells = self
             .dimensions()
             .checked_mul(33)
-            .and_then(|x| x.checked_mul((n + 8) * s * 2 + 20))
+            .and_then(|x| {
+                n.checked_add(8)?
+                    .checked_mul(s)?
+                    .checked_mul(2)?
+                    .checked_add(20)?
+                    .checked_mul(x)
+            })
             .and_then(|x| {
                 self.config
                     .numerics
@@ -904,7 +1018,7 @@ impl DeliveryTransport for RawAfxContext<'_> {
             })
             .filter(|x| *x <= self.config.numerics.max_working_cells)
             .ok_or_else(|| limit("raw A/H/X cells × legal states × actual jet lanes"))?;
-        self.peak.set(cells);
+        self.peak.set(cells.max(self.peak.get()));
         Ok(())
     }
     fn append_times(&self, val: Date, horizon: f64, times: &mut Vec<f64>) {
@@ -937,12 +1051,10 @@ impl DeliveryTransport for RawAfxContext<'_> {
         );
     }
     fn has_election(&self, d: Date) -> bool {
-        self.schedule(usize::from(
-            self.config.choice == AhDualConversionChoice::HOnly,
-        ))
-        .dates
-        .iter()
-        .any(|r| r.election_date == d)
+        self.schedule(usize::from(!self.uses_primary_conversion()))
+            .dates
+            .iter()
+            .any(|r| r.election_date == d)
     }
     fn secondary_actions(&self, d: Date) -> Vec<&CorporateAction> {
         let mut a: Vec<_> = self
@@ -990,6 +1102,7 @@ impl DeliveryTransport for RawAfxContext<'_> {
         };
         let mut value = vec![jc(0.0); self.dimensions()];
         let mut cash = value.clone();
+        let accrued = e.contract.conversion_accrual(date);
         for (order, leg) in legs.into_iter().enumerate() {
             let b = self.pending(e, date, leg)?;
             let (n, c) = if leg == 0 {
@@ -1004,6 +1117,7 @@ impl DeliveryTransport for RawAfxContext<'_> {
                     .ok_or_else(|| invalid("raw H conversion terms missing"))?;
                 (t.shares_per_unit, t.fixed_domestic_cash_per_unit)
             };
+            let c = c + accrued;
             for i in 0..value.len() {
                 let x = self.node(i);
                 let election = x[leg] * self.fx(x, leg, false) * n + c;
@@ -1035,25 +1149,7 @@ impl DeliveryTransport for RawAfxContext<'_> {
         leg: Option<usize>,
         share_oas: bool,
     ) -> Result<(Vec<JumpJet>, Vec<JumpJet>), CbPricingError> {
-        let (mu, cov, rd, h) = self.dynamics(m, l, r, leg)?;
-        let row = raw_moment_row(mu, cov, r - l, self.config.numerics)?;
-        let work = v
-            .len()
-            .checked_mul(row.nodes.len())
-            .and_then(|n| n.checked_mul(33 * 8 * 2))
-            .and_then(|n| n.checked_add(self.work.get()))
-            .filter(|n| *n <= self.config.numerics.max_transport_work)
-            .ok_or_else(|| limit("raw A/H/X transport work"))?;
-        self.work.set(work);
-        self.steps.set(self.steps.get() + 1);
-        self.residual.set(self.residual.get().max(row.residual));
-        self.min_weight
-            .set(self.min_weight.get().min(row.min_weight));
-        let mut unavailable = self.unavailable.get();
-        for j in 0..32 {
-            unavailable[j] |= row.unavailable[j];
-        }
-        self.unavailable.set(unavailable);
+        let (row, rd, h) = self.transition(m, l, r, leg)?;
         let z = if share_oas {
             self.seed(
                 self.config.spreads.liquidity_oas,
@@ -1073,19 +1169,7 @@ impl DeliveryTransport for RawAfxContext<'_> {
         .0;
         let df = (-(rd + h + z) * (r - l)).exp();
         let source = h * rec * principal * jet_annuity(rd + h + z, r - l);
-        let mut value = vec![jc(0.0); v.len()];
-        let mut cash = value.clone();
-        for i in 0..v.len() {
-            let x = self.node(i);
-            for (mult, w) in &row.nodes {
-                let target = std::array::from_fn(|j| x[j] * mult[j]);
-                value[i] += *w * self.interp(v, target)?;
-                cash[i] += *w * self.interp(b, target)?;
-            }
-            value[i] = value[i] * df + source;
-            cash[i] = cash[i] * df + source;
-        }
-        Ok((value, cash))
+        self.propagate(&row, v, b, [df, df], source)
     }
     fn transport_steps(&self) -> usize {
         self.steps.get()
@@ -1103,14 +1187,13 @@ pub fn price_ah_raw_afx_delivery_with_tangents(
 ) -> Result<AhRawAfxDeliveryReport, CbPricingError> {
     let n = config.numerics;
     validate_delivery_market(c, m)?;
+    require_ah_currency(c)?;
     m.validate_for_pricing()?;
     if n.nodes.iter().any(|n| *n < 3)
         || n.log_half_widths.iter().any(|x| !positive(*x))
         || n.volatility_caps.iter().any(|x| !nonnegative(*x))
         || n.time_steps_per_year == 0
-        || !matches!(n.normal_quadrature_order, 3 | 5 | 7)
-        || !positive(n.moment_tolerance)
-        || n.max_moment_iterations == 0
+        || !valid_moment_controls(n)
         || !nonnegative(n.smoothing_width)
         || request.parameters.len() > 32
         || request
@@ -1164,26 +1247,11 @@ pub fn price_ah_raw_afx_delivery_with_tangents(
         ));
     }
     validate_curve(config.hkd_discount_curve, m.valuation_date)?;
-    if config.h_carry_curve.times.len() != config.h_carry_curve.values.len()
-        || config.h_carry_curve.times.is_empty()
-        || config.h_carry_curve.times.iter().any(|t| !nonnegative(*t))
-        || config.h_carry_curve.values.iter().any(|x| !x.is_finite())
-        || config.h_carry_curve.times.windows(2).any(|w| w[0] >= w[1])
-    {
-        return Err(invalid("invalid raw H carry curve"));
-    }
-    for i in 0..3 {
-        for j in 0..3 {
-            let x = config.correlations[i][j];
-            if !x.is_finite()
-                || x.abs() > 1.0
-                || (x - config.correlations[j][i]).abs() > 1e-14
-                || i == j && x != 1.0
-            {
-                return Err(invalid("invalid raw correlation matrix"));
-            }
-        }
-    }
+    config
+        .h_carry_curve
+        .validate_nodes()
+        .map_err(|_| invalid("invalid raw H carry curve"))?;
+    validate_ah_correlations(&config.correlations, 1e-14)?;
     raw_covariance_factor(config.correlations.map(|r| r.map(jc)))?;
     for policy in [config.a_delivery, config.h_delivery] {
         validate_delivery_policy(c, policy)?;
@@ -1242,7 +1310,7 @@ pub fn price_ah_raw_afx_delivery_with_tangents(
                         .exp()
             })
             .collect();
-        if axes[a].iter().any(|s| !positive(*s)) {
+        if axes[a].iter().any(|s| !positive(*s)) || axes[a].windows(2).any(|w| w[0] >= w[1]) {
             return Err(invalid("raw grid overflow"));
         }
         if a < 2 {
@@ -1268,7 +1336,7 @@ pub fn price_ah_raw_afx_delivery_with_tangents(
         left: std::cell::Cell::new(false),
         bases: std::cell::RefCell::new(std::collections::BTreeMap::new()),
     };
-    let horizon = (c.spec.spec.maturity_date - c.valuation_date) as f64 / 365.0;
+    let horizon = c.pricing_horizon();
     let steps = (horizon * n.time_steps_per_year as f64).ceil().max(1.0);
     if steps > n.max_transport_work as f64 {
         return Err(limit("raw time/support budget"));
@@ -1314,8 +1382,12 @@ pub fn price_ah_raw_afx_delivery_with_tangents(
             HybridDeliveryRiskParameter::FxSpot,
         ),
     ];
-    let price = context.interp(&result.value, root)?;
-    let cash = context.interp(&result.cash, root)?;
+    let settled = c.closed_lifecycle();
+    let [price, cash] = if settled {
+        [jc(0.); 2]
+    } else {
+        context.interpolate([&result.value, &result.cash], root)?
+    };
     let mut bad = context.unavailable.get();
     let mut rollbacks = result.rollbacks;
     if context.knot.get() {
@@ -1323,10 +1395,11 @@ pub fn price_ah_raw_afx_delivery_with_tangents(
         context.bases.borrow_mut().clear();
         let other = run()?;
         rollbacks += other.rollbacks;
-        let lp = context.interp(&other.value, root)?;
-        let lc = context.interp(&other.cash, root)?;
+        let [lp, lc] = context.interpolate([&other.value, &other.cash], root)?;
+        let unavailable = context.unavailable.get();
         for j in 0..request.parameters.len() {
-            bad[j] |= (lp.d[j] - price.d[j]).abs() > 1e-8 * (1.0 + price.d[j].abs())
+            bad[j] |= unavailable[j]
+                || (lp.d[j] - price.d[j]).abs() > 1e-8 * (1.0 + price.d[j].abs())
                 || (lc.d[j] - cash.d[j]).abs() > 1e-8 * (1.0 + cash.d[j].abs());
         }
     }
@@ -1338,45 +1411,32 @@ pub fn price_ah_raw_afx_delivery_with_tangents(
             ..Default::default()
         },
         &|c, _, d| {
-            let mut p = delivery_components(c, d, &result);
-            p.0 = price.val;
-            p.1 = cash.val;
-            p.2 = price.val - cash.val;
-            p.3.capability.mode = "raw A/H/X positive moment transport".into();
-            Ok(p)
+            Ok(result.components_at(c, d, price, cash, "raw A/H/X positive moment transport"))
         },
     )?;
-    let (a, ac) =
-        crate::resolve::conversion_entitlement(c, c.valuation_date, 1.0, c.state.conversion_price)?;
-    let a = a * m.spot + ac;
-    let ht = config
-        .h_conversion_terms
-        .iter()
-        .rev()
-        .find(|t| t.effective_date <= c.valuation_date)
-        .unwrap();
-    let h = ht.shares_per_unit * config.h_spot_hkd * context.fx(root, 1, false).val
-        + ht.fixed_domestic_cash_per_unit;
-    let parity = match config.choice {
-        AhDualConversionChoice::AOnly => a,
-        AhDualConversionChoice::HOnly => h,
-        AhDualConversionChoice::BestOfAOrH => a.max(h),
-    };
-    valuation.parity = parity * 100.0 / c.spec.spec.face_per_unit;
-    valuation.premium = (price.val - parity) * 100.0 / c.spec.spec.face_per_unit;
+    let parity = ah_delivery_parity(
+        c,
+        m.spot,
+        config.choice,
+        config.h_conversion_terms,
+        config.h_spot_hkd,
+        config.h_fx_settlement.mark(config.fx_spot_cny_per_hkd),
+    )?;
+    domestic_quotes(&mut valuation, c, parity)?;
     let sensitivities = request
         .parameters
         .iter()
         .enumerate()
         .map(|(j, &parameter)| {
-            let boundary = match parameter {
-                HybridDeliveryRiskParameter::PrimaryVolatility => {
-                    m.equity_surface.unwrap().flat_volatility == 0.0
-                }
-                HybridDeliveryRiskParameter::HVolatility => config.h_volatility == 0.0,
-                HybridDeliveryRiskParameter::FxVolatility => config.fx_volatility == 0.0,
-                _ => false,
-            };
+            let boundary = !settled
+                && match parameter {
+                    HybridDeliveryRiskParameter::PrimaryVolatility => {
+                        m.equity_surface.unwrap().flat_volatility == 0.0
+                    }
+                    HybridDeliveryRiskParameter::HVolatility => config.h_volatility == 0.0,
+                    HybridDeliveryRiskParameter::FxVolatility => config.fx_volatility == 0.0,
+                    _ => false,
+                };
             let status = if bad[j] {
                 DeliveryDerivativeStatus::InterpolationKnot
             } else if result.kink {
@@ -1421,7 +1481,9 @@ pub fn price_ah_raw_afx_delivery_with_tangents(
             *field = price.d[j];
         }
     }
-    let refinement_price_change = if n.validate_refinement {
+    let refinement_price_change = if n.validate_refinement && settled {
+        Some(0.)
+    } else if n.validate_refinement {
         let mut refined = n.clone();
         for a in &mut refined.nodes {
             *a = a
@@ -1461,7 +1523,7 @@ pub fn price_ah_raw_afx_delivery_with_tangents(
         legal_states: result.states,
         primal_rollbacks: rollbacks,
         transport_steps: context.steps.get(),
-        peak_working_cells: context.peak.get(),
+        peak_working_cells: if settled { 0 } else { context.peak.get() },
         refinement_price_change,
     })
 }

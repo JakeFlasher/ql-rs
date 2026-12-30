@@ -46,6 +46,33 @@ pub struct MonthlyYoyCurve<T: Real = f64> {
     dates: Vec<Date>,
     rates: LinearInterpolator<T>,
 }
+impl MonthlyYoyTerms {
+    fn raw_base_rate(
+        &self,
+        seasonality: Option<&DatedMultiplicativeSeasonality>,
+    ) -> Result<f64, MonthlyYoyCurveError> {
+        if let Some(s) = seasonality {
+            if s.mode() == SeasonalityMode::PriceLevel
+                && !s.is_consistent_with_zero_base(self.base_month)?
+            {
+                return Err(DatedSeasonalityError::InconsistentMultiYear.into());
+            }
+            let f0 = s.yoy_growth_ratio(self.base_month, self.base_month)?;
+            let rb = if f0 == 1.0 {
+                self.base_rate
+            } else {
+                (1.0 + self.base_rate) / f0 - 1.0
+            };
+            if !rb.is_finite() || rb <= -1.0 {
+                return Err(MonthlyYoyCurveError::InvalidCurve);
+            }
+            Ok(rb)
+        } else {
+            Ok(self.base_rate)
+        }
+    }
+}
+
 impl<T: Real> MonthlyYoyCurve<T> {
     /// Pillar dates and rates exclude the specified, fixed base-month rate.
     pub fn new(
@@ -79,35 +106,13 @@ impl<T: Real> MonthlyYoyCurve<T> {
         {
             return Err(MonthlyYoyCurveError::InvalidCurve);
         }
-        let raw_base = if let Some(s) = &seasonality {
-            if s.mode() == SeasonalityMode::PriceLevel
-                && !s.is_consistent_with_zero_base(terms.base_month)?
-            {
-                return Err(DatedSeasonalityError::InconsistentMultiYear.into());
-            }
-            let f0 = s.yoy_growth_ratio(terms.base_month, terms.base_month)?;
-            let rb = if f0 == 1.0 {
-                terms.base_rate
-            } else {
-                (1.0 + terms.base_rate) / f0 - 1.0
-            };
-            if !rb.is_finite() || rb <= -1.0 {
-                return Err(MonthlyYoyCurveError::InvalidCurve);
-            }
-            rb
-        } else {
-            terms.base_rate
-        };
+        let raw_base = terms.raw_base_rate(seasonality.as_ref())?;
         let dates: Vec<_> = std::iter::once(terms.base_month)
             .chain(pillars.iter().copied())
             .collect();
         let times = dates
             .iter()
-            .map(|&d| {
-                terms
-                    .clock
-                    .year_fraction(terms.reference_date, d, None, None)
-            })
+            .map(|&d| ql_curves::curve_time(&terms.clock, terms.reference_date, d))
             .collect();
         let r = LinearInterpolator::try_new(
             times,
@@ -148,10 +153,7 @@ impl<T: Real> MonthlyYoyCurve<T> {
             {
                 return Err(MonthlyYoyCurveError::OutOfRange);
             }
-            let t = self
-                .terms
-                .clock
-                .year_fraction(self.terms.reference_date, m, None, None);
+            let t = ql_curves::curve_time(&self.terms.clock, self.terms.reference_date, m);
             if !t.is_finite() {
                 return Err(MonthlyYoyCurveError::InvalidCurve);
             }

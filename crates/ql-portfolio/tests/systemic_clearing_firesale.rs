@@ -1861,3 +1861,761 @@ fn test_9_zero_surviving_ccp_tranche_smooth_debtrank_and_dual_fd_parity() {
         );
     }
 }
+
+#[test]
+fn proportional_clearing_resolves_small_external_flows_and_disconnected_cycles() {
+    let cfg = SystemicClearingConfig::default();
+    for (internal, cash, external, ratio) in [
+        (1e14, 1., 0., 1.),
+        (1e14, 2., 1., 1.),
+        (1e20, 2., 1., 1.),
+        (1e15, 10., 100., 0.1),
+        (1e20, 10., 100., 0.1),
+        (1e6, 10., 100., 0.1),
+    ] {
+        let s = base_eisenberg_noe_spec(
+            vec![cash; 2],
+            vec![vec![0., internal], vec![internal, 0.]],
+            vec![external; 2],
+        );
+        let report = try_solve_systemic_clearing_firesale(&s, &cfg).unwrap();
+        // Symmetry gives r = min(1, (cash + r*internal)/(external + internal)).
+        assert!(!report.has_multiple_equilibria);
+        assert_eq!(report.payment_multiplicity_l1, 0.);
+        for eq in [&report.greatest, &report.least] {
+            for &r in &eq.recovery_ratios {
+                assert!((r - ratio).abs() < 5e-15, "{internal} {r}");
+            }
+            assert_eq!(eq.equities, [(cash - external).max(0.); 2]);
+            assert!(eq.flow_of_funds_residual.abs() < 1e-10);
+        }
+        let least =
+            try_solve_systemic_clearing_branch(&s, ClearingEquilibriumBranch::Least, &cfg).unwrap();
+        assert_eq!(least.payments, report.least.payments);
+        if ratio < 1. {
+            // An unused asset or converting one unit of cash into a
+            // fixed-price holding cannot change payments or cash risk.
+            for (holding, gamma) in [(0., 0.), (0., 0.1), (1., 0.)] {
+                let mut same = s.clone();
+                if holding > 0. || gamma > 0. {
+                    same.liquid_buffers.fill(cash - holding);
+                    same.illiquid_holdings = vec![vec![holding]; 2];
+                    same.initial_prices = vec![1.];
+                    same.impact_gamma = vec![gamma];
+                }
+                let risk = try_compute_differential_debtrank(
+                    &same,
+                    ClearingEquilibriumBranch::Least,
+                    &cfg,
+                )
+                .unwrap();
+                assert!((risk.equilibrium.recovery_ratios[0] - ratio).abs() < 5e-15);
+                for slope in risk.d_systemic_loss_d_buffer {
+                    assert!((slope * external / (external + internal) + 1.).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    // Only the unendowed cycle admits arbitrary circular payments. The sole
+    // external cash flow in the first component reaches its downstream debtor.
+    let s = base_eisenberg_noe_spec(
+        vec![1., 0., 0., 0.],
+        vec![
+            vec![0., 1e14, 0., 0.],
+            vec![1e14, 0., 0., 0.],
+            vec![0., 0., 0., 5.],
+            vec![0., 0., 5., 0.],
+        ],
+        vec![0.; 4],
+    );
+    let r = try_solve_systemic_clearing_firesale(&s, &cfg).unwrap();
+    assert_eq!(r.greatest.payments, [1e14, 1e14, 5., 5.]);
+    assert_eq!(r.least.payments, [1e14, 1e14, 0., 0.]);
+    assert_eq!(r.multiplicity_gap_l1, 10.);
+    assert!(r.has_multiple_equilibria);
+}
+
+#[test]
+fn unit_scaling_preserves_smooth_debtrank_and_exact_kinks() {
+    for scale in [1e-12, 1., 1e12] {
+        let mut s = base_eisenberg_noe_spec(vec![scale], vec![vec![0.]], vec![2. * scale]);
+        let risk = |s: &SystemicClearingSpec| {
+            try_compute_differential_debtrank(
+                s,
+                ClearingEquilibriumBranch::Greatest,
+                &SystemicClearingConfig::default(),
+            )
+        };
+        let smooth = risk(&s).unwrap();
+        assert!((smooth.d_systemic_loss_d_buffer[0] + 1.).abs() < 1e-14);
+        assert_eq!(smooth.d2_systemic_loss_d_buffer2[0][0], 0.);
+        s.liquid_buffers[0] = 2. * scale;
+        assert!(matches!(
+            risk(&s),
+            Err(SystemicClearingError::DegenerateRegimeBoundary { .. })
+        ));
+    }
+}
+
+#[test]
+fn last_default_change_requires_a_fresh_waterfall_check() {
+    let mut s = base_eisenberg_noe_spec(vec![0., 1.], vec![vec![0.; 2]; 2], vec![0.999999, 0.]);
+    s.illiquid_holdings = vec![vec![1.], vec![0.]];
+    s.initial_prices = vec![1.];
+    s.impact_gamma = vec![1e-5];
+    s.ccp_waterfall = Some(CcpWaterfallSpec {
+        member_default_loss: vec![10., 0.],
+        initial_margin: vec![0.; 2],
+        default_fund: vec![0., 10.],
+        vmgh_eligible_gains: vec![],
+        vmgh_haircut_cap: 0.,
+        skin_in_the_game: 0.,
+        assessment_caps: vec![],
+        vmgh_placement: VmghPlacement::AfterDefaulterIm,
+    });
+    let solve = |max_iterations| {
+        try_solve_systemic_clearing_branch(
+            &s,
+            ClearingEquilibriumBranch::Greatest,
+            &SystemicClearingConfig {
+                tol: 1e-4,
+                max_iterations,
+                max_newton_steps: 0,
+                ..Default::default()
+            },
+        )
+    };
+    // The second sweep triggers a call of ten against cash of one. A small
+    // recovery change cannot certify solvency before the call is reflected.
+    assert!(matches!(
+        solve(2),
+        Err(SystemicClearingError::ConvergenceFailed { iterations: 2, .. })
+    ));
+    let eq = solve(4).unwrap();
+    assert_eq!(eq.regimes, [NodeRegime::Defaulting; 2]);
+    assert_eq!(eq.ccp_waterfall_drain, 1.);
+}
+
+#[test]
+fn checked_clearing_rejects_nonfinite_components_and_scales_the_mean() {
+    let cfg = SystemicClearingConfig::default();
+    let mut s = base_eisenberg_noe_spec(vec![0.; 2], vec![vec![0.; 2]; 2], vec![2.; 2]);
+    s.illiquid_holdings = vec![vec![1e308]; 2];
+    s.initial_prices = vec![1e-308];
+    s.impact_gamma = vec![1.];
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&s, &cfg),
+        Err(SystemicClearingError::NonFiniteOutput { .. })
+    ));
+    let mut s = base_eisenberg_noe_spec(vec![0.; 2], vec![vec![0.; 2]; 2], vec![1.; 2]);
+    s.ccp_waterfall = Some(CcpWaterfallSpec {
+        member_default_loss: vec![1e308; 2],
+        initial_margin: vec![1e308; 2],
+        default_fund: vec![0.; 2],
+        vmgh_eligible_gains: vec![],
+        vmgh_haircut_cap: 0.,
+        skin_in_the_game: 0.,
+        assessment_caps: vec![],
+        vmgh_placement: VmghPlacement::AfterDefaulterIm,
+    });
+    assert!(matches!(
+        try_solve_systemic_clearing_firesale(&s, &cfg),
+        Err(SystemicClearingError::NonFiniteOutput { .. })
+    ));
+    let s = base_eisenberg_noe_spec(vec![0.], vec![vec![0.]], vec![1e308]);
+    let sweep =
+        try_run_systemic_stress_sweep(&s, &vec![Default::default(); 3], &cfg, false).unwrap();
+    assert_eq!(sweep.mean_systemic_loss, 1e308);
+    assert_eq!(sweep.worst_scenario_index, 0);
+}
+
+#[test]
+fn marks_retain_sub_ulp_price_losses_and_their_impact_derivatives() {
+    for model in [
+        PriceImpactModel::Exponential,
+        PriceImpactModel::ClippedLinear,
+    ] {
+        let mut s = base_eisenberg_noe_spec(vec![0.], vec![vec![0.]], vec![1.]);
+        s.illiquid_holdings = vec![vec![2.]];
+        s.initial_prices = vec![1.];
+        s.impact_gamma = vec![1e-20];
+        s.impact_model = model;
+        let mut active = convert_spec(&s, Dual2::<1>::from_value);
+        active.impact_gamma[0] = Dual2::variable(1e-20, 0);
+        let eq = try_solve_systemic_clearing_branch(
+            &active,
+            ClearingEquilibriumBranch::Greatest,
+            &SystemicClearingConfig::default(),
+        )
+        .unwrap();
+        // Selling Q = 1/S covers the unit debt. Near zero impact, 1−S
+        // is γ + γ²/2 for exponential demand and γ + γ² for linear demand.
+        let loss = eq.fire_sale_mtm_loss;
+        assert!((loss.val / 1e-20 - 2.).abs() < 1e-14, "{model:?} {loss:?}");
+        assert!((eq.total_systemic_loss.val / 1e-20 - 2.).abs() < 1e-14);
+        assert!((loss.d1[0] - 2.).abs() < 1e-14);
+        let curvature = if model == PriceImpactModel::Exponential {
+            2.
+        } else {
+            4.
+        };
+        assert!((loss.d2[0][0] - curvature).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn reciprocal_loans_preserve_the_cash_sale_and_leverage_decision() {
+    // When both institutions pay in full, their equal bilateral loans net
+    // to zero. Selling Q = (1-e)/S covers the residual external debt.
+    let branch = ClearingEquilibriumBranch::Greatest;
+    let cfg = SystemicClearingConfig {
+        regime_boundary_tol: 0.,
+        ..Default::default()
+    };
+    let gamma = 0.08;
+    let root = (1.0_f64 - 4. * gamma).sqrt();
+    let price = 0.5 * (1. + root);
+    for gross in [1., 1e12, 1e16, 1e20, 1e100] {
+        let mut s = base_eisenberg_noe_spec(
+            vec![0., 2.],
+            vec![vec![0., gross], vec![gross, 0.]],
+            vec![1., 0.],
+        );
+        s.initial_prices = vec![1.];
+        s.illiquid_holdings = vec![vec![2.], vec![0.]];
+        s.impact_gamma = vec![gamma];
+        s.impact_model = PriceImpactModel::ClippedLinear;
+        for cap in [None, Some(1.25)] {
+            s.leverage_caps = vec![cap, None];
+            s.interbank_risk_weight = 0.;
+            let risk = try_compute_differential_debtrank(&s, branch, &cfg).unwrap();
+            let eq = &risk.equilibrium;
+            assert_eq!(
+                eq.regimes[0],
+                NodeRegime::SolventPartialLiquidation {
+                    driver: LiquidationDriver::CashShortfall
+                }
+            );
+            assert!(eq.min_regime_margin > 0.);
+            for (v, w) in [
+                (eq.liquidation_fractions[0], 0.5 / price),
+                (eq.clearing_prices[0], price),
+                (eq.equities[0], 2. * price - 1.),
+                (eq.equities[1], 2.),
+                (eq.fire_sale_mtm_loss, 2. * (1. - price)),
+                (risk.d_systemic_loss_d_buffer[0], -2. * gamma / root),
+                (
+                    risk.d2_systemic_loss_d_buffer2[0][0],
+                    4. * gamma * gamma / root.powi(3),
+                ),
+                (risk.d_prices_d_impact_gamma[0][0], -1. / root),
+            ] {
+                assert!((v - w).abs() < 2e-12, "{gross:e} {v} vs {w}");
+            }
+            if gross >= 1e12 {
+                assert!(matches!(
+                    try_compute_differential_debtrank(&s, branch, &Default::default()),
+                    Err(SystemicClearingError::DegenerateRegimeBoundary { .. })
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn equity_includes_small_fixed_assets_and_unrounded_ccp_calls() {
+    let branch = ClearingEquilibriumBranch::Greatest;
+    for gross in [1., 1e12, 1e20, 1e100] {
+        let mut s = base_eisenberg_noe_spec(vec![0., 0.], vec![vec![0.; 2]; 2], vec![gross, 1.]);
+        s.initial_prices = vec![1., 1.];
+        s.illiquid_holdings = vec![vec![gross, 1.], vec![0., 0.]];
+        s.impact_gamma = vec![0., 0.];
+        let r = try_solve_systemic_clearing_branch(&s, branch, &Default::default()).unwrap();
+        assert_eq!(r.equities[0], 1.);
+        s.ccp_waterfall = Some(CcpWaterfallSpec {
+            member_default_loss: vec![0., 0.25],
+            initial_margin: vec![0.; 2],
+            default_fund: vec![1., 0.],
+            vmgh_eligible_gains: vec![],
+            vmgh_haircut_cap: 0.,
+            skin_in_the_game: 0.,
+            assessment_caps: vec![],
+            vmgh_placement: VmghPlacement::BeforeMutualization,
+        });
+        let r = try_solve_systemic_clearing_branch(&s, branch, &Default::default()).unwrap();
+        assert_eq!(r.ccp_waterfall_drain, 0.25);
+        assert_eq!(r.equities[0], 0.75);
+    }
+}
+
+#[test]
+fn normalized_clearing_jacobian_has_no_absolute_cash_floor() {
+    type D = Dual2<1>;
+    let branch = ClearingEquilibriumBranch::Greatest;
+    for u in [1., 1e-200, 1e-300, 1e-310] {
+        let s = base_eisenberg_noe_spec(vec![u], vec![vec![0.]], vec![2. * u]);
+        let mut a = convert_spec(&s, D::from_f64);
+        a.liquid_buffers[0] = D::variable(1., 0) * u;
+        let r = try_solve_systemic_clearing_branch(&a, branch, &Default::default()).unwrap();
+        assert!((r.recovery_ratios[0].d1[0] - 0.5).abs() < 1e-12);
+        assert_eq!(r.recovery_ratios[0].d2[0][0], 0.);
+        a.illiquid_holdings = vec![vec![D::from_f64(2.)]];
+        a.initial_prices = vec![D::from_f64(u)];
+        a.impact_gamma = vec![D::from_f64(0.)];
+        let r = try_solve_systemic_clearing_branch(&a, branch, &Default::default()).unwrap();
+        assert!((r.liquidation_fractions[0].d1[0] + 0.5).abs() < 1e-12);
+        assert_eq!(r.liquidation_fractions[0].d2[0][0], 0.);
+    }
+}
+
+#[test]
+fn leverage_sale_keeps_the_small_cash_gap_against_reciprocal_debt() {
+    // At a binding cap, S² − [1+γ(λ−1)X] S + γ[λ(D−E)+ωH]=0.
+    let gamma = 0.08;
+    let cap = 1.125;
+    let qty = 2.;
+    let cash = 0.153;
+    let debt = 0.9;
+    let claim = 0.5;
+    let c = 1. + gamma * (cap - 1.) * qty;
+    let b = cap * (debt - cash) + claim;
+    let root = f64::sqrt(c * c - 4. * gamma * b);
+    let price = 0.5 * (c + root);
+    let cfg = SystemicClearingConfig {
+        regime_boundary_tol: 0.,
+        ..Default::default()
+    };
+    for gross in [1., 1e6, 1e8, 1e20] {
+        let mut s = base_eisenberg_noe_spec(
+            vec![cash, 2.],
+            vec![vec![0., gross], vec![gross, 0.]],
+            vec![debt, 0.],
+        );
+        s.initial_prices = vec![1.];
+        s.illiquid_holdings = vec![vec![qty], vec![0.]];
+        s.impact_gamma = vec![gamma];
+        s.impact_model = PriceImpactModel::ClippedLinear;
+        s.leverage_caps = vec![Some(cap), None];
+        s.interbank_risk_weight = claim / gross;
+        let r = try_compute_differential_debtrank(&s, ClearingEquilibriumBranch::Greatest, &cfg)
+            .unwrap();
+        assert_eq!(
+            r.equilibrium.regimes[0],
+            NodeRegime::SolventPartialLiquidation {
+                driver: LiquidationDriver::LeverageCap
+            }
+        );
+        for (v, w) in [
+            (r.equilibrium.clearing_prices[0], price),
+            (
+                r.equilibrium.liquidation_fractions[0],
+                (1. - price) / gamma / qty,
+            ),
+            (r.equilibrium.equities[0], qty * price + cash - debt),
+            (r.d_systemic_loss_d_buffer[0], -qty * gamma * cap / root),
+            (
+                r.d2_systemic_loss_d_buffer2[0][0],
+                2. * qty * (gamma * cap).powi(2) / root.powi(3),
+            ),
+        ] {
+            assert!((v - w).abs() < 2e-12, "{gross:e} {v} vs {w}");
+        }
+    }
+}
+
+#[test]
+fn differential_debtrank_returns_cash_risk_even_at_a_tiny_nominal() {
+    for h in [1., 1e-300, 1e-310, 1e-320] {
+        let mut s = base_eisenberg_noe_spec(vec![h], vec![vec![0.]], vec![2. * h]);
+        let risk = |s: &SystemicClearingSpec| {
+            try_compute_differential_debtrank(
+                s,
+                ClearingEquilibriumBranch::Greatest,
+                &Default::default(),
+            )
+            .unwrap()
+        };
+        let r = risk(&s);
+        assert!((r.d_systemic_loss_d_buffer[0] + 1.).abs() < 1e-13);
+        assert_eq!(r.d2_systemic_loss_d_buffer2[0][0], 0.);
+        s.initial_prices = vec![h];
+        s.illiquid_holdings = vec![vec![2.]];
+        s.impact_gamma = vec![0.];
+        let r = risk(&s);
+        assert_eq!(r.d_systemic_loss_d_buffer[0], 0.);
+        assert_eq!(r.d2_systemic_loss_d_buffer2[0][0], 0.);
+        assert_eq!(r.d_equity_d_buffer[0], 1.);
+    }
+}
+
+#[test]
+fn tiny_price_debtrank_restores_the_original_hessian_units() {
+    let gamma = 0.08;
+    let root = (1.0_f64 - 4. * gamma).sqrt();
+    for h in [1., 1e-160, 1e-210, 1e-300, 1e-310] {
+        let mut s = base_eisenberg_noe_spec(vec![h], vec![vec![0.]], vec![2. * h]);
+        s.initial_prices = vec![h];
+        s.illiquid_holdings = vec![vec![2.]];
+        s.impact_gamma = vec![gamma];
+        s.impact_model = PriceImpactModel::ClippedLinear;
+        let r = try_compute_differential_debtrank(
+            &s,
+            ClearingEquilibriumBranch::Greatest,
+            &Default::default(),
+        );
+        if h < 1e-309 {
+            assert!(matches!(
+                r,
+                Err(SystemicClearingError::NonFiniteOutput { .. })
+            ));
+            continue;
+        }
+        let r = r.unwrap();
+        assert!((r.d_systemic_loss_d_buffer[0] + 2. * gamma / root).abs() < 2e-12);
+        assert!(
+            (r.d2_systemic_loss_d_buffer2[0][0] * h - 4. * gamma * gamma / root.powi(3)).abs()
+                < 2e-12
+        );
+    }
+}
+
+#[test]
+fn nearly_paid_default_keeps_unpaid_cash_and_its_risk() {
+    let branch = ClearingEquilibriumBranch::Greatest;
+    let cfg = SystemicClearingConfig {
+        regime_boundary_tol: 0.,
+        ..Default::default()
+    };
+    for h in [1., 1e8, 1e12, 1e16, 1e20, 1e100] {
+        let mut s =
+            base_eisenberg_noe_spec(vec![h, 0.], vec![vec![0., 1.], vec![0., 0.]], vec![h, 0.]);
+        let mut a = convert_spec(&s, Dual2::<1>::from_f64);
+        a.interbank_liabilities[0][1] = Dual2::variable(1., 0);
+        let r = try_solve_systemic_clearing_branch(&a, branch, &cfg).unwrap();
+        // An additional loan L makes total shortfall L and external loss H L/(H+L).
+        let share = h / (h + 1.);
+        assert_eq!(r.regimes[0], NodeRegime::Defaulting);
+        for (v, w) in [
+            (r.total_payment_shortfall.val, 1.),
+            (r.total_payment_shortfall.d1[0], 1.),
+            (r.external_creditor_shortfall.val, share),
+            (r.external_creditor_shortfall.d1[0], share * share),
+            (
+                r.external_creditor_shortfall.d2[0][0] * h,
+                -2. * share.powi(3),
+            ),
+        ] {
+            assert!((v - w).abs() < 2e-12, "{h:e} {v} vs {w}");
+        }
+
+        // A unit CCP cash call instead leaves one unit of defaulted external
+        // debt, plus the other institution's own half-unit of unpaid debt.
+        s.interbank_liabilities[0][1] = 0.;
+        s.external_liabilities[1] = 0.5;
+        s.ccp_waterfall = Some(CcpWaterfallSpec {
+            member_default_loss: vec![0., 1.],
+            initial_margin: vec![0.; 2],
+            default_fund: vec![2., 0.],
+            vmgh_eligible_gains: vec![],
+            vmgh_haircut_cap: 0.,
+            skin_in_the_game: 0.,
+            assessment_caps: vec![],
+            vmgh_placement: VmghPlacement::BeforeMutualization,
+        });
+        let r = try_solve_systemic_clearing_branch(&s, branch, &cfg).unwrap();
+        assert_eq!(r.ccp_waterfall_drain, 1.);
+        assert!((r.total_payment_shortfall - 1.5).abs() < 2e-12);
+        assert!((r.external_creditor_shortfall - 1.5).abs() < 2e-12);
+        assert!((r.total_systemic_loss - 2.5).abs() < 2e-12);
+    }
+}
+
+#[test]
+fn nested_recovery_satisfies_both_reciprocal_default_equations() {
+    type J = ql_ad::Jet1<Dual2<1>>;
+    let net = base_eisenberg_noe_spec(vec![0.3; 2], vec![vec![0., 1.], vec![1., 0.]], vec![1.; 2]);
+    let mut s = convert_spec(&net, J::from_f64);
+    let x = J::variable(Dual2::variable(1., 0));
+    s.external_liabilities[0] = x;
+    let r = try_solve_systemic_clearing_firesale(&s, &Default::default()).unwrap();
+    for branch in [r.greatest, r.least] {
+        let a = branch.recovery_ratios[0];
+        let b = branch.recovery_ratios[1];
+        // (1+x)a = .3+b and 2b = .3+a imply a = .9/(1+2x).
+        assert!((a.dv.d2[0][0] + 8. / 15.).abs() < 1e-13);
+        assert!((b.dv.d2[0][0] + 4. / 15.).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn coupled_clearing_separates_funded_and_unfunded_cycles() {
+    // All assets of the first pair are sold. Only an unendowed second
+    // pair admits distinct circular payments. Its maximum gap is ten.
+    for h in [1., 1e8, 1e16] {
+        for endowment in [0., 1.] {
+            let mut s = base_eisenberg_noe_spec(
+                vec![10., 10., endowment, 0.],
+                vec![
+                    vec![0., h, 0., 0.],
+                    vec![h, 0., 0., 0.],
+                    vec![0., 0., 0., 5.],
+                    vec![0., 0., 5., 0.],
+                ],
+                vec![100., 100., 0., 0.],
+            );
+            s.illiquid_holdings = vec![vec![10.], vec![10.], vec![0.], vec![0.]];
+            s.initial_prices = vec![1.];
+            s.impact_gamma = vec![0.01];
+            let r = try_solve_systemic_clearing_firesale(&s, &Default::default()).unwrap();
+            let multiple = endowment == 0.;
+            assert_eq!(r.has_multiple_equilibria, multiple);
+            assert_eq!(r.multiplicity_gap_l1, if multiple { 10. } else { 0. });
+            assert_eq!(r.greatest.payments[2..], [5.; 2]);
+            assert_eq!(
+                r.least.payments[2..],
+                if multiple { [0.; 2] } else { [5.; 2] }
+            );
+            for br in [r.greatest, r.least] {
+                let cash = 10. + 10. * (-0.2_f64).exp();
+                for &paid in &br.external_payments[..2] {
+                    assert!((paid - cash).abs() < 2e-12);
+                }
+                assert!(br.flow_of_funds_residual.abs() < 2e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn reciprocal_default_preserves_the_creditors_cash_threshold() {
+    for h in [1e4, 1e16, 1e19, 1e100] {
+        let mut s = base_eisenberg_noe_spec(
+            vec![10., 200.],
+            vec![vec![0., h], vec![h, 0.]],
+            vec![100.; 2],
+        );
+        // A misses 90. Its creditor B loses 90 H/(100+H), even when
+        // the rounded recovery ratio of A is 1.
+        let r = try_solve_systemic_clearing_firesale(&s, &Default::default()).unwrap();
+        assert!(!r.has_multiple_equilibria);
+        for br in [r.greatest, r.least] {
+            assert_eq!(
+                br.regimes,
+                [NodeRegime::Defaulting, NodeRegime::SolventNoLiquidation]
+            );
+            let external = 90. * 100. / (100. + h);
+            assert!((br.equities[1] - 10. - external).abs() < 2e-12);
+            assert!((br.external_creditor_shortfall / external - 1.).abs() < 2e-12);
+            assert!((br.total_payment_shortfall - 90.).abs() < 2e-12);
+            assert!(br.flow_of_funds_residual.abs() < 2e-12);
+        }
+        // Five units less than required in aggregate. Both must default.
+        s.liquid_buffers[1] = 185.;
+        let r = try_solve_systemic_clearing_firesale(&s, &Default::default()).unwrap();
+        assert!(!r.has_multiple_equilibria);
+        for br in [r.greatest, r.least] {
+            assert_eq!(br.regimes, [NodeRegime::Defaulting; 2]);
+            assert!((br.external_creditor_shortfall - 5.).abs() < 2e-12);
+            assert!((br.total_payment_shortfall / (h + 100.) - 0.05).abs() < 2e-12);
+        }
+    }
+}
+
+#[test]
+fn fire_sale_risk_survives_large_reciprocal_notional_and_ccp_debt() {
+    type J = Dual2<3>;
+    let cfg = SystemicClearingConfig {
+        regime_boundary_tol: 0.,
+        ..Default::default()
+    };
+    for h in [100., 1e8, 1e16, 1e100] {
+        for assessment in [false, true] {
+            let mut s = base_eisenberg_noe_spec(
+                vec![10.; 2],
+                vec![vec![0., h], vec![h, 0.]],
+                vec![100.; 2],
+            );
+            s.illiquid_holdings = vec![vec![10.]; 2];
+            s.initial_prices = vec![1.];
+            s.impact_gamma = vec![0.01];
+            if assessment {
+                s.ccp_waterfall = Some(CcpWaterfallSpec {
+                    member_default_loss: vec![60.; 2],
+                    initial_margin: vec![10.; 2],
+                    default_fund: vec![0.; 2],
+                    vmgh_eligible_gains: vec![],
+                    vmgh_haircut_cap: 0.,
+                    skin_in_the_game: 0.,
+                    assessment_caps: vec![200.; 2],
+                    vmgh_placement: VmghPlacement::AfterDefaulterIm,
+                });
+            }
+            let mut active = convert_spec(&s, J::from_f64);
+            let e = J::variable(10., 0);
+            let loan = J::variable(1., 1) * h;
+            let gamma = J::variable(0.01, 2);
+            active.liquid_buffers.fill(e);
+            active.impact_gamma[0] = gamma;
+            active.interbank_liabilities[0][1] = loan;
+            active.interbank_liabilities[1][0] = loan;
+            // Each assessment uses cash first. The remainder is pari passu
+            // with external claims. Reciprocal payments cancel exactly.
+            let v = 10. * (-20. * gamma).exp();
+            let ratio = if assessment {
+                v / (150. - e)
+            } else {
+                (e + v) / 100.
+            };
+            let loss = 2. * (loan + 100.) * (1. - ratio);
+            for branch in [
+                ClearingEquilibriumBranch::Greatest,
+                ClearingEquilibriumBranch::Least,
+            ] {
+                let r = try_solve_systemic_clearing_branch(&active, branch, &cfg).unwrap();
+                for (got, want) in [
+                    (r.recovery_ratios[0], ratio),
+                    (r.total_payment_shortfall, loss),
+                ] {
+                    let lanes = |u: J| {
+                        std::iter::once(u.val)
+                            .chain(u.d1)
+                            .chain(u.d2.into_iter().flatten())
+                    };
+                    for (g, w) in lanes(got).zip(lanes(want)) {
+                        assert!((g - w).abs() < 1e-10 * (1. + w.abs()), "{h:e} {g} vs {w}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_large_loan_keeps_the_partial_sale_price_jacobian() {
+    let cfg = SystemicClearingConfig {
+        regime_boundary_tol: 0.,
+        ..Default::default()
+    };
+    for h in [1e4, 1e14, 1e19, 1e100] {
+        let mut s = base_eisenberg_noe_spec(
+            vec![10., 88.],
+            vec![vec![0., h], vec![h, 0.]],
+            vec![100., 0.],
+        );
+        s.illiquid_holdings = vec![vec![0.], vec![5.]];
+        s.initial_prices = vec![1.];
+        s.impact_gamma = vec![0.01];
+        s.impact_model = PriceImpactModel::ClippedLinear;
+        let mut z = convert_spec(&s, Dual2::<1>::from_f64);
+        z.liquid_buffers[0] = Dual2::variable(10., 0);
+        // Solvent B sells just enough to meet its funding gap. With
+        // S = 1 - 0.01 Q and S Q = gap, the upper root clears.
+        let share = h / (100. + h);
+        let root = (1. - 0.04 * (90. * share - 88.)).sqrt();
+        let r = try_solve_systemic_clearing_branch(&z, ClearingEquilibriumBranch::Greatest, &cfg)
+            .unwrap();
+        let p = r.clearing_prices[0];
+        assert!((p.val - 0.5 * (1. + root)).abs() < 2e-12);
+        assert!((p.d1[0] - 0.01 * share / root).abs() < 2e-12);
+        assert!((p.d2[0][0] + 2. * (0.01 * share).powi(2) / root.powi(3)).abs() < 2e-12);
+    }
+}
+
+#[test]
+fn surviving_members_pay_the_used_ccp_tranche_even_at_extreme_scales() {
+    for (loss, pool, cap) in [
+        (1e-300, 1e200, 1e-200),
+        (1e-180, 1e200, 1.),
+        (1., 1e308, 1.),
+    ] {
+        let mut s = base_eisenberg_noe_spec(
+            vec![0., 3. * loss, 4. * loss],
+            vec![vec![0.; 3]; 3],
+            vec![loss, 0., 0.],
+        );
+        let ratio = if pool == 1e308 { 1. } else { 3. };
+        let amounts = vec![0., pool, ratio * pool];
+        for stage in 0..3 {
+            s.ccp_waterfall = Some(CcpWaterfallSpec {
+                member_default_loss: vec![loss, 0., 0.],
+                initial_margin: vec![0.; 3],
+                default_fund: if stage == 1 {
+                    amounts.clone()
+                } else {
+                    vec![0.; 3]
+                },
+                vmgh_eligible_gains: if stage == 0 { amounts.clone() } else { vec![] },
+                vmgh_haircut_cap: cap,
+                skin_in_the_game: 0.,
+                assessment_caps: if stage == 2 { amounts.clone() } else { vec![] },
+                vmgh_placement: VmghPlacement::AfterDefaulterIm,
+            });
+            let mut z = convert_spec(&s, Dual2::<1>::from_f64);
+            z.ccp_waterfall.as_mut().unwrap().member_default_loss[0] = Dual2::variable(loss, 0);
+            let r = try_solve_systemic_clearing_branch(
+                &z,
+                ClearingEquilibriumBranch::Greatest,
+                &Default::default(),
+            )
+            .unwrap();
+            let out = r.ccp_outcome.unwrap();
+            assert!((r.ccp_waterfall_drain.val / loss - 1.).abs() < 2e-12);
+            assert!((r.ccp_waterfall_drain.d1[0] - 1.).abs() < 2e-12);
+            for (p, w) in
+                out.member_ccp_charges
+                    .iter()
+                    .zip([0., 1. / (1. + ratio), ratio / (1. + ratio)])
+            {
+                assert!((p.val / loss - w).abs() < 2e-12);
+                assert!((p.d1[0] - w).abs() < 2e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn positive_external_cash_survives_normalization_underflow() {
+    // Dividing the source and outside claim by H first gives 0/0.
+    let h = 1e50;
+    let s = base_eisenberg_noe_spec(
+        vec![1e-301; 2],
+        vec![vec![0., h], vec![h, 0.]],
+        vec![1e-300; 2],
+    );
+    let r = try_solve_systemic_clearing_firesale(&s, &Default::default()).unwrap();
+    assert!(!r.has_multiple_equilibria);
+    for br in [r.greatest, r.least] {
+        assert!((br.recovery_ratios[0] - 0.1).abs() < 2e-14);
+        assert!((br.external_payments[1] / 1e-301 - 1.).abs() < 2e-14);
+    }
+}
+
+#[test]
+fn a_change_in_sale_price_reaches_the_creditor_before_convergence() {
+    // At H = 1e20 the debtor's displayed ratio stays at 1 even as the
+    // price moves. Its sale of X units raises X S, reducing the creditor's
+    // funding gap by that amount. The combined sale is gap/S.
+    let h = 1e20;
+    let gap = 24.999999;
+    let mut s = base_eisenberg_noe_spec(
+        vec![10., 90. - gap],
+        vec![vec![0., h], vec![h, 0.]],
+        vec![100., 0.],
+    );
+    s.initial_prices = vec![1.];
+    s.impact_gamma = vec![0.01];
+    s.impact_model = PriceImpactModel::ClippedLinear;
+    let upper = 0.5 * (1. + (1. - 0.04 * gap).sqrt());
+    let cfg = SystemicClearingConfig {
+        max_iterations: 40,
+        ..Default::default()
+    };
+    for x in [0., 0.2] {
+        s.illiquid_holdings = vec![vec![x], vec![60.]];
+        let r = try_solve_systemic_clearing_branch(&s, ClearingEquilibriumBranch::Greatest, &cfg)
+            .unwrap();
+        assert!((r.clearing_prices[0] - upper).abs() < 2e-11);
+        assert!(r.flow_of_funds_residual.abs() < 2e-12);
+    }
+}

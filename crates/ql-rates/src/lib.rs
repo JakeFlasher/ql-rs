@@ -53,6 +53,7 @@ pub use dated_swaption::*;
 pub mod dated_swaption_surface;
 pub use dated_swaption_surface::*;
 
+mod gaussian_spline;
 mod swaption_grid;
 
 pub mod dated_swap_index;
@@ -125,6 +126,21 @@ pub(crate) fn positive_period_months(p: ql_time::Period) -> Option<i32> {
     m.filter(|&n| n >= 1)
 }
 
+// A coupon fixing is required before today, optional today and
+// unavailable after today, independently of the model time convention.
+pub(crate) fn observed_fixing<T, E>(
+    fixing_date: ql_time::Date,
+    as_of: ql_time::Date,
+    fixing: Option<T>,
+    missing: E,
+) -> Result<Option<T>, E> {
+    match fixing_date.cmp(&as_of) {
+        std::cmp::Ordering::Less => fixing.map(Some).ok_or(missing),
+        std::cmp::Ordering::Equal => Ok(fixing),
+        std::cmp::Ordering::Greater => Ok(None),
+    }
+}
+
 #[inline]
 pub(crate) fn checked_discount_factor<T: ql_ad::Real, E>(
     curve: &(impl ql_curves::YieldTermStructure<T> + ?Sized),
@@ -182,8 +198,8 @@ pub use average_ois_and_bma::*;
 pub mod knockout_swap_and_rate_digital;
 pub use knockout_swap_and_rate_digital::*;
 
-mod jet;
-
+mod smile_calibration;
+mod sv_cheyette;
 pub mod sv_cheyette_swaption_cms;
 pub use sv_cheyette_swaption_cms::*;
 

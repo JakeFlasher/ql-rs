@@ -104,6 +104,17 @@ fn standard_dates_and_distinct_wednesday_endpoint_rules() {
 
 #[test]
 fn adjusted_collisions_keep_endpoint_and_regular_flags() {
+    // Saturday's explicit first boundary rolls back onto the Friday start.
+    // The remaining short period still needs a nominal monthly reference.
+    for rule in [R::Forward, R::Backward] {
+        check(
+            builder(20250103, 20250122, 1, rule)
+                .first_date(Some(d(20250104)))
+                .convention(B::Preceding),
+            &[20250103, 20250122],
+            &[false],
+        );
+    }
     // The EOM roll of May 2020 (June 1) coincides with unadjusted termination.
     check(
         builder(20200131, 20200601, 1, R::Forward)
@@ -124,6 +135,72 @@ fn adjusted_collisions_keep_endpoint_and_regular_flags() {
         daily,
         &[20120117, 20120118, 20120119, 20120120, 20120123, 20120124],
         &[true; 5],
+    );
+}
+
+#[test]
+fn termination_roll_is_applied_only_to_the_contractual_end() {
+    // Sunday is a valid unadjusted boundary even though its following roll
+    // coincides with Monday's final payment.
+    for rule in [R::Forward, R::Backward] {
+        check(
+            builder(20250105, 20250106, 1, rule).termination_convention(B::Following),
+            &[20250105, 20250106],
+            &[false],
+        );
+        check(
+            builder(20250103, 20250104, 1, rule)
+                .convention(B::Preceding)
+                .termination_convention(B::Unadjusted),
+            &[20250103, 20250104],
+            &[false],
+        );
+    }
+    check(
+        builder(20250102, 20250203, 1, R::Forward).termination_convention(B::Following),
+        &[20250102, 20250202, 20250203],
+        &[true, false],
+    );
+    check(
+        builder(20250430, 20250602, 1, R::Forward)
+            .end_of_month(true)
+            .termination_convention(B::Following),
+        &[20250430, 20250531, 20250602],
+        &[true, false],
+    );
+    let daily = |rule, end| {
+        ScheduleBuilder::new(
+            d(20250102),
+            d(end),
+            Period::Days(1),
+            Arc::new(BitsetCalendar::weekend_only()),
+        )
+        .rule(rule)
+    };
+    for rule in [R::Forward, R::Backward] {
+        check(
+            daily(rule, 20250104)
+                .convention(B::Preceding)
+                .termination_convention(B::Unadjusted),
+            &[20250102, 20250103, 20250104],
+            &[true, true],
+        );
+        // The Sunday termination rolls across both Saturday and Friday.
+        check(
+            daily(rule, 20250105)
+                .convention(B::Unadjusted)
+                .termination_convention(B::Preceding),
+            &[20250102, 20250103],
+            &[true],
+        );
+    }
+    // A genuinely coincident interior roll is still collapsed.
+    check(
+        builder(20250102, 20250203, 1, R::Forward)
+            .convention(B::Following)
+            .termination_convention(B::Unadjusted),
+        &[20250102, 20250203],
+        &[true],
     );
 }
 

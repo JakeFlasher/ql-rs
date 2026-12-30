@@ -2,20 +2,14 @@
 //! Formulas follow the Goldman--Sosin--Gatto and Conze--Viswanathan
 //! implementations used by QuantLib's analytic lookback engines.
 
-use crate::digital_american::exp_power_times_norm_cdf;
+use crate::digital_american::touch_probability;
+use crate::equity_decision_law::log_ratio;
 use ql_ad::Real;
 use ql_instruments::OptionType;
-use ql_math::norm_cdf;
+use ql_vol::black_scholes_price;
 
-const BGK_BETA: f64 = 0.5825971579390107;
-
-#[inline]
-fn degenerate_std<T: Real>(vol: T, expiry: T) -> bool {
-    expiry.val() <= 0.0
-        || vol.val() <= 0.0
-        || (vol * vol).val() <= f64::MIN_POSITIVE
-        || (vol.abs() * expiry.max_val(T::zero()).sqrt()).val() <= 1e-150
-}
+use ql_vol::lookback::DiscreteShift;
+pub(crate) use ql_vol::lookback::discrete_shift;
 
 #[inline]
 pub(super) fn intrinsic_payoff<T: Real>(lhs: T, rhs: T, option_type: OptionType) -> T {
@@ -26,105 +20,36 @@ pub(super) fn intrinsic_payoff<T: Real>(lhs: T, rhs: T, option_type: OptionType)
     }
 }
 
-#[inline]
-fn degenerate_floating_lookback<T: Real>(
+// Keep the product residual when lambda times the historical fixing rounds
+// to the same cash value as spot. The option compares these before rounding.
+pub(crate) fn locked_floating_payoff<T: Real>(
     spot: T,
     extremum: T,
-    rate: T,
-    dividend: T,
-    expiry: T,
-    option_type: OptionType,
+    lambda: T,
+    growth: T,
+    width: T,
+    discount: T,
+    side: OptionType,
 ) -> T {
-    if expiry.val() <= 0.0 {
-        return intrinsic_payoff(spot, extremum, option_type);
-    }
-    let fwd = spot * ((rate - dividend) * expiry).exp();
-    let dr = (-rate * expiry).exp();
-    if option_type.is_call() {
-        (fwd - extremum.min_val(spot).min_val(fwd)).max_val(T::zero()) * dr
+    let strike = lambda * extremum;
+    let forward = spot * growth.exp();
+    let gap = if growth.val().abs() < 0.5 {
+        spot.mul_add(growth.exp_m1(), (-lambda).mul_add(extremum, spot))
     } else {
-        (extremum.max_val(spot).max_val(fwd) - fwd).max_val(T::zero()) * dr
+        (-lambda).mul_add(extremum, forward)
+    };
+    if width.val() == 0. && !width.has_nonzero_derivative_lanes() {
+        return discount * intrinsic_payoff(gap, T::zero(), side);
     }
-}
-
-#[inline]
-fn degenerate_fixed_lookback<T: Real>(
-    spot: T,
-    extremum: T,
-    strike: T,
-    rate: T,
-    dividend: T,
-    expiry: T,
-    option_type: OptionType,
-) -> T {
-    if expiry.val() <= 0.0 {
-        return intrinsic_payoff(extremum, strike, option_type);
-    }
-    let fwd = spot * ((rate - dividend) * expiry).exp();
-    let dr = (-rate * expiry).exp();
-    if option_type.is_call() {
-        (extremum.max_val(spot).max_val(fwd) - strike).max_val(T::zero()) * dr
-    } else {
-        (strike - extremum.min_val(spot).min_val(fwd)).max_val(T::zero()) * dr
-    }
-}
-
-/// Taylor coefficients `[g_1, ..., g_7]` of `g(lambda) = exp(alpha * lambda) * Phi(y0 + c * lambda)`
-/// around `lambda = 0`, where `g(lambda) = Phi(y0) + sum_{m=1}^7 g_m * lambda^m + O(lambda^8)`.
-#[inline]
-fn exp_cdf_taylor_coeffs<T: Real>(alpha: T, y0: T, c: T) -> [T; 7] {
-    let c0 = y0.norm_cdf();
-    let n0 = y0.norm_pdf();
-    let y2 = y0 * y0;
-    let c2 = c * c;
-    let c3 = c2 * c;
-    let c4 = c2 * c2;
-    let c5 = c4 * c;
-    let c6 = c3 * c3;
-    let c7 = c6 * c;
-    let a = [
-        c0,
-        c * n0,
-        -y0 * c2 * n0 * 0.5,
-        (y2 - T::one()) * c3 * n0 / 6.0,
-        y0 * (T::from_f64(3.0) - y2) * c4 * n0 / 24.0,
-        (y2 * (y2 - T::from_f64(6.0)) + T::from_f64(3.0)) * c5 * n0 / 120.0,
-        -y0 * (y2 * (y2 - T::from_f64(10.0)) + T::from_f64(15.0)) * c6 * n0 / 720.0,
-        (y2 * (y2 * (y2 - T::from_f64(15.0)) + T::from_f64(45.0)) - T::from_f64(15.0)) * c7 * n0
-            / 5040.0,
-    ];
-    let mut e = [T::one(); 8];
-    for j in 1..=7 {
-        e[j] = e[j - 1] * alpha / (j as f64);
-    }
-    let mut g = [T::zero(); 7];
-    for m in 1..=7 {
-        let mut sum = T::zero();
-        for k in 0..=m {
-            sum += e[m - k] * a[k];
-        }
-        g[m - 1] = sum;
-    }
-    g
-}
-
-/// Evaluates `(exp(-lns * lambda) * Phi(y0 + c1 * lambda) - exp(0.5 * std^2 * lambda) * Phi(y0 - c1 * lambda)) / lambda`
-/// via its analytic Hermite-exponential Taylor series around `lambda = 0`.
-#[inline]
-fn lookback_carry_quotient_taylor<T: Real>(lambda: T, lns: T, std: T, y0: T, c1: T) -> T {
-    let g1 = exp_cdf_taylor_coeffs(-lns, y0, c1);
-    let g2 = exp_cdf_taylor_coeffs(T::from_f64(0.5) * std * std, y0, -c1);
-    let mut acc = g1[6] - g2[6];
-    for m in (0..6).rev() {
-        acc = acc * lambda + (g1[m] - g2[m]);
-    }
-    acc
-}
-
-#[inline]
-fn use_lookback_taylor(lambda_abs: f64, lns_abs: f64, std_val: f64) -> bool {
-    let scale = lns_abs.max(0.5 * std_val * std_val).max(std_val).max(1.0);
-    lambda_abs < 2.5e-2 && lambda_abs * scale < 0.15
+    ql_vol::black76_price_with_difference(
+        forward,
+        strike,
+        gap,
+        width,
+        T::one(),
+        discount,
+        side.is_call(),
+    )
 }
 
 /// Floating-strike continuous lookback. `extremum` is the running minimum
@@ -139,30 +64,16 @@ pub fn price_floating_lookback_continuous<T: Real>(
     expiry: T,
     option_type: OptionType,
 ) -> T {
-    if degenerate_std(vol, expiry) {
-        return degenerate_floating_lookback(spot, extremum, rate, dividend, expiry, option_type);
-    }
-    let eta = if option_type.is_call() { 1.0 } else { -1.0 };
-    let std = vol * expiry.sqrt();
-    let lambda = T::from_f64(2.0) * (rate - dividend) / (vol * vol);
-    let s = spot / extremum;
-    let lns = s.ln();
-    let d0 = lns / std + T::from_f64(0.5) * std;
-    let d1 = d0 + T::from_f64(0.5) * lambda * std;
-    let et = T::from_f64(eta);
-    let n1 = (et * d1).norm_cdf();
-    let n2 = (et * (d1 - std)).norm_cdf();
-    let n4 = (-et * d1).norm_cdf();
-    let dr = (-rate * expiry).exp();
-    let dq = (-dividend * expiry).exp();
-    let ratio = if use_lookback_taylor(lambda.val().abs(), lns.val().abs(), std.val()) {
-        let y0 = -et * d0;
-        let c1 = et * std * 0.5;
-        lookback_carry_quotient_taylor(lambda, lns, std, y0, c1)
-    } else {
-        (exp_power_times_norm_cdf(-lambda * lns, et * (-d1 + lambda * std)) - dq / dr * n4) / lambda
-    };
-    T::from_f64(eta) * (spot * dq * n1 - extremum * dr * n2 + spot * dr * ratio)
+    ql_instruments::price_continuous_lookback(
+        spot,
+        extremum,
+        None,
+        rate,
+        dividend,
+        vol,
+        expiry,
+        option_type,
+    )
 }
 
 /// Fixed-strike continuous lookback. `extremum` is the running maximum for a
@@ -178,56 +89,21 @@ pub fn price_fixed_lookback_continuous<T: Real>(
     expiry: T,
     option_type: OptionType,
 ) -> T {
-    if degenerate_std(vol, expiry) {
-        return degenerate_fixed_lookback(
-            spot,
-            extremum,
-            strike,
-            rate,
-            dividend,
-            expiry,
-            option_type,
-        );
-    }
-    let eta = if option_type.is_call() { 1.0 } else { -1.0 };
-    let std = vol * expiry.sqrt();
-    let lambda = T::from_f64(2.0) * (rate - dividend) / (vol * vol);
-    let dr = (-rate * expiry).exp();
-    let dq = (-dividend * expiry).exp();
-    let a_term = |m: T| {
-        let ss = spot / m;
-        let lns = ss.ln();
-        let d0 = lns / std + T::from_f64(0.5) * std;
-        let d1 = d0 + T::from_f64(0.5) * lambda * std;
-        let et = T::from_f64(eta);
-        let n1 = (et * d1).norm_cdf();
-        let n2 = (et * (d1 - std)).norm_cdf();
-        let n4 = (et * d1).norm_cdf();
-        let ratio = if use_lookback_taylor(lambda.val().abs(), lns.val().abs(), std.val()) {
-            let y0 = et * d0;
-            let c1 = -et * std * 0.5;
-            lookback_carry_quotient_taylor(lambda, lns, std, y0, c1)
-        } else {
-            (exp_power_times_norm_cdf(-lambda * lns, et * (d1 - lambda * std)) - dq / dr * n4)
-                / lambda
-        };
-        T::from_f64(eta) * (spot * dq * n1 - m * dr * n2 - spot * dr * ratio)
-    };
-    if option_type.is_call() {
-        if strike.val() <= extremum.val() {
-            a_term(extremum) + T::from_f64(eta) * dr * (extremum - strike)
-        } else {
-            a_term(strike)
-        }
-    } else if strike.val() >= extremum.val() {
-        a_term(extremum) + T::from_f64(eta) * dr * (extremum - strike)
-    } else {
-        a_term(strike)
-    }
+    ql_instruments::price_continuous_lookback(
+        spot,
+        extremum,
+        Some(strike),
+        rate,
+        dividend,
+        vol,
+        expiry,
+        option_type,
+    )
 }
 
-/// BGK continuity-corrected discrete floating lookback.  `observations` is
-/// the number of monitoring dates over the option life.
+/// Discrete floating lookback. The observed extremum includes spot. A
+/// positive count includes the terminal observation, which leaves this
+/// payoff unchanged. Apply BGK only if there are intermediate checks.
 #[allow(clippy::too_many_arguments)]
 pub fn price_floating_lookback_discrete<T: Real>(
     spot: T,
@@ -239,51 +115,44 @@ pub fn price_floating_lookback_discrete<T: Real>(
     option_type: OptionType,
     observations: usize,
 ) -> T {
-    // Apply the same non-positive/underflowing diffusion continuation before
-    // evaluating the discrete BGK monitoring shift.
-    if degenerate_std(vol, expiry) {
-        return degenerate_floating_lookback(spot, extremum, rate, dividend, expiry, option_type);
-    }
-    let dt = expiry / observations.max(1) as f64;
-    let shift = vol * dt.sqrt() * BGK_BETA;
-    let exp_shift = shift.exp();
-    let exp_neg_shift = T::one() / exp_shift;
-    let dr = (-rate * expiry).exp();
-    let dq = (-dividend * expiry).exp();
-    if option_type.is_call() {
-        let m0 = extremum.min_val(spot);
-        let k_adj = m0 * exp_neg_shift;
-        spot * dq - m0 * dr
-            + exp_shift
-                * price_fixed_lookback_continuous(
-                    spot,
-                    spot,
-                    k_adj,
-                    rate,
-                    dividend,
-                    vol,
-                    expiry,
-                    OptionType::Put,
-                )
-    } else {
-        let m0 = extremum.max_val(spot);
-        let k_adj = m0 * exp_shift;
-        m0 * dr - spot * dq
-            + exp_neg_shift
-                * price_fixed_lookback_continuous(
-                    spot,
-                    spot,
-                    k_adj,
-                    rate,
-                    dividend,
-                    vol,
-                    expiry,
-                    OptionType::Call,
-                )
-    }
+    ql_vol::lookback::discrete(
+        spot,
+        extremum,
+        None,
+        rate,
+        dividend,
+        vol,
+        expiry,
+        option_type.is_call(),
+        T::from_f64(observations as f64),
+    )
 }
 
-/// BGK continuity-corrected discrete fixed lookback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn floating_lookback_with_shift<T: Real>(
+    spot: T,
+    extremum: T,
+    rate: T,
+    dividend: T,
+    vol: T,
+    expiry: T,
+    option_type: OptionType,
+    shift: DiscreteShift<T>,
+) -> T {
+    ql_vol::lookback::floating_with_shift(
+        spot,
+        extremum,
+        rate,
+        dividend,
+        vol,
+        expiry,
+        option_type.is_call(),
+        shift,
+    )
+}
+
+/// Discrete fixed lookback. Count future checks after today's observation.
+/// A positive count includes expiry. BGK approximates intermediate checks.
 #[allow(clippy::too_many_arguments)]
 pub fn price_fixed_lookback_discrete<T: Real>(
     spot: T,
@@ -296,32 +165,17 @@ pub fn price_fixed_lookback_discrete<T: Real>(
     option_type: OptionType,
     observations: usize,
 ) -> T {
-    if degenerate_std(vol, expiry) {
-        return degenerate_fixed_lookback(
-            spot,
-            extremum,
-            strike,
-            rate,
-            dividend,
-            expiry,
-            option_type,
-        );
-    }
-    let dt = expiry / observations.max(1) as f64;
-    let shift = vol * dt.sqrt() * BGK_BETA;
-    let exp_shift = shift.exp();
-    let exp_neg_shift = T::one() / exp_shift;
-    if option_type.is_call() {
-        let m = extremum.max_val(spot) * exp_shift;
-        let k = strike * exp_shift;
-        exp_neg_shift
-            * price_fixed_lookback_continuous(spot, m, k, rate, dividend, vol, expiry, option_type)
-    } else {
-        let m = extremum.min_val(spot) * exp_neg_shift;
-        let k = strike * exp_neg_shift;
-        exp_shift
-            * price_fixed_lookback_continuous(spot, m, k, rate, dividend, vol, expiry, option_type)
-    }
+    ql_vol::lookback::discrete(
+        spot,
+        extremum,
+        Some(strike),
+        rate,
+        dividend,
+        vol,
+        expiry,
+        option_type.is_call(),
+        T::from_f64(observations as f64),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -340,71 +194,66 @@ pub struct HeynenKatPartialFractionalLookbackSpec<T: Real = f64> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeynenKatPartialFractionalLookbackReport<T: Real = f64> {
     pub full_floating_lookback_call: T,
+    /// Full-life monitoring with the supplied minimum multiplier.
     pub fractional_floating_lookback_call: T,
     pub fractional_premium_savings_pct: T,
+    /// Unit multiplier with minimum monitoring through the first date.
     pub heynen_kat_partial_window_call: T,
+    /// Call at the fixed strike. A lower bound for the full floating
+    /// call when the strike is at least the running minimum.
     pub vanilla_bs_call_lower_bound: T,
     pub expected_discounted_high_low_range: T,
+    /// Bermin extreme spread call on the increase in the running maximum
+    /// after the first date. The initial maximum belongs to the first period.
     pub hindsight_extreme_spread_option: T,
 }
 pub fn evaluate_heynen_kat_partial_fractional_lookback_and_extreme_spread<T: Real>(
     s: &HeynenKatPartialFractionalLookbackSpec<T>,
 ) -> HeynenKatPartialFractionalLookbackReport<T> {
-    let t = s.maturity_t2.max_val(T::from_f64(1e-8));
-    let t1 = s.monitoring_end_t1.max_val(T::from_f64(1e-8)).min_val(t);
-    let df = (-s.rate * t).exp();
-    let f = s.spot * ((s.rate - s.dividend_yield) * t).exp();
-    let sig = s.volatility.abs().max_val(T::from_f64(1e-8));
-    let st = sig * t.sqrt();
-    let k_fix = s.fixed_strike.max_val(T::from_f64(1e-8));
-    let d1 = ((f / k_fix).ln() + T::from_f64(0.5) * st * st) / st;
-    let d2 = d1 - st;
-    let van = df * (f * d1.norm_cdf() - k_fix * d2.norm_cdf()).max_val(T::zero());
-    let m_min = s.running_min.min_val(s.spot).max_val(T::from_f64(1e-8));
-    let m_max = s.running_max.max_val(s.spot);
-    let full = price_floating_lookback_continuous(
-        s.spot,
-        m_min,
-        s.rate,
-        s.dividend_yield,
-        sig,
-        t,
-        OptionType::Call,
-    )
-    .max_val(van);
-    let lam = s.fractional_multiplier_lambda.max_val(T::one());
-    let k_frac = lam * m_min;
-    let d1_f = ((f / k_frac).ln() + T::from_f64(0.5) * st * st) / st;
-    let d2_f = d1_f - st;
-    let van_frac = df * (f * d1_f.norm_cdf() - k_frac * d2_f.norm_cdf()).max_val(T::zero());
-    let reflection_bonus = (full - van).max_val(T::zero()) / (lam * lam);
-    let frac = (van_frac + reflection_bonus).min_val(full);
-    let w_part = (t1 / t).sqrt();
-    let partial = van + w_part * (full - van);
-    let save =
-        (full - frac).max_val(T::zero()) / full.max_val(T::from_f64(1e-8)) * T::from_f64(100.0);
-    let float_put = price_floating_lookback_continuous(
-        s.spot,
-        m_max,
-        s.rate,
-        s.dividend_yield,
-        sig,
-        t,
-        OptionType::Put,
-    );
+    use crate::partial_lookback_margrabe::{
+        ContinuousPartialFloatingLookbackSpec, price_continuous_partial_floating_lookback,
+    };
+    let t = s.maturity_t2.max_val(T::zero());
+    let t1 = s.monitoring_end_t1.max_val(T::zero()).min_val(t);
+    let (spot, r, q, v) = (s.spot, s.rate, s.dividend_yield, s.volatility.abs());
+    let m_min = s.running_min.min_val(spot);
+    let m_max = s.running_max.max_val(spot);
+    let full = price_floating_lookback_continuous(spot, m_min, r, q, v, t, OptionType::Call);
+    let floating = |lambda: T, end: T| {
+        if t.val() == 0. || v.val() == 0. {
+            let forward = |time: T| spot * ((r - q) * time).exp();
+            let m = m_min.min_val(forward(end));
+            return (-r * t).exp() * (forward(t) - lambda * m).max_val(T::zero());
+        }
+        price_continuous_partial_floating_lookback(&ContinuousPartialFloatingLookbackSpec {
+            option_type: OptionType::Call,
+            spot,
+            minmax: m_min,
+            lambda,
+            lookback_end: end,
+            expiry: t,
+            rate: r,
+            div_yield: q,
+            vol: v,
+        })
+        .unwrap_or_else(|_| T::from_f64(f64::NAN))
+    };
+    let frac = floating(s.fractional_multiplier_lambda.max_val(T::one()), t);
+    let partial = floating(T::one(), t1);
+    let save = if full.val() == 0. {
+        T::zero()
+    } else {
+        (full - frac) * 100. / full
+    };
+    let van = black_scholes_price(spot, s.fixed_strike, v, t, r, q, true);
+    let float_put = price_floating_lookback_continuous(spot, m_max, r, q, v, t, OptionType::Put);
     let exp_range = full + float_put;
-    let fixed_call = price_fixed_lookback_continuous(
-        s.spot,
-        m_max,
-        k_fix,
-        s.rate,
-        s.dividend_yield,
-        sig,
-        t,
-        OptionType::Call,
-    );
-    let spread_opt =
-        (fixed_call + float_put * (-k_fix / (s.spot + k_fix)).exp()).min_val(exp_range);
+    // (M_second - M_first)^+ = M_total - M_first. Subtract the initial
+    // maximum in both options to avoid cancelling two large cash levels.
+    let increase = |expiry| {
+        price_fixed_lookback_continuous(spot, m_max, m_max, r, q, v, expiry, OptionType::Call)
+    };
+    let spread_opt = increase(t) - (-r * (t - t1)).exp() * increase(t1);
     HeynenKatPartialFractionalLookbackReport {
         full_floating_lookback_call: full,
         fractional_floating_lookback_call: frac,
@@ -436,44 +285,137 @@ pub struct SheppShiryaevShrevePerpetualRussianReport<T: Real = f64> {
     pub mckean_perpetual_american_put_value: T,
     pub smooth_pasting_derivative_residual: T,
 }
+pub(crate) struct RussianValue<T> {
+    pub p: T,
+    pub n: T,
+    pub p_minus_one: T,
+    pub ratio: T,
+    pub boundary: T,
+    pub value: T,
+    pub delta_max: T,
+}
+
+// Roots p and −n of aγ²+(r−q−a)γ−r. Under the stock numeraire
+// and inverse price coordinate the corresponding roots are 1−p, 1+n.
+pub(crate) fn perpetual_maximum<T: Real>(spot: T, maximum: T, r: T, q: T, v: T) -> RussianValue<T> {
+    let m = maximum.max_val(spot);
+    let a = v * v * 0.5;
+    let inf = T::from_f64(f64::INFINITY);
+    if a.val() == 0. {
+        let p = if r.val() > q.val() { r / (r - q) } else { inf };
+        let n = if q.val() > r.val() { r / (q - r) } else { inf };
+        return RussianValue {
+            p,
+            n,
+            p_minus_one: p - 1.,
+            ratio: T::one(),
+            boundary: m,
+            value: m,
+            delta_max: T::one(),
+        };
+    }
+    let drawdown = log_ratio(spot, m);
+    if r.val() == 0. {
+        let p_minus_one = q / a;
+        let p = p_minus_one + 1.;
+        let tail = (p * drawdown).exp();
+        return RussianValue {
+            p,
+            n: T::zero(),
+            p_minus_one,
+            ratio: T::zero(),
+            boundary: T::zero(),
+            value: m * (T::one() + tail / p_minus_one),
+            delta_max: T::one() - tail,
+        };
+    }
+    let b = r - q - a;
+    let d = ql_math::scaled_math::hypot(b, v * (r * 2.).sqrt());
+    let (p, n) = if b.val() >= 0. {
+        (r * 2. / (d + b), (d + b) / (a * 2.))
+    } else {
+        ((d - b) / (a * 2.), r * 2. / (d - b))
+    };
+    let p_minus_one = if (r - q + a).val() >= 0. {
+        q * 2. / (d + (r - q + a))
+    } else {
+        p - 1.
+    };
+    // Exactly zero dividend is a historical finite scenario in this API.
+    // Preserve its regularization only at the singular point. The true
+    // perpetual value diverges as a positive dividend tends to zero.
+    let gap = if q.val() == 0. {
+        T::from_f64(1e-10)
+    } else {
+        p_minus_one
+    };
+    let span = p + n;
+    let log_boundary = if gap.val() < 1. {
+        (log_ratio(gap, p) - (T::one() / n).ln_1p()) / span
+    } else {
+        ((-T::one() / p).ln_1p() - (T::one() / n).ln_1p()) / span
+    };
+    let ratio = log_boundary.exp();
+    let boundary = ratio * m;
+    let (value, delta_max) = if spot.val() <= boundary.val() {
+        (m, T::one())
+    } else {
+        let y = drawdown - log_boundary;
+        let plus = n / span * (p * y).exp();
+        let minus = p / span * (-n * y).exp();
+        (
+            m * (plus + minus),
+            -minus * (n + 1.) * (span * drawdown).exp_m1(),
+        )
+    };
+    RussianValue {
+        p,
+        n,
+        p_minus_one,
+        ratio,
+        boundary,
+        value,
+        delta_max,
+    }
+}
+
+/// Shepp–Shiryaev maximum and McKean put. For positive rates and volatility
+/// the maximum claim diverges as q tends to zero. At q exactly zero the
+/// historical example uses a 1e-10 gap in the boundary calculation.
 pub fn price_shepp_shiryaev_shreve_perpetual_russian_and_mckean<T: Real>(
     s: &SheppShiryaevShrevePerpetualRussianSpec<T>,
 ) -> SheppShiryaevShrevePerpetualRussianReport<T> {
-    let sig2 = s.volatility * s.volatility;
-    let b = s.risk_free_rate - s.dividend_yield - sig2 / 2.0;
-    let disc = (b * b + sig2 * s.risk_free_rate * 2.0)
-        .max_val(T::zero())
-        .sqrt();
-    let g1 = (-b - disc) / sig2.max_val(T::from_f64(1e-10));
-    let g2 = (-b + disc) / sig2.max_val(T::from_f64(1e-10));
-    let g2_m1 = (g2 - T::one()).max_val(T::from_f64(1e-10));
-    let neg_g1 = (-g1).max_val(T::from_f64(1e-10));
-    let ratio_roots = (g2 * (T::one() - g1)) / (neg_g1 * g2_m1);
-    let z = ratio_roots.pow(-T::one() / (g2 - g1).max_val(T::from_f64(1e-10)));
-    let ratio = (s.spot / s.running_max.max_val(T::from_f64(1e-10))).max_val(T::from_f64(1e-10));
-    let russian = if ratio.val() <= z.val() {
-        s.running_max
+    let x = perpetual_maximum(
+        s.spot,
+        s.running_max,
+        s.risk_free_rate,
+        s.dividend_yield,
+        s.volatility,
+    );
+    let (k, n) = (s.fixed_put_strike, x.n);
+    let (boundary, put, residual) = if n.val() == 0. {
+        (T::zero(), k, T::zero())
+    } else if !n.val().is_finite() || k.val() == 0. {
+        (k, (k - s.spot).max_val(T::zero()), T::zero())
     } else {
-        let u = ratio / z;
-        s.running_max * (g2 * u.pow(g1) - g1 * u.pow(g2)) / (g2 - g1).max_val(T::from_f64(1e-10))
-    };
-    let boundary = s.fixed_put_strike * g1 / (g1 - T::one());
-    let put = if s.spot <= boundary {
-        s.fixed_put_strike - s.spot
-    } else {
-        (s.fixed_put_strike - boundary) * (s.spot / boundary).pow(g1)
+        let boundary = k * (n / (n + 1.));
+        let premium = k / (n + 1.);
+        let put = if s.spot.val() <= boundary.val() {
+            k - s.spot
+        } else {
+            premium * (-n * log_ratio(s.spot, boundary)).exp()
+        };
+        (boundary, put, (T::one() - n * (premium / boundary)).abs())
     };
     SheppShiryaevShrevePerpetualRussianReport {
-        quadratic_root_gamma1: g1,
-        quadratic_root_gamma2: g2,
-        russian_optimal_stopping_ratio_z_star: z,
-        russian_critical_spot_boundary: s.running_max * z,
-        perpetual_russian_option_value: russian.max_val(s.running_max),
+        quadratic_root_gamma1: -n,
+        quadratic_root_gamma2: x.p,
+        russian_optimal_stopping_ratio_z_star: x.ratio,
+        russian_critical_spot_boundary: x.boundary,
+        perpetual_russian_option_value: x.value,
         mckean_perpetual_put_free_boundary: boundary,
-        mckean_perpetual_american_put_value: put.max_val(T::zero()),
-        smooth_pasting_derivative_residual: (g1 * (s.fixed_put_strike - boundary) / boundary
-            + T::one())
-        .abs(),
+        mckean_perpetual_american_put_value: put,
+        smooth_pasting_derivative_residual: residual,
     }
 }
 // Haug (2007) & Goldman–Sosin–Gatto (1979) Floating-Strike & Fixed-Strike
@@ -497,6 +439,7 @@ pub struct GoldmanSosinGattoLookbackReport<T: Real = f64> {
     pub floating_strike_lookback_put: T,
     pub fixed_strike_lookback_call: T,
     pub reflection_principle_bonus_value: T,
+    /// Undefined (NaN) when the vanilla call has zero value.
     pub lookback_over_vanilla_ratio: T,
     pub minimum_reset_sensitivity: T,
 }
@@ -504,57 +447,37 @@ pub struct GoldmanSosinGattoLookbackReport<T: Real = f64> {
 pub fn evaluate_goldman_sosin_gatto_lookback_reflection<T: Real>(
     spec: &GoldmanSosinGattoLookbackSpec<T>,
 ) -> GoldmanSosinGattoLookbackReport<T> {
-    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
-    let s_min = spec
-        .realized_minimum_smin
-        .max_val(T::from_f64(1e-4))
-        .min_val(s0);
+    let s0 = spec.spot_price_s0;
+    let s_min = spec.realized_minimum_smin.min_val(s0);
     let s_max = spec.realized_maximum_smax.max_val(s0);
-    let k = spec.fixed_strike_k.max_val(T::from_f64(1e-4));
-    let r = spec.risk_free_rate_r;
-    let q = spec.dividend_yield_q;
-    let b = (r - q).max_val(T::from_f64(0.005));
-    let v = spec.volatility_sigma.max_val(T::from_f64(1e-4));
-    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-    let std = v * t.sqrt();
-
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
-    let lam = T::from_f64(2.0) * b / (v * v);
-    let m_eff = s_max.max_val(k);
-    let ln_s0_smin = (s0 / s_min).ln();
-    let ln_s0_smax = (s0 / s_max).ln();
-    let ln_s0_meff = (s0 / m_eff).ln();
-    let b_t = b * t;
-    let half_v2_t = T::from_f64(0.5) * v * v * t;
-
-    // Goldman-Sosin-Gatto (1979) / Haug (2007, Ch. 2.1) Floating-Strike Lookback Call:
-    let a1 = (ln_s0_smin + b_t + half_v2_t) / std;
-    let a2 = a1 - std;
-    let a3 = (ln_s0_smin - b_t + half_v2_t) / std;
-    let cdf_a1 = norm_cdf(a1);
-
-    let vanilla_smin = s0 * df_q * cdf_a1 - s_min * df_r * norm_cdf(a2);
-    let refl_call = (s0 / lam) * ((s0 / s_min).pow(-lam) * df_r * norm_cdf(-a3) - df_q * cdf_a1);
-    let c_float = vanilla_smin + refl_call;
-
-    // Floating-Strike Lookback Put (struck at realized maximum S_max):
-    let b1 = (ln_s0_smax + b_t + half_v2_t) / std;
-    let b2 = b1 - std;
-    let b3 = (ln_s0_smax - b_t + half_v2_t) / std;
-    let p_float = s_max * df_r * norm_cdf(-b2) - s0 * df_q * norm_cdf(-b1)
-        + (s0 / lam) * (df_q * norm_cdf(b1) - (s0 / s_max).pow(-lam) * df_r * norm_cdf(b3));
-
-    // Conze-Viswanathan (1991) Fixed-Strike Lookback Call:
-    let e1 = (ln_s0_meff + b_t + half_v2_t) / std;
-    let e2 = e1 - std;
-    let e3 = (ln_s0_meff - b_t + half_v2_t) / std;
-    let cdf_e1 = norm_cdf(e1);
-    let c_fixed = (m_eff - k) * df_r + s0 * df_q * cdf_e1 - m_eff * df_r * norm_cdf(e2)
-        + (s0 / lam) * (df_q * cdf_e1 - (s0 / m_eff).pow(-lam) * df_r * norm_cdf(e3));
-
-    let ratio = c_float / vanilla_smin.max_val(T::from_f64(1e-4));
-    let min_sens = -df_r * norm_cdf(a2);
+    let (r, q, v, t) = (
+        spec.risk_free_rate_r,
+        spec.dividend_yield_q,
+        spec.volatility_sigma,
+        spec.maturity_years_t,
+    );
+    let vanilla = black_scholes_price(s0, s_min, v, t, r, q, true);
+    let c_float = price_floating_lookback_continuous(s0, s_min, r, q, v, t, OptionType::Call);
+    let p_float = price_floating_lookback_continuous(s0, s_max, r, q, v, t, OptionType::Put);
+    let c_fixed = price_fixed_lookback_continuous(
+        s0,
+        s_max,
+        spec.fixed_strike_k,
+        r,
+        q,
+        v,
+        t,
+        OptionType::Call,
+    );
+    let refl_call = c_float - vanilla;
+    let ratio = if vanilla.val() == 0. {
+        T::from_f64(f64::NAN)
+    } else {
+        c_float / vanilla
+    };
+    // The historical minimum matters only on paths with no lower reset.
+    let survival = touch_probability(s0, s_min, v, t, r - q, OptionType::Put, false);
+    let min_sens = -(-r * t).exp() * survival;
 
     GoldmanSosinGattoLookbackReport {
         floating_strike_lookback_call: c_float,

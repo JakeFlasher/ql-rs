@@ -8,6 +8,81 @@ mod allocation_suite {
     };
 
     #[test]
+    fn concentration_caps_accept_zero_risk_and_reject_invalid_hedges() {
+        use ql_ad::Dual;
+        use ql_portfolio::KalkbrenerAxiomaticAllocationSpec;
+        let c = Dual::<1>::from_value;
+        let mut s = KalkbrenerAxiomaticAllocationSpec {
+            expected_return: c(-0.03),
+            volatility: c(0.),
+            correlation: c(-1.),
+            risk_aversion: c(0.),
+            capital: c(1e6),
+            concentration_limit: c(0.5),
+        };
+        assert!(s.validate().is_ok());
+        s.correlation.d[0] = f64::NAN;
+        assert!(s.validate().is_err());
+        s.correlation = c(1.01);
+        assert!(s.validate().is_err());
+        s.correlation = c(0.2);
+        s.concentration_limit = c(-0.1);
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn cash_allocations_and_diversification_survive_extreme_weight_scales() {
+        use ql_ad::Dual;
+        use ql_portfolio::{
+            KalkbrenerAxiomaticAllocationSpec, evaluate_kalkbrener_axiomatic_allocation,
+        };
+        let c = Dual::<1>::from_value;
+        let close = |got: f64, expected: f64| {
+            assert!((got / expected - 1.).abs() < 1e-14, "{got} vs {expected}")
+        };
+        for (mu, vol, gamma, capital, amount) in [
+            (1e-300, 1e-100, 1e200, 1e300, 1.),
+            (-1e-300, 1e100, 1e-300, 1e200, -1.),
+            (1e-100, 1e130, 1., 1e200, 1e-160),
+            (100., 0.07, 1., 100., 50.),
+        ] {
+            let rho = 1_f64.next_down() * f64::signum(amount);
+            let r = evaluate_kalkbrener_axiomatic_allocation(&KalkbrenerAxiomaticAllocationSpec {
+                expected_return: c(mu),
+                volatility: c(vol),
+                correlation: c(rho),
+                risk_aversion: c(gamma),
+                capital: Dual::variable(1., 0) * capital,
+                concentration_limit: c(0.5),
+            });
+            for (cash, expected) in [
+                (r.optimal_allocation, amount),
+                (r.risk_contribution, amount * vol * rho),
+                (r.return_contribution, amount * mu),
+                (
+                    r.diversification_benefit,
+                    amount.abs() * vol * (1. - rho.abs()),
+                ),
+            ] {
+                close(cash.val, expected);
+                close(cash.d[0], expected);
+            }
+        }
+        // A volatility exposure can still be payable when its amount rounds to zero.
+        let r = evaluate_kalkbrener_axiomatic_allocation(&KalkbrenerAxiomaticAllocationSpec {
+            expected_return: c(1e-50),
+            volatility: c(1e90),
+            correlation: c(0.5),
+            risk_aversion: c(1.),
+            capital: Dual::variable(1., 0) * 1e-110,
+            concentration_limit: c(0.5),
+        });
+        assert_eq!(r.optimal_allocation.val, 0.);
+        close(r.risk_contribution.val, 5e-251);
+        close(r.diversification_benefit.d[0], 5e-251);
+    }
+
+    #[test]
     fn risk_parity_matches_budget_contributions() {
         let cov = vec![vec![0.04, 0.01], vec![0.01, 0.09]];
         let w = equal_risk_contribution_weights(&cov);
@@ -17,6 +92,547 @@ mod allocation_suite {
         let custom = risk_budgeting_weights(&cov, &[0.25, 0.75]);
         let (_, rc2) = euler_risk_contributions(&cov, &custom);
         assert!((rc2[0] / (rc2[0] + rc2[1]) - 0.25).abs() < 1e-10);
+    }
+
+    #[test]
+    fn common_covariance_preserves_binding_weights_and_their_risk() {
+        use ql_ad::Dual2;
+        let c = Dual2::<2>::from_value;
+        let covariance = [[21., 4., 0.], [4., 3., 1.], [0., 1., 2.]];
+        for offset in [0., 2_f64.powi(36)] {
+            let shift = Dual2::variable(offset, 0);
+            let result = try_box_constrained_markowitz_weights(&BoxConstrainedMarkowitzSpec {
+                covariance: covariance.map(|r| r.map(|x| shift + x).to_vec()).to_vec(),
+                expected_returns: vec![c(-4.), c(-15.), c(-4.)],
+                risk_aversion: c(1.),
+                lower_bounds: vec![c(0.); 3],
+                upper_bounds: vec![c(0.375), c(0.875), Dual2::variable(0.875, 1)],
+            })
+            .unwrap();
+            for (w, (weight, slope)) in result.iter().zip([(0.125, -1.), (0., 0.), (0.875, 1.)]) {
+                assert!((w.val - weight).abs() < 1e-12, "{result:?}");
+                assert_eq!(w.d1, [0., slope]);
+                assert_eq!(w.d2, [[0.; 2]; 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn robust_markowitz_prices_a_nearly_hedged_rank_one_factor() {
+        use ql_ad::Dual2;
+        use ql_portfolio::{RobustMarkowitzSpec, try_robust_markowitz_weights};
+        let fixed = Dual2::<1>::from_value;
+        for (a, b, mu) in [
+            (2_f64, 3., 0.9),
+            (2., 3., 4.75),
+            (10., 20., 29.73333333333333),
+        ] {
+            let v = a + b;
+            // Solve directly for factor exposure u = (a+b)*x-b without squaring the book.
+            let (mut lo, mut hi) = (-b, a);
+            for _ in 0..100 {
+                let u = (lo + hi) * 0.5;
+                let slope = 2. * (u + b) / v - 1. - mu + v * u / u.hypot(1e-8);
+                if slope > 0. {
+                    hi = u;
+                } else {
+                    lo = u;
+                }
+            }
+            let u = (lo + hi) * 0.5;
+            let norm = u.hypot(1e-8);
+            let d1 = 1. / (2. + v * v * 1e-16 / norm.powi(3));
+            let d2 = 3. * v.powi(3) * 1e-16 * u * d1.powi(3) / norm.powi(5);
+            let x = try_robust_markowitz_weights(&RobustMarkowitzSpec {
+                covariance: vec![vec![fixed(1.), fixed(0.)], vec![fixed(0.), fixed(1.)]],
+                return_uncertainty_cov: vec![
+                    vec![fixed(a * a), fixed(-a * b)],
+                    vec![fixed(-a * b), fixed(b * b)],
+                ],
+                expected_returns: vec![Dual2::variable(mu, 0), fixed(0.)],
+                risk_aversion: fixed(1.),
+                uncertainty_radius: fixed(1.),
+                lower_bounds: vec![fixed(0.); 2],
+                upper_bounds: vec![fixed(1.); 2],
+            })
+            .unwrap()[0];
+            assert!((x.val - (u + b) / v).abs() < 1e-13, "{x:?}");
+            assert!((x.d1[0] / d1 - 1.).abs() < 1e-5, "{x:?} versus {d1}");
+            assert!((x.d2[0][0] / d2 - 1.).abs() < 1e-5, "{x:?} versus {d2}");
+        }
+        // Move the factor itself. A 60-digit implicit solve of the same
+        // reduced derivative gives the sensitivities with respect to a.
+        let a = Dual2::variable(2., 0);
+        let x = try_robust_markowitz_weights(&RobustMarkowitzSpec {
+            covariance: vec![vec![fixed(1.), fixed(0.)], vec![fixed(0.), fixed(1.)]],
+            return_uncertainty_cov: vec![vec![a * a, -a * 3.], vec![-a * 3., fixed(9.)]],
+            expected_returns: vec![fixed(4.75), fixed(0.)],
+            risk_aversion: fixed(1.),
+            uncertainty_radius: fixed(1.),
+            lower_bounds: vec![fixed(0.); 2],
+            upper_bounds: vec![fixed(1.); 2],
+        })
+        .unwrap()[0];
+        assert!((x.d1[0] + 0.120000004638224).abs() < 1e-8);
+        assert!((x.d2[0][0] - 0.048000010822874).abs() < 1e-7);
+    }
+
+    #[test]
+    fn risk_parity_with_two_assets_is_independent_of_correlation() {
+        use ql_ad::Dual2;
+        let c = Dual2::<1>::from_value;
+        for rho in [-0.9999999999, -0.9999999, 0., 0.9] {
+            let cross = Dual2::variable(rho, 0) * 0.06;
+            let cov = [vec![c(0.04), cross], vec![cross, c(0.09)]];
+            let w = ql_portfolio::try_risk_budgeting_weights(&cov, &[c(0.5); 2]).unwrap();
+            assert!((w[0].val - 0.6).abs() < 1e-14);
+            assert_eq!(w[0].d1, [0.]);
+            assert_eq!(w[0].d2, [[0.]]);
+        }
+    }
+
+    #[test]
+    fn cvar_cash_translation_keeps_threshold_risk_and_asset_allocation() {
+        use ql_ad::Dual2;
+        use ql_portfolio::{MeanCvarSpec, try_mean_cvar_weights};
+        let c = Dual2::<2>::from_value;
+        let solve = |loss: f64| {
+            let shift = Dual2::variable(loss, 0);
+            try_mean_cvar_weights(&MeanCvarSpec {
+                scenario_returns: vec![vec![-shift - 1., -shift], vec![-shift, -shift - 2.]],
+                expected_returns: vec![Dual2::variable(0.1, 1), c(0.)],
+                risk_aversion: c(1.),
+                confidence: 0.96,
+                smoothing_eps: 1e-5,
+                lower_bounds: vec![c(0.); 2],
+                upper_bounds: vec![c(1.); 2],
+            })
+            .unwrap()
+        };
+        let base = solve(0.);
+        for shift in [-1e12, 1e8, 1e11, 1e12] {
+            let result = solve(shift);
+            assert_eq!(result.weights.len(), base.weights.len());
+            for (a, b) in result.weights.iter().zip(&base.weights) {
+                assert_eq!(a.into_parts(), b.into_parts());
+            }
+            for (x, y) in [
+                (result.cvar, base.cvar),
+                (result.var_threshold, base.var_threshold),
+            ] {
+                assert_eq!(x.val, y.val + shift);
+                assert_eq!(x.d1, [1., y.d1[1]]);
+                assert_eq!(x.d2, [[0., 0.], [0., y.d2[1][1]]]);
+            }
+        }
+    }
+
+    #[test]
+    fn checked_allocations_reject_invalid_covariances_in_any_units() {
+        use ql_portfolio::*;
+        for scale in [1.0, 1e-16] {
+            for cov in [
+                vec![vec![scale, 2. * scale], vec![2. * scale, scale]],
+                vec![vec![scale, 0.5 * scale], vec![0., scale]],
+            ] {
+                assert!(try_markowitz_minimum_variance_weights(&cov).is_err());
+                assert!(try_markowitz_tangency_weights(&cov, &[1., 1.]).is_err());
+                assert!(try_risk_budgeting_weights(&cov, &[0.5, 0.5]).is_err());
+                assert!(
+                    try_robust_markowitz_weights(&RobustMarkowitzSpec {
+                        covariance: vec![vec![1., 0.], vec![0., 1.]],
+                        return_uncertainty_cov: cov.clone(),
+                        expected_returns: vec![0., 0.],
+                        risk_aversion: 1.,
+                        uncertainty_radius: 0.1,
+                        lower_bounds: vec![0., 0.],
+                        upper_bounds: vec![1., 1.],
+                    })
+                    .is_err()
+                );
+                assert!(
+                    try_kelly_fractional_allocation(&KellyAllocationSpec {
+                        expected_returns: vec![0.06, 0.06],
+                        covariance: cov,
+                        risk_free_rate: 0.02,
+                        max_kelly_fraction: 1.,
+                        max_drawdown_limit: 0.2,
+                        drawdown_tail_prob: 0.05,
+                    })
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unconstrained_weights_are_invariant_to_units_and_keep_curvature() {
+        use ql_ad::Dual2;
+        use ql_portfolio::{
+            try_markowitz_minimum_variance_weights, try_markowitz_tangency_weights,
+        };
+        for scale in [1e-200, 1., 1e16, 1e200] {
+            let fixed = Dual2::<1>::from_value;
+            let var = Dual2::variable(4., 0);
+            let cov = [vec![var * scale, fixed(0.)], vec![fixed(0.), fixed(scale)]];
+            // First weight for a diagonal covariance is c / (variance + c).
+            for (c, weights) in [
+                (1., try_markowitz_minimum_variance_weights(&cov).unwrap()),
+                (
+                    2.,
+                    try_markowitz_tangency_weights(&cov, &[fixed(2.), fixed(1.)]).unwrap(),
+                ),
+            ] {
+                let d: f64 = 4. + c;
+                assert!((weights[0].val - c / d).abs() < 1e-13);
+                assert!((weights[0].d1[0] + c / d.powi(2)).abs() < 1e-13);
+                assert!((weights[0].d2[0][0] - 2. * c / d.powi(3)).abs() < 1e-13);
+            }
+        }
+    }
+
+    #[test]
+    fn risk_parity_keeps_a_nearly_offsetting_pair_and_its_correlation_risk() {
+        use ql_ad::{Dual2, Real, TapeScope};
+        use ql_portfolio::try_risk_budgeting_weights;
+        let c = Dual2::<1>::from_value;
+        for scale in [1., 1e-240, 1e240] {
+            for gap in [1e-8, 1e-10, 1e-12] {
+                let rho = Dual2::variable(gap - 1., 0);
+                let x = rho * scale;
+                let v = c(scale);
+                let z = c(0.);
+                let cov = [vec![v, x, z], vec![x, v, z], vec![z, z, v]];
+                let w = try_risk_budgeting_weights(&cov, &[c(1.); 3]).unwrap();
+                // Equal risk implies w0 = w1 and v*w2² = (v+x)*w0².
+                let s = ((v + x) / scale).sqrt();
+                let expected = s / (s + 2.);
+                assert!((w[0].val - w[1].val).abs() < 1e-14);
+                assert!((w[2].val / expected.val - 1.).abs() < 1e-10);
+                assert!((w[2].d1[0] / expected.d1[0] - 1.).abs() < 1e-10);
+                assert!((w[2].d2[0][0] / expected.d2[0][0] - 1.).abs() < 1e-10);
+            }
+        }
+        let _scope = TapeScope::guard();
+        let [v, x, z] = TapeScope::with_active(|t| [t.input(1.), t.input(-1.), t.input(0.)]);
+        let before = TapeScope::with_active(|t| t.len());
+        let singular = [vec![v, x, z], vec![x, v, z], vec![z, z, v]];
+        assert_eq!(
+            try_risk_budgeting_weights(&singular, &[v; 3]),
+            Err(AllocationError::SingularCovariance)
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+        let rho = TapeScope::with_active(|t| t.input(1e-10 - 1.));
+        let cov = [vec![v, rho, z], vec![rho, v, z], vec![z, z, v]];
+        let w = try_risk_budgeting_weights(&cov, &[v; 3]).unwrap();
+        let s = (1. + rho.val()).sqrt();
+        let slope = TapeScope::gradient_from(w[2]).gradient(rho);
+        assert!((slope * s * (2. + s).powi(2) - 1.).abs() < 1e-10);
+    }
+
+    #[test]
+    fn two_asset_risk_parity_handles_disparate_volatilities() {
+        for rho in [-0.3, 0.0, 0.8] {
+            let cov = [vec![1e-20, rho * 1e-10], vec![rho * 1e-10, 1.]];
+            for budget in [1., 1e308] {
+                let w = ql_portfolio::try_risk_budgeting_weights(&cov, &[budget; 2]).unwrap();
+                assert!((w[0] + w[1] - 1.).abs() < 1e-14);
+                assert!((w[1] / w[0] - 1e-10).abs() < 1e-22);
+            }
+        }
+    }
+
+    #[test]
+    fn risk_parity_keeps_a_small_positive_budget() {
+        let cov = [vec![1., 0.5], vec![0.5, 1.]];
+        let w = ql_portfolio::try_risk_budgeting_weights(&cov, &[1e-20, 1.]).unwrap();
+        let (sigma, rc) = euler_risk_contributions(&cov, &w);
+        assert!((rc[0] / sigma / 1e-20 - 1.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn robust_markowitz_solves_the_ellipsoidal_penalty_and_its_risk() {
+        use ql_ad::{Dual2, Real};
+        use ql_portfolio::{RobustMarkowitzSpec, try_robust_markowitz_weights};
+        let fixed = Dual2::<1>::from_value;
+        let one = fixed(1.);
+        let zero = fixed(0.);
+        let d = fixed(1e-8);
+        for r in [0., 0.9, 1., 1.1] {
+            let radius = Dual2::variable(r, 0);
+            let w = try_robust_markowitz_weights(&RobustMarkowitzSpec {
+                covariance: vec![vec![one, zero], vec![zero, one]],
+                return_uncertainty_cov: vec![vec![one, zero], vec![zero, d]],
+                expected_returns: vec![zero, zero],
+                risk_aversion: one,
+                uncertainty_radius: radius,
+                lower_bounds: vec![zero, zero],
+                upper_bounds: vec![one, one],
+            })
+            .unwrap();
+            // Dollar neutrality of a swap between the two assets leaves the budget fixed.
+            let (x, y) = (w[0], w[1]);
+            assert!(x.val > 0. && y.val > 0.);
+            assert!((x.val + y.val - 1.).abs() < 1e-13);
+            let norm = (x * x + d * y * y + 1e-16).sqrt();
+            let g = x - y + radius * (x - d * y) / norm;
+            assert!(g.val.abs() < 1e-11, "radius={r}, residual={g:?}");
+            assert!(g.d1[0].abs() < 1e-9, "radius={r}, residual={g:?}");
+            assert!(g.d2[0][0].abs() < 1e-6, "radius={r}, residual={g:?}");
+        }
+    }
+
+    #[test]
+    fn robust_markowitz_brackets_on_the_penalized_problem() {
+        use ql_portfolio::{RobustMarkowitzSpec, try_robust_markowitz_weights};
+        let identity = vec![vec![1., 0.], vec![0., 1.]];
+        // Either term can be constant on the budget plane. The other
+        // still selects the equal split uniquely.
+        for (covariance, return_uncertainty_cov) in [
+            (vec![vec![1.; 2]; 2], identity.clone()),
+            (identity, vec![vec![1e6; 2]; 2]),
+        ] {
+            let w = try_robust_markowitz_weights(&RobustMarkowitzSpec {
+                covariance,
+                return_uncertainty_cov,
+                expected_returns: vec![0.; 2],
+                risk_aversion: 1.,
+                uncertainty_radius: 1.,
+                lower_bounds: vec![0.; 2],
+                upper_bounds: vec![1.; 2],
+            })
+            .unwrap();
+            assert!((w[0] - 0.5).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn kelly_weights_track_cash_and_disparate_risky_assets() {
+        use ql_portfolio::{KellyAllocationSpec, try_kelly_fractional_allocation};
+        let spec = KellyAllocationSpec {
+            expected_returns: vec![0.02],
+            covariance: vec![vec![0.04]],
+            risk_free_rate: 0.02,
+            max_kelly_fraction: 1.,
+            max_drawdown_limit: 0.2,
+            drawdown_tail_prob: 0.05,
+        };
+        let cash = try_kelly_fractional_allocation(&spec).unwrap();
+        assert_eq!(cash.cash_weight, 1.);
+        assert_eq!(cash.portfolio_volatility, 0.);
+        assert_eq!(cash.expected_log_growth_rate, 0.02);
+        let risky = try_kelly_fractional_allocation(&KellyAllocationSpec {
+            expected_returns: vec![1e-20, 1.],
+            covariance: vec![vec![1e-20, 0.], vec![0., 1.]],
+            risk_free_rate: 0.,
+            ..spec
+        })
+        .unwrap();
+        for w in risky.weights {
+            assert!((w - risky.effective_kelly_fraction).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn kelly_drawdown_limits_bind_without_clipping_valid_tail_inputs() {
+        use ql_ad::Dual2;
+        use ql_portfolio::{KellyAllocationSpec, try_kelly_fractional_allocation};
+        let c = Dual2::<2>::from_value;
+        let solve = |d, beta| {
+            try_kelly_fractional_allocation(&KellyAllocationSpec {
+                expected_returns: vec![c(0.04)],
+                covariance: vec![vec![c(0.04)]],
+                risk_free_rate: c(0.),
+                max_kelly_fraction: c(1.5),
+                max_drawdown_limit: Dual2::variable(d, 0),
+                drawdown_tail_prob: Dual2::variable(beta, 1),
+            })
+        };
+        for (d, beta) in [(0.001, 1e-6), (1e-20, 0.05), (0.25, 1e-18)] {
+            let f = solve(d, beta).unwrap().effective_kelly_fraction;
+            // At a binding cap, the implied tail probability is (1 - d)^(2/f - 1).
+            let log_floor = -(-d).ln_1p();
+            let denominator = log_floor - beta.ln();
+            assert!(((2. / f.val - 1.) * log_floor + beta.ln()).abs() < 1e-13);
+            let slope_d = -2. * beta.ln() / ((1. - d) * denominator.powi(2));
+            let slope_beta = f.val / (beta * denominator);
+            assert!((f.d1[0] / slope_d - 1.).abs() < 1e-13);
+            assert!((f.d1[1] / slope_beta - 1.).abs() < 1e-13);
+        }
+        // A loose cap leaves the unconstrained growth optimum unchanged.
+        assert_eq!(
+            solve(0.9, 0.5)
+                .unwrap()
+                .effective_kelly_fraction
+                .into_parts(),
+            c(1.).into_parts()
+        );
+        for x in [-0.1, 0., 1., 1.1] {
+            assert!(solve(x, 0.05).is_err());
+            assert!(solve(0.2, x).is_err());
+        }
+    }
+
+    #[test]
+    fn kelly_capital_arrival_uses_calendar_days_and_preserves_initial_discount() {
+        use ql_ad::Dual2;
+        use ql_portfolio::{
+            BussetiBoydRiskConstrainedKellySpec, solve_busseti_boyd_risk_constrained_kelly as solve,
+        };
+        let fixed = Dual2::<1>::from_value;
+        let mut s = BussetiBoydRiskConstrainedKellySpec {
+            excess_return_means: vec![fixed(0.04)],
+            covariance: vec![vec![fixed(0.04)]],
+            risk_free_rate: fixed(0.02),
+            drawdown_floor_alpha: fixed(0.8),
+            max_drawdown_prob_beta: fixed(0.5),
+            specialist_immediate_capital: fixed(100.),
+            slow_moving_external_capital: fixed(200.),
+            capital_arrival_rate: fixed(2_f64.ln()),
+            dislocation_horizon_years: fixed(0.),
+            forced_liquidation_notional: fixed(10.),
+        };
+        let now = solve(&s);
+        let initial = now.initial_fire_sale_dislocation_bps.val;
+        assert!(initial > 0.);
+        assert_eq!(now.horizon_fire_sale_discount_bps.val, initial);
+        assert!((now.half_life_capital_recovery_days.val - 365.).abs() < 1e-12);
+
+        for scale in [1e-12, 1e-240, 8e305] {
+            let unit = Dual2::variable(1., 0) * scale;
+            let changed_units = solve(&BussetiBoydRiskConstrainedKellySpec {
+                specialist_immediate_capital: unit * 100.,
+                slow_moving_external_capital: unit * 200.,
+                forced_liquidation_notional: unit * 10.,
+                dislocation_horizon_years: fixed(2.),
+                ..s.clone()
+            });
+            // After two half-lives 25% remains against 250 of available capital.
+            for (bps, expected) in [
+                (changed_units.initial_fire_sale_dislocation_bps, initial),
+                (changed_units.horizon_fire_sale_discount_bps, initial / 10.),
+            ] {
+                assert!((bps.val / expected - 1.).abs() < 1e-13);
+                assert!(bps.d1[0].abs() < 1e-12 && bps.d2[0][0].abs() < 1e-12);
+            }
+        }
+
+        s.dislocation_horizon_years = fixed(1.);
+        let later = solve(&s);
+        assert_eq!(later.initial_fire_sale_dislocation_bps.val, initial);
+        // Half of the dislocation remains, and specialist capital has doubled.
+        assert!((later.horizon_fire_sale_discount_bps.val - initial / 4.).abs() < 1e-12);
+        s.capital_arrival_rate = fixed(0.);
+        let stalled = solve(&s);
+        assert_eq!(stalled.horizon_fire_sale_discount_bps.val, initial);
+        assert_eq!(stalled.half_life_capital_recovery_days.val, f64::INFINITY);
+
+        s.capital_arrival_rate = fixed(1e-20);
+        s.slow_moving_external_capital = fixed(1e22);
+        let thin = solve(&s);
+        assert!((thin.horizon_fire_sale_discount_bps.val / initial - 0.5).abs() < 1e-14);
+        s.max_drawdown_prob_beta = fixed(1e-20);
+        let lambda = solve(&s).drawdown_risk_aversion_lambda.val;
+        assert!((lambda * 0.8_f64.ln() - 1e-20_f64.ln()).abs() < 1e-13);
+
+        s.excess_return_means[0] = Dual2::variable(0., 0);
+        let cash = solve(&s);
+        assert_eq!(cash.constrained_portfolio_volatility.val, 0.);
+        assert_eq!(cash.initial_fire_sale_dislocation_bps.val, 0.);
+        let curvature = 2. * 1e4 * 10. / 100. * cash.kelly_fraction_kappa.val.powi(2) / 0.04;
+        assert!((cash.initial_fire_sale_dislocation_bps.d2[0][0] - curvature).abs() < 1e-10);
+        assert_eq!(
+            cash.full_kelly_expected_log_growth.val,
+            s.risk_free_rate.val
+        );
+        assert_eq!(
+            cash.constrained_kelly_expected_log_growth.val,
+            s.risk_free_rate.val
+        );
+    }
+
+    #[test]
+    fn smoothed_cvar_solves_the_threshold_even_in_small_tails() {
+        use ql_ad::Dual2;
+        use ql_portfolio::{MeanCvarSpec, try_mean_cvar_weights};
+        let fixed = Dual2::<1>::from_value;
+        let loss = Dual2::variable(0.03, 0);
+        for confidence in [0.9, 0.999, 0.99999] {
+            let eps = 0.01;
+            let result = try_mean_cvar_weights(&MeanCvarSpec {
+                scenario_returns: vec![vec![-loss]],
+                expected_returns: vec![fixed(0.)],
+                risk_aversion: fixed(1.),
+                confidence,
+                smoothing_eps: eps,
+                lower_bounds: vec![fixed(0.)],
+                upper_bounds: vec![fixed(1.)],
+            })
+            .unwrap();
+            // For a constant loss the smooth hinge stationarity equation inverts directly.
+            let tail = 1. - confidence;
+            let threshold =
+                loss.val + eps * (confidence - tail) / (2. * (confidence * tail).sqrt());
+            let cvar = loss.val + eps * (confidence / tail).sqrt();
+            assert!((result.var_threshold.val - threshold).abs() < 1e-11);
+            assert!((result.cvar.val - cvar).abs() < 1e-11);
+            assert!((result.cvar.d1[0] - 1.).abs() < 1e-12);
+            assert!(result.cvar.d2[0][0].abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn mean_cvar_respects_the_budget_and_solves_the_two_asset_tradeoff() {
+        use ql_ad::{Dual2, Real};
+        use ql_portfolio::{MeanCvarSpec, try_mean_cvar_weights};
+        let fixed = Dual2::<1>::from_value;
+        let premium = Dual2::variable(0.1, 0);
+        let mut s = MeanCvarSpec {
+            scenario_returns: vec![vec![fixed(-1.), fixed(0.)], vec![fixed(0.), fixed(-2.)]],
+            expected_returns: vec![premium, fixed(0.)],
+            risk_aversion: fixed(1.),
+            confidence: 0.6,
+            smoothing_eps: 1e-5,
+            lower_bounds: vec![fixed(0.); 2],
+            upper_bounds: vec![fixed(1.); 2],
+        };
+        // The two hinge slopes sum to 0.8 and satisfy p1 - 2 p2 = 0.8 * premium.
+        let inverse = |p: Dual2<1>| (p - 0.5) * 1e-5 / (p * (fixed(1.) - p)).sqrt();
+        let p1 = (premium + 2.) * (0.8 / 3.);
+        let expected = (inverse(p1) - inverse(fixed(0.8) - p1) + 2.) / 3.;
+        let x = try_mean_cvar_weights(&s).unwrap().weights[0];
+        assert!((x.val - expected.val).abs() < 1e-12);
+        assert!((x.d1[0] - expected.d1[0]).abs() < 1e-11);
+        assert!((x.d2[0][0] - expected.d2[0][0]).abs() < 1e-10);
+
+        s.scenario_returns = vec![vec![fixed(0.); 2]];
+        for cash in [0., 0.02] {
+            s.expected_returns = vec![fixed(cash), fixed(cash + 1e-6)];
+            let w = try_mean_cvar_weights(&s).unwrap().weights;
+            assert!((w[1].val - 1.).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn mean_cvar_solves_all_three_free_asset_marginals() {
+        let losses = [1., 2., 3.];
+        let s = ql_portfolio::MeanCvarSpec {
+            scenario_returns: vec![vec![-1., 0., 0.], vec![0., -2., 0.], vec![0., 0., -3.]],
+            expected_returns: vec![0.01; 3],
+            risk_aversion: 1.,
+            confidence: 2. / 3.,
+            smoothing_eps: 1e-5,
+            lower_bounds: vec![0.; 3],
+            upper_bounds: vec![1.; 3],
+        };
+        let result = ql_portfolio::try_mean_cvar_weights(&s).unwrap();
+        assert!((result.weights.iter().sum::<f64>() - 1.).abs() < 1e-12);
+        // The hinge slopes total one and loss_i * slope_i is constant.
+        for (&w, loss) in result.weights.iter().zip(losses) {
+            let u = w * loss - result.var_threshold;
+            let slope = (1. + u / u.hypot(s.smoothing_eps)) * 0.5;
+            assert!((loss * slope - 6. / 11.).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -134,10 +750,11 @@ mod allocation_suite {
         }
         spec.upper_bounds = vec![fixed, c(0.1), c(0.9) - fixed];
         spec.lower_bounds.clone_from(&spec.upper_bounds);
-        assert_eq!(
-            try_box_constrained_markowitz_weights(&spec).unwrap(),
-            spec.lower_bounds
-        );
+        let weights = try_box_constrained_markowitz_weights(&spec).unwrap();
+        assert_eq!(weights.len(), spec.lower_bounds.len());
+        for (x, y) in weights.iter().zip(&spec.lower_bounds) {
+            assert_eq!(x.into_parts(), y.into_parts());
+        }
     }
 
     #[test]
@@ -497,25 +1114,25 @@ mod portfolio_suite {
                     is_call,
                     notional: 1.,
                 };
-                let value = PortfolioDag::new()
-                    .try_evaluate_portfolio_typed(&[trade], &m)
-                    .unwrap();
-                let price = |spot| {
+                let mut dag = PortfolioDag::new();
+                let value = dag.try_evaluate_portfolio_typed(&[trade], &m).unwrap();
+                let price = |spot, initial_vol: f64| {
+                    let mut params = m.heston_params;
+                    params.v0 = initial_vol * initial_vol;
+                    // The vega bump also moves the COS truncation boundary.
+                    // A wider series resolves its tail in the high-skew cases.
                     ql_models::heston_cos_price(
-                        spot,
-                        strike,
-                        expiry,
-                        rate,
-                        0.,
-                        &m.heston_params,
-                        4096,
-                        10.,
-                        is_call,
+                        spot, strike, expiry, rate, 0., &params, 8192, 14., is_call,
                     )
                 };
-                let reference = price(m.eq_spot);
+                let vol = m.heston_params.v0.sqrt();
+                let reference = price(m.eq_spot, vol);
                 let h = 1e-4;
-                let delta = (price(m.eq_spot + h) - price(m.eq_spot - h)) / (2. * h);
+                let delta = (price(m.eq_spot + h, vol) - price(m.eq_spot - h, vol)) / (2. * h);
+                let k = 1e-5;
+                let vega = (price(m.eq_spot, vol + k) - price(m.eq_spot, vol - k)) / (2. * k);
+                let cached = dag.cached_heston_vega(1).unwrap();
+                assert!((cached - vega).abs() < 1e-7, "vega {cached} vs {vega}");
                 assert!(
                     (value.total_npv - reference).abs() < 1e-7,
                     "{} vs {reference}",
@@ -562,6 +1179,57 @@ mod portfolio_suite {
                     trade.id()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn lifetime_counter_overflow_cannot_publish_new_marks() {
+        let market = snapshot();
+        let mut next = market.clone();
+        next.ois_quotes[0] += 1e-4;
+        let trades = &trades()[..1];
+        for curves in [false, true] {
+            let mut dag = PortfolioDag::new();
+            dag.try_evaluate_portfolio_typed(trades, &market).unwrap();
+            let old = dag.cached_trade_valuation(trades[0].id()).unwrap().clone();
+            if curves {
+                dag.total_curve_recomputes = usize::MAX;
+            } else {
+                dag.total_trade_recomputes = usize::MAX;
+            }
+            assert!(matches!(
+                dag.try_evaluate_portfolio_typed(trades, &next),
+                Err(ql_portfolio::PortfolioError::Numerical(_))
+            ));
+            assert!(dag.cached_curve_system(&market).is_some());
+            assert_eq!(dag.cached_trade_valuation(trades[0].id()), Some(&old));
+            let hit = dag.try_evaluate_portfolio_typed(trades, &market).unwrap();
+            assert_eq!((hit.curve_recomputes, hit.trade_recomputes), (0, 0));
+        }
+    }
+
+    #[test]
+    fn offsetting_option_marks_retain_the_remaining_trade_and_its_risk() {
+        let market = snapshot();
+        let option = |id, notional| PortfolioTrade::HestonEuropeanOption {
+            id,
+            notional,
+            strike: 100.,
+            expiry: 1.,
+            is_call: true,
+        };
+        let mut book = [option(9, 1e20), option(3, 1.), option(8, -1e20)];
+        let mut dag = PortfolioDag::new();
+        let live = dag
+            .try_evaluate_portfolio_typed(&book[1..2], &market)
+            .unwrap();
+        assert!(live.total_npv > 0.);
+        for _ in 0..3 {
+            let actual = dag.try_evaluate_portfolio_typed(&book, &market).unwrap();
+            assert_eq!(actual.total_npv, live.total_npv);
+            assert_eq!(actual.total_eq_delta, live.total_eq_delta);
+            assert_eq!(actual.total_par_dv01, live.total_par_dv01);
+            book.rotate_left(1);
         }
     }
 
@@ -831,6 +1499,70 @@ mod portfolio_suite {
     }
 
     #[test]
+    fn bermudan_exercise_replicates_the_remaining_dated_swap_across_leap_days() {
+        let mut m = snapshot();
+        let mut dag = PortfolioDag::new();
+        let notional = 1e8;
+        let fixed_rate = 0.02;
+        for (year, month, day, exercise, maturity_years) in [
+            (2024, 1, 1, 0, 1),
+            (2024, 1, 1, 0, 5),
+            (2024, 1, 1, 1, 5),
+            (2024, 2, 29, 0, 5),
+            (2024, 2, 29, 4, 5),
+            (2026, 2, 28, 0, 2),
+        ] {
+            m.ref_date = ql_time::Date::from_ymd(year, month, day).unwrap();
+            let option = |id, is_payer| PortfolioTrade::BermudanSwaption {
+                id,
+                notional: if is_payer { notional } else { -notional },
+                fixed_rate,
+                exercise_years: vec![exercise],
+                maturity_years,
+                is_payer,
+                hw_a: 0.03,
+                hw_sigma: if exercise == 0 { 0.01 } else { 0.0 },
+            };
+            let mut trades = vec![
+                option(1, true),
+                option(2, false),
+                PortfolioTrade::IrsSwap {
+                    id: 3,
+                    notional: -notional,
+                    fixed_rate,
+                    maturity_years,
+                },
+            ];
+            // Payer less receiver equals the forward swap, replicated by
+            // the full swap less the coupons through the exercise date.
+            if exercise > 0 {
+                trades.push(PortfolioTrade::IrsSwap {
+                    id: 4,
+                    notional,
+                    fixed_rate,
+                    maturity_years: exercise,
+                });
+            }
+            for rates in [[0.025, 0.026, 0.027], [0.015, 0.016, 0.017]] {
+                m.fwd_quotes = rates;
+                let mark = dag.try_evaluate_portfolio_typed(&trades, &m).unwrap();
+                assert!(mark.total_npv.abs() < 1e-6, "{mark:?}");
+                assert!(
+                    mark.total_par_dv01.iter().all(|d| d.abs() < 1e-5),
+                    "{mark:?}"
+                );
+                let hit = dag.try_evaluate_portfolio_typed(&trades, &m).unwrap();
+                assert_eq!(hit.last_trade_recomputes, 0);
+                let fresh = PortfolioDag::new()
+                    .try_evaluate_portfolio_uncached_typed(&trades, &m)
+                    .unwrap();
+                assert_eq!(hit.total_npv, fresh.total_npv);
+                assert_eq!(hit.total_par_dv01, fresh.total_par_dv01);
+            }
+        }
+    }
+
+    #[test]
     fn portfolio_curves_require_every_quoted_maturity_to_fit() {
         let mut m = snapshot();
         m.ref_date = ql_time::Date::MAX.add_days(-3 * 365);
@@ -939,6 +1671,49 @@ mod portfolio_suite {
             Err(PortfolioError::DuplicateTradeId(7))
         ));
         assert!(snapshot().try_to_market_context_typed().is_ok());
+    }
+
+    #[test]
+    fn scripted_note_retains_a_payable_survival_tail_after_a_spot_update() {
+        use ql_scripting::OpCode;
+        let note = PortfolioTrade::ScriptedNote {
+            id: 11,
+            expiry: 1.,
+            program: BytecodeProgram {
+                num_vars: 0,
+                times: vec![0.],
+                ops: vec![
+                    OpCode::BeginStep { step_idx: 0 },
+                    OpCode::LoadSpot,
+                    OpCode::LoadConst(0.),
+                    OpCode::Autocall {
+                        barrier: 100.,
+                        half_width: 1.,
+                        discount_time: 0.,
+                    },
+                    OpCode::LoadConst(1e20),
+                    OpCode::Pay { discount_time: 0. },
+                ],
+            },
+        };
+        let trades = [note];
+        let mut m = snapshot();
+        let mut dag = PortfolioDag::new();
+        m.eq_spot = 101.;
+        let base = dag.try_evaluate_portfolio_typed(&trades, &m).unwrap();
+        assert_eq!(base.total_npv, 0.);
+        m.eq_spot = m.eq_spot.next_down();
+        let t = (101. - m.eq_spot) * 0.5;
+        let mark = dag.try_evaluate_portfolio_typed(&trades, &m).unwrap();
+        assert_eq!(mark.trade_recomputes, 1);
+        assert!((mark.total_npv / (1e20 * t * t * (3. - 2. * t)) - 1.).abs() < 1e-12);
+        assert!((mark.total_eq_delta / (-3e20 * t * (1. - t)) - 1.).abs() < 1e-12);
+        let fresh = PortfolioDag::new()
+            .try_evaluate_portfolio_typed(&trades, &m)
+            .unwrap();
+        assert_eq!(mark.total_npv, fresh.total_npv);
+        assert_eq!(mark.total_eq_delta, fresh.total_eq_delta);
+        assert_eq!(mark.total_par_dv01, fresh.total_par_dv01);
     }
 
     #[test]
@@ -3422,6 +4197,185 @@ mod risk_measures_suite {
     }
 
     #[test]
+    fn euler_allocations_distinguish_a_one_unit_hedge_residual_from_zero() {
+        let cov = [vec![1., -1.], vec![-1., 1.]];
+        let size = 2_f64.powi(27);
+        let weights = [size + 1., size];
+        let (vol, rc) = euler_risk_contributions(&cov, &weights);
+        assert_eq!(vol, 1.);
+        assert_eq!(rc, [size + 1., -size]);
+        let report = try_euler_gaussian_es_allocation_v16(&[0.; 2], &cov, &weights, 0.975).unwrap();
+        assert!(!report.non_differentiable);
+        assert_eq!(
+            euler_gaussian_es_allocation_aad(&[0.; 2], &cov, &weights, 0.975),
+            report.allocation
+        );
+        let es = gaussian_expected_shortfall(0., 1., 0.975);
+        assert_eq!(report.allocation.es, es);
+        assert_eq!(report.allocation.marginal_es, [es, -es]);
+        let rho = 1. - f64::EPSILON;
+        let near = [vec![1., -rho], vec![-rho, 1.]];
+        let (vol, _) = euler_risk_contributions(&near, &[1.; 2]);
+        assert!((vol / (2. * (1. - rho)).sqrt() - 1.).abs() < 1e-13);
+
+        // Adding the two symmetric entries first would overflow.
+        let large = [vec![1e308; 2], vec![1e308; 2]];
+        let allocation = euler_gaussian_es_allocation_aad(&[0.; 2], &large, &[0.1, 0.2], 0.975);
+        assert!((allocation.es / (es * 3e153) - 1.).abs() < 1e-14);
+        assert!((allocation.marginal_es[0] / (es * 1e154) - 1.).abs() < 1e-14);
+    }
+
+    #[test]
+    fn foster_hart_preserves_the_nearly_fair_positive_root_and_its_risk() {
+        use ql_ad::Dual2;
+        let c = Dual2::<1>::from_value;
+        for (gain, p, loss, moment) in [(22_f64, 0.125, 4., 283.), (2., 0.5, 3., 4.5)] {
+            let h = gain.next_up() - gain;
+            let r = evaluate_foster_hart_operational_no_bankruptcy_riskiness(
+                &FosterHartOperationalNoBankruptcyRiskinessConfig {
+                    upside_gain_amount: Dual2::variable(gain + h, 0),
+                    upside_probability: c(p),
+                    moderate_loss_amount: c(1.),
+                    moderate_loss_probability: c(0.25),
+                    maximum_loss_amount: c(loss),
+                },
+            )
+            .foster_hart_critical_wealth_riskiness;
+            // R tends to E[g²] / (2 p h) at the fair gamble.
+            assert!((r.val * h / moment - 1.).abs() < 1e-13);
+            assert!((r.d1[0] * h * h / moment + 1.).abs() < 1e-13);
+            assert!((r.d2[0][0] * h.powi(3) / moment - 2.).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn euler_scenario_tail_agrees_with_empirical_es_at_extreme_scales() {
+        for pnl in [-1.2e308, -f64::from_bits(1)] {
+            let scenarios = vec![vec![pnl]; 8];
+            for confidence in [0.75, 0.97] {
+                let report = euler_scenario_es_allocation(&scenarios, &[1.], confidence);
+                assert_eq!(
+                    report.es,
+                    empirical_expected_shortfall(&[pnl; 8], confidence)
+                );
+                assert_eq!(report.es, -pnl);
+                assert_eq!(report.component_es, vec![-pnl]);
+            }
+        }
+    }
+
+    #[test]
+    fn euler_volatility_scales_to_a_zero_book() {
+        use ql_ad::{Dual2, Real};
+        let fixed = Dual2::<1>::from_value;
+        for scale in [0., 1e-12, 1.] {
+            let w = Dual2::variable(scale, 0);
+            let (total, contributions) = euler_risk_contributions(&[vec![fixed(25.)]], &[w]);
+            let report = factor_risk_attribution(
+                &[w],
+                &[vec![fixed(1.)]],
+                &[vec![fixed(9.)]],
+                &[fixed(16.)],
+            );
+            for volatility in [
+                total,
+                contributions[0],
+                report.total_volatility,
+                report.factor_risk_contributions[0] + report.idiosyncratic_risk_contribution,
+            ] {
+                assert!(volatility.all_lanes_finite());
+                assert!((volatility.val - 5. * scale).abs() <= 1e-14 * scale);
+                if scale > 0. {
+                    assert!((volatility.d1[0] - 5.).abs() < 1e-13);
+                }
+            }
+            assert!(report.systematic_volatility.all_lanes_finite());
+            assert!(report.idiosyncratic_volatility.all_lanes_finite());
+            let expected_r2 = if scale > 0. { 0.36 } else { 0. };
+            assert!((report.r_squared.val - expected_r2).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn aumann_serrano_positive_root_is_independent_of_currency_units() {
+        use ql_ad::{Dual2, Real};
+        for (mu, sigma, intensity, loss) in [
+            (15., 1., 0.05, 30.),
+            (0.1, 10., 0.5, 1e5),
+            (4., 3., 0.0004, 100.),
+            (0.2, 1.5, 0.75, 2.),
+        ] {
+            for scale in [0.01, 1., 1e5] {
+                let unit = Dual2::<1>::variable(1., 0) * scale;
+                let result = evaluate_aumann_serrano_economic_riskiness_index(
+                    &AumannSerranoEconomicRiskinessSpec {
+                        expected_payoff_mu: unit * mu,
+                        gaussian_payoff_volatility: unit * sigma,
+                        tail_loss_probability: Dual2::from_value(intensity),
+                        tail_loss_severity: unit * loss,
+                    },
+                );
+                let alpha = result.critical_cara_acceptance_alpha.val * scale;
+                let x = alpha * loss;
+                let residual =
+                    -mu * alpha + 0.5 * (sigma * alpha).powi(2) + intensity * (x.exp_m1() - x);
+                assert!(
+                    alpha > 0. && residual.abs() < 1e-9 * mu * alpha,
+                    "{residual}"
+                );
+                let r = result.aumann_serrano_riskiness_index;
+                assert!(r.all_lanes_finite());
+                assert!((r.val * alpha / scale - 1.).abs() < 1e-13);
+                assert!((r.d1[0] - r.val).abs() < 1e-12 * r.val);
+                assert!(r.d2[0][0].abs() < 1e-12 * r.val);
+                let gaussian = scale * sigma * sigma / (2. * mu);
+                assert!((result.gaussian_benchmark_riskiness.val / gaussian - 1.).abs() < 1e-13);
+            }
+        }
+        // A 60-digit implicit solve of the compensated cumulant. Near the
+        // Gaussian limit the curvature is small compared with the delta.
+        let fixed = Dual2::<1>::from_value;
+        let result =
+            evaluate_aumann_serrano_economic_riskiness_index(&AumannSerranoEconomicRiskinessSpec {
+                expected_payoff_mu: Dual2::variable(0.001, 0),
+                gaussian_payoff_volatility: fixed(0.005),
+                tail_loss_probability: fixed(1e-8),
+                tail_loss_severity: fixed(1e-4),
+            });
+        let alpha = result.critical_cara_acceptance_alpha;
+        assert!((alpha.d2[0][0] + 1.716939507588695e-6).abs() < 1e-16);
+    }
+
+    #[test]
+    fn foster_hart_wealth_stays_above_the_maximum_loss_and_reports_actual_residuals() {
+        use ql_ad::Dual2;
+        let fixed = Dual2::<1>::from_value;
+        let unit = Dual2::variable(1., 0);
+        let result = evaluate_foster_hart_operational_no_bankruptcy_riskiness(
+            &FosterHartOperationalNoBankruptcyRiskinessConfig {
+                upside_gain_amount: unit * 2.,
+                upside_probability: fixed(0.7),
+                moderate_loss_amount: unit * 0.5,
+                moderate_loss_probability: fixed(0.2),
+                maximum_loss_amount: unit,
+            },
+        );
+        for step in result.newton_profile {
+            let wealth = step.critical_wealth_iterate.val;
+            assert!(wealth > 1.);
+            let residual = 0.7 * (2. / wealth).ln_1p()
+                + 0.2 * (-0.5 / wealth).ln_1p()
+                + 0.1 * (-1. / wealth).ln_1p();
+            assert!((step.log_wealth_residual.val - residual).abs() < 2e-14);
+        }
+        let wealth = result.foster_hart_critical_wealth_riskiness;
+        assert!(result.newton_profile[3].log_wealth_residual.val.abs() < 2e-14);
+        assert!((wealth.val - 1.0018413762376).abs() < 1e-13);
+        assert!((wealth.d1[0] - wealth.val).abs() < 1e-12);
+        assert!(wealth.d2[0][0].abs() < 1e-12);
+    }
+
+    #[test]
     fn gaussian_and_euler_allocations_match_fd() {
         let means = vec![0.01, 0.02, -0.005];
         let covariance = vec![
@@ -3617,7 +4571,7 @@ fn w13_quote_ift_block_pairs_units_boundaries_and_order_barrier() {
     let q = Dual2::<1>::variable(0.0, 0);
     let a = q;
     let b = q + q * q * q;
-    assert_eq!(a, b);
+    assert_eq!(a.into_parts(), b.into_parts());
     assert_ne!(
         Dual2::<1>::from_value(1.0).d2[0][0],
         (q * q * 3.0 + 1.0).d2[0][0]
@@ -3687,6 +4641,26 @@ mod checked_numerical_repairs_v16 {
         assert!(report.non_differentiable);
         assert_eq!(report.allocation.marginal_es, vec![-0.1, 0.2]);
         assert_eq!(report.allocation.component_es, vec![0.0, 0.0]);
+        // The factor exposure -0.8 + 0.2 + 3 * 0.2 is exactly zero in real arithmetic.
+        let hedge = try_euler_gaussian_es_allocation_v16(
+            &[0.; 3],
+            &[vec![1., 1., 3.], vec![1., 1., 3.], vec![3., 3., 9.]],
+            &[-0.8, 0.2, 0.2],
+            0.975,
+        )
+        .unwrap();
+        assert_eq!(hedge.allocation.es, 0.);
+        assert!(hedge.non_differentiable);
+        // A large independent asset must not mask a negative variance elsewhere.
+        assert!(
+            try_euler_gaussian_es_allocation_v16(
+                &[0., 0.],
+                &[vec![1e20, 0.], vec![0., -1.]],
+                &[1., 0.],
+                0.975,
+            )
+            .is_err()
+        );
         assert!(
             try_euler_gaussian_es_allocation_v16(
                 &[0.0, 0.0],
@@ -3710,6 +4684,31 @@ mod checked_numerical_repairs_v16 {
         assert_eq!(
             try_entropic_value_at_risk_v16(&[-3.0, -3.0, 0.0], 0.9).unwrap(),
             3.0
+        );
+        // A small gap between the worst two losses requires a large tilt.
+        let gap = Dual2::<1>::variable(1e-20, 0);
+        let c = Dual2::from_value;
+        let close = try_entropic_value_at_risk_v16(&[c(0.), gap, c(1.), c(1.)], 0.7).unwrap();
+        assert!((close.val / gap.val - close.d1[0]).abs() < 1e-13);
+        assert!((close.d2[0][0] * gap.val).abs() < 1e-13);
+    }
+
+    #[test]
+    fn evar_keeps_root_finding_trials_off_the_reverse_tape() {
+        use ql_ad::TapeScope;
+        let _scope = TapeScope::guard_with_capacity(128);
+        let returns: Vec<_> = (0..32)
+            .map(|i| TapeScope::with_active(|t| t.input(i as f64)))
+            .collect();
+        let output = try_entropic_value_at_risk_v16(&returns, 0.8).unwrap();
+        let nodes = TapeScope::with_active(|t| t.len());
+        let adjoints = TapeScope::gradient_from(output);
+        let shift = returns.iter().map(|&r| adjoints.gradient(r)).sum::<f64>();
+        assert!((shift + 1.).abs() < 1e-12);
+        assert!(
+            nodes < 128 * returns.len(),
+            "{nodes} nodes for {} scenarios",
+            returns.len()
         );
     }
     #[test]
@@ -3793,6 +4792,61 @@ mod checked_numerical_repairs_v16 {
         );
         s.propagator_scale_g0 = 0.0;
         s.temporary_impact_eta = 0.0;
+        assert!(try_solve_bouchaud_webster_execution_v16(&s).is_err());
+    }
+
+    #[test]
+    fn propagator_respects_volume_units_decay_and_allocation_limits() {
+        let c = Dual2::<1>::from_value;
+        let mut s = BouchaudWebsterPropagatorImpactSpec {
+            metaorder_size_q: c(1e-16),
+            daily_volume_vd: Dual2::variable(1e-14, 0),
+            daily_volatility_sigma: c(0.2),
+            y_prefactor: c(1.),
+            propagator_exponent_beta: c(0.5),
+            propagator_scale_g0: c(1.),
+            regularization_tau0: c(1.),
+            temporary_impact_eta: c(0.1),
+            risk_aversion_lambda: c(0.),
+            horizon: c(2.),
+            num_slices: 8,
+        };
+        let report = try_solve_bouchaud_webster_execution_v16(&s).unwrap();
+        let peak = report.square_root_peak_impact;
+        assert!((peak.val - 0.02).abs() < 1e-16);
+        assert!((peak.d1[0] * 1e-14 + 0.01).abs() < 1e-16);
+        assert!((peak.d2[0][0] * 1e-28 - 0.015).abs() < 1e-16);
+        let legacy = solve_bouchaud_webster_square_root_and_propagator_execution(&s);
+        assert_eq!(
+            report.optimal_u_shaped_trades.len(),
+            legacy.optimal_u_shaped_trades.len()
+        );
+        for (x, y) in report
+            .optimal_u_shaped_trades
+            .iter()
+            .zip(&legacy.optimal_u_shaped_trades)
+        {
+            assert_eq!(x.into_parts(), y.into_parts());
+        }
+        assert_eq!(
+            (report.optimal_propagator_cost * 2.).into_parts(),
+            legacy.optimal_propagator_cost.into_parts()
+        );
+        s.propagator_exponent_beta = c(1_f64.next_down());
+        let decay = try_solve_bouchaud_webster_execution_v16(&s)
+            .unwrap()
+            .post_trade_decay_ratio_at_2t;
+        assert!(
+            (decay.val / (1. - s.propagator_exponent_beta.val) - std::f64::consts::LN_2).abs()
+                < 1e-15
+        );
+        // β=0 is linear and retains the slope at zero size.
+        s.propagator_exponent_beta = c(0.);
+        s.daily_volume_vd = c(100.);
+        s.metaorder_size_q = Dual2::variable(0., 0);
+        let linear = try_solve_bouchaud_webster_execution_v16(&s).unwrap();
+        assert_eq!(linear.square_root_peak_impact.d1[0], 0.002);
+        s.num_slices = usize::MAX;
         assert!(try_solve_bouchaud_webster_execution_v16(&s).is_err());
     }
 }
@@ -4149,15 +5203,229 @@ mod dag_convertible_suite {
 mod risk_and_execution_hardening_suite {
     use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
     use ql_portfolio::{
-        ClosedFormMultiAssetOwSpec, GlassermanImportanceSamplingVaRSpec, GlftSpectralSpec,
-        HierarchicalMinimumVarianceSpec, MultiAssetPropagatorSpec, MultiFactorQuadraticLossSpec,
-        MultiPeriodConvexAllocationSpec, PropagatorKernelSpec, QuadraticTiltError, ShrinkageMethod,
+        AlmgrenChrissSpec, ClosedFormMultiAssetOwSpec, GlassermanImportanceSamplingVaRSpec,
+        GlftSpectralSpec, HierarchicalMinimumVarianceSpec, MultiAssetAlmgrenChrissSpec,
+        MultiAssetPropagatorSpec, MultiFactorQuadraticLossSpec, MultiPeriodConvexAllocationSpec,
+        ObizhaevaWangSpec, PropagatorKernelSpec, QuadraticTiltError, ShrinkageMethod,
         SpectralShrinkageSpec, TerminalExecutionTarget, VecchiaKnotNcoSpec,
         shrink_covariance_matrix, shrink_sample_covariance, solve_closed_form_multi_asset_ow,
         solve_glft_spectral_market_making, solve_hierarchical_minimum_variance,
         solve_multi_asset_propagator_execution, solve_multi_period_convex_allocation,
-        solve_vecchia_knot_nco, verify_no_price_manipulation_spd,
+        solve_vecchia_knot_nco, try_almgren_chriss_execution,
+        try_multi_asset_almgren_chriss_execution, try_obizhaeva_wang_execution,
+        verify_no_price_manipulation_spd,
     };
+
+    #[test]
+    fn avellaneda_stoikov_quotes_have_the_exponential_intensity_limit() {
+        use ql_portfolio::{AvellanedaStoikovMmSpec, solve_avellaneda_stoikov_market_making};
+        let c = Dual2::<1>::from_value;
+        for (gamma, k) in [(0.1_f64, 1.5_f64), (0., 1.5), (0., 0.01)] {
+            let r = solve_avellaneda_stoikov_market_making(&AvellanedaStoikovMmSpec {
+                mid_price: c(100.),
+                initial_inventory: c(0.),
+                horizon: c(1.),
+                num_steps: 1,
+                volatility: c(0.),
+                risk_aversion: Dual2::variable(gamma, 0),
+                order_book_kappa: c(k),
+                base_arrival_intensity: c(1.),
+                alpha_drift: c(0.),
+            });
+            let half = if gamma == 0. {
+                1. / k
+            } else {
+                (gamma / k).ln_1p() / gamma
+            };
+            let rate = (-k * half).exp();
+            let spread = r.optimal_bid_ask_spread;
+            assert!((spread.val - 2. * half).abs() < 1e-12);
+            assert!((r.bid_fill_intensity.val - rate).abs() < 1e-12);
+            assert!((r.expected_spread_capture_pnl.val - 2. * half * rate).abs() < 1e-12);
+            if gamma == 0. {
+                assert!((spread.d1[0] * k * k + 1.).abs() < 1e-12);
+                assert!((spread.d2[0][0] * k.powi(3) - 4. / 3.).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn dark_lit_liquidation_preserves_cost_limits_and_curvature() {
+        use ql_portfolio::{DarkLitRoutingSpec, try_optimal_dark_lit_execution};
+        let c = Dual2::<1>::from_value;
+        for (theta, lambda) in [(0., 0.), (1000., 0.), (1., 1e6)] {
+            let spec = DarkLitRoutingSpec {
+                initial_inventory: c(1.),
+                horizon: c(1.),
+                num_steps: 8,
+                volatility: c(1.),
+                lit_temporary_impact: c(1.),
+                lit_permanent_impact: c(0.),
+                dark_fill_intensity: c(theta),
+                risk_aversion: Dual2::variable(lambda, 0),
+            };
+            let r = try_optimal_dark_lit_execution(&spec).unwrap();
+            assert_eq!(r.pre_fill_inventory_schedule[0].val, 1.);
+            assert_eq!(r.pre_fill_inventory_schedule[8].val, 0.);
+            for (i, &x) in r.pre_fill_inventory_schedule.iter().enumerate() {
+                let expected = x.val * (-theta * i as f64 / 8.).exp();
+                assert!((r.expected_inventory_schedule[i].val - expected).abs() < 1e-13);
+                assert!(r.lit_trading_rate_schedule[i].all_lanes_finite());
+                assert!(r.lit_trading_rate_schedule[i].val >= 0.);
+            }
+            let cost = r.expected_total_cost;
+            assert!(cost.all_lanes_finite() && cost.val >= 0.);
+            assert!((cost.val - r.lit_trading_rate_schedule[0].val).abs() < 1e-12);
+            if theta == 0. {
+                // sqrt(lambda) coth(sqrt(lambda)) = 1 + lambda/3 - lambda²/45 + ...
+                assert_eq!(cost.val, 1.);
+                assert!((cost.d1[0] - 1. / 3.).abs() < 1e-14);
+                assert!((cost.d2[0][0] + 2. / 45.).abs() < 1e-14);
+            } else {
+                let speed = (0.25 * theta * theta + lambda).sqrt();
+                assert!((cost.val - (speed / speed.tanh() - theta * 0.5)).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_ac_resolves_the_full_horizon_and_zero_risk_derivatives() {
+        let c = Dual2::<1>::from_value;
+        let jet = try_almgren_chriss_execution(&AlmgrenChrissSpec {
+            initial_inventory: c(1.),
+            horizon: c(1.),
+            num_steps: 2,
+            volatility: c(1.),
+            temporary_impact: c(1.),
+            permanent_impact: c(0.),
+            risk_aversion: Dual2::variable(0., 0),
+        })
+        .unwrap();
+        // Two slices give x_1 = 1 / (2 + lambda / 4).
+        assert_eq!(jet.inventory_schedule[1].val, 0.5);
+        assert_eq!(jet.inventory_schedule[1].d1, [-1. / 16.]);
+        assert_eq!(jet.inventory_schedule[1].d2, [[1. / 64.]]);
+        for (n, lambda, eta) in [(200_000, 1., 1.), (2000, 1e6, 1.), (2, 1e-16, 1e-16)] {
+            let report = try_almgren_chriss_execution(&AlmgrenChrissSpec {
+                initial_inventory: 1.,
+                horizon: 1.,
+                num_steps: n,
+                volatility: 1.,
+                temporary_impact: eta,
+                permanent_impact: 0.,
+                risk_aversion: lambda,
+            })
+            .unwrap();
+            let half = n as f64 * (0.5 * (lambda / eta).sqrt() / n as f64).asinh();
+            let target = 0.5 / half.cosh();
+            assert!((report.inventory_schedule[n / 2] / target - 1.).abs() < 5e-10);
+            assert_eq!(report.inventory_schedule[0], 1.);
+            assert_eq!(report.inventory_schedule[n], 0.);
+            assert!(report.mean_variance_utility.is_finite());
+        }
+    }
+
+    #[test]
+    fn ow_liquidation_conserves_shares_across_cost_units() {
+        for scale in [1e-16, 1., 1e15] {
+            let report = try_obizhaeva_wang_execution(&ObizhaevaWangSpec {
+                initial_inventory: 100.,
+                trade_times: vec![0., 0.5, 1.],
+                volatility: 1.,
+                transient_impact: 0.,
+                resilience_speed: 1.,
+                temporary_impact: scale,
+                risk_aversion: scale,
+            })
+            .unwrap();
+            // The objective per cost unit is q0² + 1.5 q1², with q0 + q1 = 100.
+            assert_eq!(report.trade_schedule.len(), 2);
+            assert!((report.trade_schedule[0] - 60.).abs() < 1e-12);
+            assert!((report.trade_schedule[1] - 40.).abs() < 1e-12);
+            assert_eq!(report.inventory_schedule[2], 0.);
+            assert!((report.mean_variance_utility / scale - 6000.).abs() < 1e-10);
+        }
+        // For three equally spaced trades the exponential kernel has a symmetric
+        // inverse row-sum vector proportional to [1, 1-exp(-rho dt), 1].
+        let d = Dual2::<1>::from_value;
+        let rho = Dual2::variable(1e-12, 0);
+        let report = try_obizhaeva_wang_execution(&ObizhaevaWangSpec {
+            initial_inventory: d(1.),
+            trade_times: vec![0., 1., 2., 3.],
+            volatility: d(0.),
+            transient_impact: d(1.),
+            resilience_speed: rho,
+            temporary_impact: d(0.),
+            risk_aversion: d(0.),
+        })
+        .unwrap();
+        let decay = -(-rho).exp_m1();
+        let expected = decay / (d(2.) + decay);
+        let middle = report.trade_schedule[1];
+        assert!((middle.val - expected.val).abs() < 5e-16);
+        assert!((middle.d1[0] - expected.d1[0]).abs() < 1e-12);
+        assert!((middle.d2[0][0] - expected.d2[0][0]).abs() < 1e-11);
+
+        let no_transient = try_obizhaeva_wang_execution(&ObizhaevaWangSpec {
+            initial_inventory: d(100.),
+            trade_times: vec![0., 0.03, 0.2, 0.9, 1.],
+            volatility: d(1.),
+            transient_impact: d(0.),
+            resilience_speed: rho,
+            temporary_impact: d(1.),
+            risk_aversion: d(1.),
+        })
+        .unwrap();
+        assert_eq!(no_transient.trade_schedule[1].d1, [0.]);
+        assert_eq!(no_transient.trade_schedule[1].d2, [[0.]]);
+    }
+
+    #[test]
+    fn checked_execution_rejects_nonfinite_inputs_and_nonconvex_schedules() {
+        let mut ac = AlmgrenChrissSpec {
+            initial_inventory: 1.,
+            horizon: 1.,
+            num_steps: 2,
+            volatility: 1.,
+            temporary_impact: 1.,
+            permanent_impact: 0.,
+            risk_aversion: f64::NAN,
+        };
+        assert!(try_almgren_chriss_execution(&ac).is_err());
+        ac.risk_aversion = 0.;
+        ac.permanent_impact = 5.;
+        assert!(try_almgren_chriss_execution(&ac).is_err());
+        ac.permanent_impact = 0.;
+        ac.num_steps = usize::MAX;
+        assert!(try_almgren_chriss_execution(&ac).is_err());
+        let ow = ObizhaevaWangSpec {
+            initial_inventory: 1.,
+            trade_times: vec![0., f64::NAN],
+            volatility: 1.,
+            transient_impact: 1.,
+            resilience_speed: 1.,
+            temporary_impact: 0.,
+            risk_aversion: 0.,
+        };
+        assert!(try_obizhaeva_wang_execution(&ow).is_err());
+        let identity = vec![vec![1., 0.], vec![0., 1.]];
+        let mut multi = MultiAssetAlmgrenChrissSpec {
+            initial_inventory: vec![1., -1.],
+            horizon: 1.,
+            num_steps: 3,
+            covariance: identity.clone(),
+            temporary_impact: vec![vec![1., 2.], vec![2., 1.]],
+            permanent_impact: vec![vec![0.; 2]; 2],
+            risk_aversion: 0.,
+        };
+        assert!(try_multi_asset_almgren_chriss_execution(&multi).is_err());
+        multi.temporary_impact = identity;
+        multi.permanent_impact = vec![vec![0., 18.], vec![-18., 0.]];
+        assert!(try_multi_asset_almgren_chriss_execution(&multi).is_err());
+        multi.permanent_impact = vec![vec![0.; 2]; 2];
+        multi.covariance = vec![vec![1., -2.], vec![-2., 1.]];
+        assert!(try_multi_asset_almgren_chriss_execution(&multi).is_err());
+    }
 
     #[test]
     fn lugannani_rice_wide_probe_and_ordered_bit_bisection_counterexamples() {
@@ -4626,8 +5894,19 @@ mod risk_and_execution_hardening_suite {
         let tv_neg_big = -tv_big;
         let tv2 = tv1 * 2.0;
         let tv_neg1 = -tv1;
+        // The worst atom alone covers the tail. Its range need not fit.
+        let boundary = try_entropic_value_at_risk_v16(&[tv_big, tv_neg_big], 0.95).unwrap();
+        assert_eq!(boundary.val, f64::MAX);
+        assert_eq!(TapeScope::gradient_from(boundary).gradient(tv_big), 1.);
+        // Reject the last observation after recording the preceding losses.
         let before = TapeScope::with_active(|t| t.len());
-        assert!(try_entropic_value_at_risk_v16(&[tv_big, tv_neg_big], 0.95).is_err());
+        assert!(
+            try_entropic_value_at_risk_v16(
+                &[tv_big, tv_neg_big, TapeVar::from_f64(f64::NAN)],
+                0.95
+            )
+            .is_err()
+        );
         assert_eq!(TapeScope::with_active(|t| t.len()), before);
 
         let sing_cov = vec![vec![tv1, tv1], vec![tv1, tv1]];

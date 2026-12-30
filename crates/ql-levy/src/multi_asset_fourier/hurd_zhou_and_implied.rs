@@ -3,13 +3,17 @@ use super::{
     HurdZhouQuadConfig, SpreadOptionSpec, apply_spread_parity, build_bs_spread_nodes,
     build_graded_edges, build_halfline_gl16, complex_ln_gamma, conditional_bs_spread_quad,
     gaussian_conditional_spread_price_exact, hurd_zhou_log_payoff_transform, is_pure_gaussian,
-    ln_ratio_near_one, probe_without_tape, push_gl16_panel, spread_intrinsic,
+    push_gl16_panel, spread_intrinsic,
 };
 use crate::fft::radix2_fft_in_place;
+use crate::time_changed_and_sato::PricingExponent;
 use crate::{LevyModel, QlError};
 use ql_ad::Real;
 use ql_instruments::OptionType;
 use std::f64::consts::{PI, TAU};
+
+const MAX_QUADRATURE_NODES: usize = 1_500_000;
+const LEWIS_FREQUENCY_LIMIT: f64 = 1e7;
 
 struct QuadPlan2D {
     nodes: Vec<(f64, f64, f64, f64, f64)>, // (u1, u2, weight, ln_p_re, ln_p_im)
@@ -25,9 +29,8 @@ fn build_hurd_zhou_plan<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
     config: &HurdZhouQuadConfig,
 ) -> Result<Option<QuadPlan2D>, QlError> {
     const RAY_U_CAP: f64 = 2048.0;
-    const MAX_2D_GRID_NODES: usize = 1_500_000;
 
-    let (all_converged, s11, s_diff, v_max, w_neg_max, w_pos_max) = probe_without_tape(|| {
+    let (all_converged, s11, s_diff, v_max, w_neg_max, w_pos_max) = ql_ad::TapeScope::probe(|| {
         let (s11_t, s12_t, s22_t) =
             model
                 .covariance(expiry)
@@ -132,7 +135,7 @@ fn build_hurd_zhou_plan<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
     };
 
     let total_w = w_neg_nodes.len() + w_pos_nodes.len();
-    if v_nodes.len().saturating_mul(total_w) > MAX_2D_GRID_NODES {
+    if v_nodes.len().saturating_mul(total_w) > MAX_QUADRATURE_NODES {
         return Ok(None);
     }
 
@@ -185,7 +188,7 @@ fn select_effective_contour<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
     upper_log: f64,
     config: &HurdZhouQuadConfig,
 ) -> (f64, f64, f64) {
-    probe_without_tape(|| {
+    ql_ad::TapeScope::probe(|| {
         let origin_excess = |e1: f64, e2: f64| -> f64 {
             let (pr, _) = model.char_exponent_fast(
                 mu,
@@ -251,12 +254,39 @@ pub fn price_spread_hurd_zhou<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
             return Ok(intrinsic);
         }
         let (s11, _s12, s22) = model.covariance(spec.expiry)?;
-        let f1_disc = spec.weight1 * spec.spot1 * (-model.dividend_yields[0] * spec.expiry).exp();
-        let f2_disc = spec.weight2 * spec.spot2 * (-model.dividend_yields[1] * spec.expiry).exp();
-        let df_r = (-model.risk_free_rate * spec.expiry).exp();
-        let k_disc = spec.strike * df_r;
+        let legs = spec.prepaid_legs(model.risk_free_rate, model.dividend_yields, spec.expiry);
+        let [f1_disc, f2_disc, k_disc] = legs;
+        if !legs.iter().all(Real::all_lanes_finite) {
+            return Err(QlError::InvalidArgument("non-finite prepaid spread legs"));
+        }
+        // A passive deterministic leg leaves a single Black payoff. Preserve
+        // unsquared volatilities even when their variances underflow.
+        if let Some((sig1, sig2, _)) = model.exact_bs_params() {
+            let gap = spec.prepaid_gap(model.risk_free_rate, model.dividend_yields, legs);
+            if sig2.val() == 0. && !sig2.has_nonzero_derivative_lanes() {
+                return gaussian_exchange_price(
+                    f1_disc,
+                    f2_disc + k_disc,
+                    gap,
+                    sig1 * spec.expiry.sqrt(),
+                    spec.option_type,
+                );
+            }
+            if sig1.val() == 0. && !sig1.has_nonzero_derivative_lanes() {
+                let k = f1_disc - k_disc;
+                if k.val() <= 0. {
+                    return Ok(crate::intrinsic_value(gap, T::zero(), spec.option_type));
+                }
+                let kind = if spec.option_type.is_call() {
+                    OptionType::Put
+                } else {
+                    OptionType::Call
+                };
+                return gaussian_exchange_price(f2_disc, k, -gap, sig2 * spec.expiry.sqrt(), kind);
+            }
+        }
         if s11.val() == 0.0 && s22.val() == 0.0 {
-            let diff = f1_disc - f2_disc - k_disc;
+            let diff = spec.prepaid_gap(model.risk_free_rate, model.dividend_yields, legs);
             let det = if spec.option_type.is_call() {
                 diff.max_val(T::zero())
             } else {
@@ -265,12 +295,12 @@ pub fn price_spread_hurd_zhou<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
             return Ok(det);
         }
 
-        let mu = model.risk_neutral_drifts_unchecked();
-        let x1 = (spec.weight1 * spec.spot1 / spec.strike).ln();
-        let x2 = (spec.weight2 * spec.spot2 / spec.strike).ln();
+        let mu = model.pricing_drifts_unchecked();
+        let x1 = ql_math::scaled_math::log_ratio(spec.weight1 * spec.spot1, spec.strike);
+        let x2 = ql_math::scaled_math::log_ratio(spec.weight2 * spec.spot2, spec.strike);
         let inv_2pi_sq = 1.0 / (2.0 * PI * PI);
-        let upper_scale = f1_disc.val().max(f2_disc.val() + k_disc.val()).max(1e-12);
-        let scale_val = (df_r * spec.strike * inv_2pi_sq).val();
+        let upper_scale = f1_disc.val().max(f2_disc.val() + k_disc.val());
+        let scale_val = k_disc.val() * inv_2pi_sq;
         let (eps1_eff, eps2_eff, peak_excess) = select_effective_contour(
             model,
             mu,
@@ -370,33 +400,7 @@ pub fn price_spread_hurd_zhou<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
                 "Hurd-Zhou quadrature damping cancellation exceeds f64 precision",
             ));
         }
-        let call = df_r * spec.strike * sum * inv_2pi_sq;
-        let call_lb_t = (f1_disc - f2_disc - k_disc).max_val(T::zero());
-        let call_lb = call_lb_t.val();
-        let call_ub = f1_disc.val();
-        let bound_tol = 1e-7 * upper_scale.max(1.0);
-        if !call.all_lanes_finite()
-            || call.val() < call_lb - bound_tol
-            || call.val() > call_ub + bound_tol
-        {
-            return Err(QlError::InvalidArgument(
-                "Hurd-Zhou quadrature violated spread no-arbitrage bounds",
-            ));
-        }
-        let call = call.max_val(call_lb_t);
-        let price = apply_spread_parity(
-            call,
-            spec,
-            model.risk_free_rate,
-            model.dividend_yields,
-            spec.expiry,
-        );
-        if !price.all_lanes_finite() {
-            return Err(QlError::InvalidArgument(
-                "non-finite Hurd-Zhou quadrature spread price",
-            ));
-        }
-        Ok(price)
+        apply_spread_parity(k_disc * sum * inv_2pi_sq, spec.option_type, legs)
     })
 }
 
@@ -501,7 +505,7 @@ pub fn price_spread_hurd_zhou_fft_grid<T: Real, Z: LevyModel<T>, Y: LevyModel<T>
         let x1_min = config.center_x[0] - half_span;
         let x2_min = config.center_x[1] - half_span;
 
-        let mu = model.risk_neutral_drifts_unchecked();
+        let mu = model.pricing_drifts_unchecked();
         let eps1 = T::from_f64(config.eps1);
         let eps2 = T::from_f64(config.eps2);
 
@@ -521,8 +525,8 @@ pub fn price_spread_hurd_zhou_fft_grid<T: Real, Z: LevyModel<T>, Y: LevyModel<T>
             let u_t = T::from_f64(u_f);
             lg_u1.push(complex_ln_gamma(a3, u_f)?);
             lg_u2.push(complex_ln_gamma(a2, -u_f)?);
-            let (y1r, y1i) = model.idiosyncratic[0].char_exponent_shifted(u_t, -eps1);
-            let (y2r, y2i) = model.idiosyncratic[1].char_exponent_shifted(u_t, -eps2);
+            let (y1r, y1i) = model.idiosyncratic[0].pricing_exponent(u_t, -eps1);
+            let (y2r, y2i) = model.idiosyncratic[1].pricing_exponent(u_t, -eps2);
             idio1.push((y1r - eps1 * mu[0], y1i + u_t * mu[0]));
             idio2.push((y2r - eps2 * mu[1], y2i + u_t * mu[1]));
         }
@@ -543,7 +547,7 @@ pub fn price_spread_hurd_zhou_fft_grid<T: Real, Z: LevyModel<T>, Y: LevyModel<T>
                 for (z, a) in model.factors.iter().zip(&model.loadings) {
                     let uk = a[0] * u1 + a[1] * u2;
                     let bk = -(a[0] * eps1 + a[1] * eps2);
-                    let (zr, zi) = z.char_exponent_shifted(uk, bk);
+                    let (zr, zi) = z.pricing_exponent(uk, bk);
                     re += zr;
                     im += zi;
                 }
@@ -618,7 +622,7 @@ fn build_exchange_margrabe_nodes<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
     expiry: T,
     x_val: f64,
 ) -> Vec<(f64, f64)> {
-    probe_without_tape(|| {
+    ql_ad::TapeScope::probe(|| {
         let half = T::from_f64(-0.5);
         let char_at = |u: f64| -> (f64, f64) {
             let (er, ei) =
@@ -628,7 +632,7 @@ fn build_exchange_margrabe_nodes<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
         let log_env = |u: f64| -> f64 { char_at(u).0 - (u * u + 0.25).ln() };
         let peak = log_env(0.0);
         let mut u_decay = 1.0_f64;
-        while u_decay < 1e7 && log_env(u_decay) > peak - 38.0 {
+        while u_decay < LEWIS_FREQUENCY_LIMIT && log_env(u_decay) > peak - 38.0 {
             u_decay *= 1.5;
         }
 
@@ -722,12 +726,20 @@ pub(super) fn gaussian_log_ratio_variance<T: Real>(gap: T, product: T, rho: T, e
     (gap * gap + product * (T::one() - rho) * 2.0) * expiry
 }
 
-fn gaussian_log_ratio_sd<T: Real>(gap: T, product: T, rho: T, expiry: T) -> T {
+fn gaussian_log_ratio_sd<T: Real>(gap: T, sigma1: T, sigma2: T, rho: T, expiry: T) -> T {
     // At fixed perfect correlation, sqrt(gap² T) loses the volatility Hessian.
     if expiry.val() > 0.0 && rho.val() == 1.0 && !rho.has_nonzero_derivative_lanes() {
         return gap.abs() * expiry.sqrt();
     }
-    let var = gaussian_log_ratio_variance(gap, product, rho, expiry);
+    let scale = sigma1.val().max(sigma2.val());
+    if scale > 0. && !(1e-100..=1e100).contains(&scale) && expiry.val() > 0. {
+        let product = (sigma1 / scale) * (sigma2 / scale);
+        let var = gaussian_log_ratio_variance(gap / scale, product, rho, T::one());
+        if var.val() > 0. {
+            return var.sqrt() * scale * expiry.sqrt();
+        }
+    }
+    let var = gaussian_log_ratio_variance(gap, sigma1 * sigma2, rho, expiry);
     if var.val() == 0.0 && var.all_lanes_finite() {
         T::zero()
     } else {
@@ -760,9 +772,197 @@ fn gaussian_exchange_price<T: Real>(
     Ok(price)
 }
 
+// A relative carry below one ulp still changes the payoff on large legs.
+fn discounted_gap<T: Real>([x, y]: [T; 2], [qx, qy]: [T; 2], expiry: T, [fx, fy]: [T; 2]) -> T {
+    let raw = fx - fy;
+    if raw.val().abs() <= 1e-4 * fy.val() && x.val() > 0. && y.val() > 0. {
+        let carry = (qy - qx) * expiry;
+        if carry.val().abs() < 1e-8 {
+            let gap = ql_math::scaled_math::forward_gap(x, y, carry, x * carry.exp());
+            return crate::fft::discount(qy, expiry)(gap);
+        }
+    }
+    raw
+}
+
+impl<T: Real> SpreadOptionSpec<T> {
+    fn prepaid_gap(&self, rate: T, [q1, q2]: [T; 2], [f1, f2, k]: [T; 3]) -> T {
+        let x = self.weight1 * self.spot1;
+        if k.val() < f2.val() {
+            discounted_gap(
+                [x, self.weight2 * self.spot2],
+                [q1, q2],
+                self.expiry,
+                [f1, f2],
+            ) - k
+        } else {
+            discounted_gap([x, self.strike], [q1, rate], self.expiry, [f1, k]) - f2
+        }
+    }
+}
+
+// Conditional on jump counts the ratio is lognormal. Each clock scales
+// one prepaid leg and contributes an independent normal jump loading.
+fn conditional_counts<T: Real>(
+    clocks: &[crate::MertonJumpDiffusion<T>],
+    [f1, f2, gap]: [T; 3],
+    expiry: T,
+    loadings: &mut Vec<T>,
+    kind: OptionType,
+    work: &mut usize,
+) -> Result<T, &'static str> {
+    let Some((m, rest)) = clocks.split_first() else {
+        // A zero volatility still has curvature when another loading is
+        // positive. Start the norm at a nonzero component of this count.
+        let sd = if let Some(i) = loadings.iter().position(|x| x.val() != 0.) {
+            loadings[..i]
+                .iter()
+                .chain(&loadings[i + 1..])
+                .fold(loadings[i].abs(), |sd, &x| {
+                    ql_math::scaled_math::hypot(sd, x)
+                })
+        } else {
+            T::zero()
+        };
+        return gaussian_exchange_price(f1, f2, gap, sd, kind)
+            .map_err(|QlError::InvalidArgument(e)| e);
+    };
+    m.condition_counts(expiry, 2048, 2e-15, |n, stock, log| {
+        *work = work
+            .checked_sub(1)
+            .ok_or("exchange Poisson quadrature exhausted its work budget")?;
+        let legs = crate::merton::conditional_legs([f1, f2, gap], stock, log);
+        loadings.push(m.delta_j * (n as f64).sqrt());
+        let result = conditional_counts(rest, legs, expiry, loadings, kind, work);
+        loadings.pop();
+        result
+    })
+}
+
+// Common martingales cancel. A finite collection of remaining jump clocks
+// can retain a no-jump atom at arbitrarily small scales.
+fn conditional_exchange<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
+    model: &FactorLevyProcess2D<T, Z, Y>,
+    spots: [T; 2],
+    prepaid: [T; 3],
+    expiry: T,
+    kind: OptionType,
+) -> Option<Result<T, QlError>> {
+    let zero = T::zero();
+    let one = T::one();
+    let fixed = |v: T, x: f64| v.val() == x && !v.has_nonzero_derivative_lanes();
+    let idio = &model.idiosyncratic;
+    let factors = model
+        .factors
+        .iter()
+        .zip(&model.loadings)
+        .map(|(z, &a)| (z as &dyn LevyModel<T>, a))
+        .chain([
+            (&idio[0] as &dyn LevyModel<T>, [one, zero]),
+            (&idio[1], [zero, one]),
+        ]);
+    let mut jumps = Vec::new();
+    let mut gaussian = Vec::new();
+    for (m, [a, b]) in factors {
+        if fixed(a, b.val()) && !b.has_nonzero_derivative_lanes() {
+            continue;
+        }
+        if let Some(vol) = m.gaussian_diffusion_vol() {
+            if !fixed(vol, 0.) {
+                gaussian.push((vol, a, b));
+            }
+        } else {
+            jumps.push((m.conditional_component()?, [a, b]));
+        }
+    }
+    if gaussian.is_empty()
+        && let [(law, [a, b])] = jumps.as_slice()
+    {
+        let i = usize::from(a.val() < b.val());
+        if (fixed(*a, 1.) && fixed(*b, 0.)) || (fixed(*a, 0.) && fixed(*b, 1.)) {
+            let q = model.dividend_yields;
+            let side = if i == 0 {
+                kind
+            } else if kind.is_call() {
+                OptionType::Put
+            } else {
+                OptionType::Call
+            };
+            return crate::fft::conditional_jump_strip(
+                law,
+                spots[i],
+                &[spots[1 - i]],
+                q[1 - i],
+                q[i],
+                expiry,
+                |_| side,
+                LEWIS_FREQUENCY_LIMIT,
+            )
+            .map(|res| res.map(|v| v[0]));
+        }
+    }
+    let mut clocks = Vec::with_capacity(jumps.len());
+    for (law, [a, b]) in jumps {
+        let m = law.conditional_merton()?;
+        let mean = |x: T| {
+            m.lambda_j.val()
+                * expiry.val()
+                * (x.val() * m.mu_j.val() + 0.5 * (x.val() * m.delta_j.val()).powi(2)).exp()
+        };
+        if mean(a).max(mean(b)) > 4096. {
+            return None;
+        }
+        if !fixed(m.sigma, 0.) {
+            gaussian.push((m.sigma, a, b));
+        }
+        clocks.push((m, a, b));
+    }
+    // Keep the 1D transform for resolved densities. The integration limit
+    // must reach six diffusion widths in frequency space.
+    let width = gaussian.iter().fold(0_f64, |sd, (v, a, b)| {
+        sd.hypot((a.val() - b.val()) * v.val())
+    });
+    if !clocks.is_empty() && width * expiry.val().sqrt() * LEWIS_FREQUENCY_LIMIT >= 6. {
+        return None;
+    }
+    // The series always evaluates at least three counts for each clock.
+    if 3usize
+        .checked_pow(clocks.len() as u32)
+        .is_none_or(|n| n > MAX_QUADRATURE_NODES)
+    {
+        return Some(Err(QlError::InvalidArgument(
+            "too many independent exchange jump clocks",
+        )));
+    }
+    let mut loadings = Vec::with_capacity(gaussian.len() + clocks.len());
+    let t = expiry.sqrt();
+    loadings.extend(gaussian.into_iter().map(|(v, a, b)| (a - b) * v * t));
+    // Tilt by S2. A normal jump's mean moves by b delta² and its
+    // intensity is multiplied by the b moment.
+    let clocks: Vec<_> = clocks
+        .into_iter()
+        .map(|(m, a, b)| {
+            let d = a - b;
+            let offset = b * m.delta_j * m.delta_j;
+            crate::MertonJumpDiffusion {
+                sigma: zero,
+                lambda_j: m.lambda_j * (b * (m.mu_j + offset * 0.5)).exp(),
+                mu_j: d * (m.mu_j + offset),
+                delta_j: d.abs() * m.delta_j,
+            }
+        })
+        .collect();
+    let mut work = MAX_QUADRATURE_NODES;
+    Some(
+        conditional_counts(&clocks, prepaid, expiry, &mut loadings, kind, &mut work)
+            .map_err(Into::into),
+    )
+}
+
 /// Exact pricer at $K = 0$ for the bivariate Lévy Margrabe
 /// exchange option $(w_1 S_1(T) - w_2 S_2(T))_+$ (call) or $(w_2 S_2(T) - w_1 S_1(T))_+$ (put).
-/// Pure Gaussian models use the Black formula. The 1D Lewis integral for jump models uses
+/// Pure Gaussian models use the Black formula. Under-resolved compound Poisson
+/// densities use conditional prices where available. The 1D Lewis integral uses
 /// $S_2$ as numeraire so the half-moment contour $\Phi_T(u - i/2, -u - i/2)$ is guaranteed
 /// to lie strictly inside the open exponential-moment strip of every martingale-valid factor model.
 pub fn price_exchange_levy_margrabe<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
@@ -792,11 +992,18 @@ pub fn price_exchange_levy_margrabe<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
         if expiry.val() == 0.0 {
             return gaussian_exchange_price(w1s1, w2s2, w1s1 - w2s2, T::zero(), option_type);
         }
-        let f1_disc = w1s1 * (-model.dividend_yields[0] * expiry).exp();
-        let f2_disc = w2s2 * (-model.dividend_yields[1] * expiry).exp();
-        let diff_var = model.validated_spread_diff_variance(expiry)?;
-        let exchange =
-            |sd| gaussian_exchange_price(f1_disc, f2_disc, f1_disc - f2_disc, sd, option_type);
+        let f1_disc = crate::fft::discount(model.dividend_yields[0], expiry)(w1s1);
+        let f2_disc = crate::fft::discount(model.dividend_yields[1], expiry)(w2s2);
+        let gap = discounted_gap(
+            [w1s1, w2s2],
+            model.dividend_yields,
+            expiry,
+            [f1_disc, f2_disc],
+        );
+        let exchange = |sd| gaussian_exchange_price(f1_disc, f2_disc, gap, sd, option_type);
+        if let Some((sig1, sig2, rho)) = model.exact_bs_params() {
+            return exchange(gaussian_log_ratio_sd(sig1 - sig2, sig1, sig2, rho, expiry));
+        }
         // A single common Gaussian shock has an unsquared log-ratio loading.
         if let [a] = model.loadings.as_slice()
             && let Some(sigma) = model.factors[0].gaussian_diffusion_vol()
@@ -807,6 +1014,7 @@ pub fn price_exchange_levy_margrabe<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
         {
             return exchange((a[0] - a[1]).abs() * sigma * expiry.sqrt());
         }
+        let diff_var = model.validated_spread_diff_variance(expiry)?;
         // A vanishing fourth cumulant alone can miss an active skew Hessian at nu=0 in VG.
         if diff_var.val() > 0.0
             && model
@@ -820,41 +1028,54 @@ pub fn price_exchange_levy_margrabe<T: Real, Z: LevyModel<T>, Y: LevyModel<T>>(
         {
             return exchange(diff_var.sqrt());
         }
-        if diff_var.val() <= 1e-24 {
+        if let Some(value) = conditional_exchange(
+            model,
+            [w1s1, w2s2],
+            [f1_disc, f2_disc, gap],
+            expiry,
+            option_type,
+        ) {
+            return value;
+        }
+        if diff_var.val() == 0. {
             return exchange(T::zero());
         }
 
         // Convexity of the exponential-moment strip guarantees eps = (-0.5, -0.5) is interior.
-        let mu = model.risk_neutral_drifts_unchecked();
+        let mu = model.pricing_drifts_unchecked();
         let half = T::from_f64(-0.5);
-        let log_ratio = (w1s1 / w2s2).ln();
+        let log_ratio = ql_math::scaled_math::log_ratio(w1s1, w2s2);
+        let half_t = expiry * 0.5;
+        let [q1, q2] = model.dividend_yields;
+        let carry = (model.risk_free_rate - q1) * half_t + (model.risk_free_rate - q2) * half_t;
         let nodes = build_exchange_margrabe_nodes(model, mu, expiry, log_ratio.val());
         let mut integral = T::zero();
         for &(u_f, wt) in &nodes {
             let u = T::from_f64(u_f);
             let (er, ei) = model.char_exponent_fast(mu, u, -u, half, half, expiry);
             let phase = log_ratio * u_f + ei;
-            integral += er.exp() * phase.cos() * wt;
+            integral += (er - carry).exp() * phase.cos() * wt;
         }
-        let df_r = (-model.risk_free_rate * expiry).exp();
-        let call = f1_disc - df_r * (w1s1 * w2s2).sqrt() * integral / PI;
-        let raw_price = if option_type.is_call() {
-            call
+        let root1 = crate::fft::discount(q1, half_t)(w1s1.sqrt());
+        let root2 = crate::fft::discount(q2, half_t)(w2s2.sqrt());
+        let leg = if option_type.is_call() {
+            f1_disc
         } else {
-            call - f1_disc + f2_disc
+            f2_disc
         };
+        let raw_price = leg - (root1 / PI) * root2 * integral;
         if !raw_price.all_lanes_finite() {
             return Err(QlError::InvalidArgument(
                 "non-finite Levy Margrabe exchange price",
             ));
         }
-        let lb = crate::intrinsic_value(f1_disc, f2_disc, option_type);
+        let lb = crate::intrinsic_value(gap, T::zero(), option_type);
         let ub = if option_type.is_call() {
             f1_disc.val()
         } else {
             f2_disc.val()
         };
-        let scale = f1_disc.val().max(f2_disc.val()).max(1.0);
+        let scale = f1_disc.val().max(f2_disc.val());
         if raw_price.val() < lb.val() - 1e-8 * scale || raw_price.val() > ub + 1e-8 * scale {
             return Err(QlError::InvalidArgument(
                 "Levy Margrabe quadrature violated exchange no-arbitrage bounds",
@@ -905,10 +1126,16 @@ pub fn margrabe_black_scholes_price<T: Real>(
         {
             return Err(QlError::InvalidArgument("invalid Margrabe inputs"));
         }
-        let f1 = weight1 * spot1 * (-dividend_yield1 * expiry).exp();
-        let f2 = weight2 * spot2 * (-dividend_yield2 * expiry).exp();
-        let sd = gaussian_log_ratio_sd(sigma1 - sigma2, sigma1 * sigma2, rho, expiry);
-        gaussian_exchange_price(f1, f2, f1 - f2, sd, option_type)
+        let f1 = crate::fft::discount(dividend_yield1, expiry)(weight1 * spot1);
+        let f2 = crate::fft::discount(dividend_yield2, expiry)(weight2 * spot2);
+        let sd = gaussian_log_ratio_sd(sigma1 - sigma2, sigma1, sigma2, rho, expiry);
+        let gap = discounted_gap(
+            [weight1 * spot1, weight2 * spot2],
+            [dividend_yield1, dividend_yield2],
+            expiry,
+            [f1, f2],
+        );
+        gaussian_exchange_price(f1, f2, gap, sd, option_type)
     })
 }
 
@@ -942,280 +1169,341 @@ pub fn kirk_spread_approximation<T: Real>(
                 "invalid Kirk spread approximation parameters",
             ));
         }
-        let f1 = spec.weight1 * spec.spot1 * (-dividend_yield1 * spec.expiry).exp();
-        let f2 = spec.weight2 * spec.spot2 * (-dividend_yield2 * spec.expiry).exp();
-        let k_disc = spec.strike * (-risk_free_rate * spec.expiry).exp();
+        let [f1, f2, k_disc] = spec.prepaid_legs(
+            risk_free_rate,
+            [dividend_yield1, dividend_yield2],
+            spec.expiry,
+        );
         let f2_plus_k = f2 + k_disc;
         // Subtract the larger component first to retain both gaps even below one ulp of F2.
-        let (difference, gap, effective_sigma2) = if k_disc.val() < f2.val() {
+        let difference = spec.prepaid_gap(
+            risk_free_rate,
+            [dividend_yield1, dividend_yield2],
+            [f1, f2, k_disc],
+        );
+        let (gap, effective_sigma2) = if k_disc.val() < f2.val() {
             let w = k_disc / f2_plus_k;
-            (
-                f1 - f2 - k_disc,
-                sigma1 - sigma2 + sigma2 * w,
-                sigma2 * (T::one() - w),
-            )
+            (sigma1 - sigma2 + sigma2 * w, sigma2 * (T::one() - w))
         } else {
             let vol = sigma2 * (f2 / f2_plus_k);
-            (f1 - k_disc - f2, sigma1 - vol, vol)
+            (sigma1 - vol, vol)
         };
-        let sd = gaussian_log_ratio_sd(gap, sigma1 * effective_sigma2, rho, spec.expiry);
+        let sd = gaussian_log_ratio_sd(gap, sigma1, effective_sigma2, rho, spec.expiry);
         gaussian_exchange_price(f1, f2_plus_k, difference, sd, spec.option_type)
     })
 }
 
-/// Overflow-free 1D conditional Black–Scholes spread price and exact analytical `dV/drho`
-/// over precomputed quadrature nodes (preserves all AD lanes for `Dual`, `Dual2`, `TapeVar`).
-fn bs_conditional_rho_eval<T: Real>(
-    spec: &SpreadOptionSpec<T>,
-    sigma1: T,
-    sigma2: T,
-    rho: T,
-    rates: BsSpreadRates<T>,
-    nodes: &[(f64, f64)],
-) -> (T, T) {
-    let sqrt_t = spec.expiry.sqrt();
-    let s1 = sigma1 * sqrt_t;
-    let s2 = sigma2 * sqrt_t;
-    let beta = rho * s1;
-    let s_cond = s1 * ((T::one() - rho) * (T::one() + rho)).sqrt();
-    let moments = ConditionalBsMoments {
-        sd2: s2,
-        sd2_sq: s2 * s2,
-        beta,
-        sd_cond: s_cond,
-    };
-    let (price, df_r, sum_drho) =
-        conditional_bs_spread_quad(spec, rates, moments, nodes, Some(&mut |w| w));
-    let dv_drho = -df_r * (s1 * s2 / s_cond) * sum_drho;
-    (price, dv_drho)
+#[derive(Clone, Copy)]
+enum SpreadUnknown<T> {
+    Correlation { sigma1: T, sigma2: T },
+    Volatility { rho: T },
 }
 
-/// Overflow-free 1D conditional Black–Scholes spread price and exact analytical `dV/dsigma`
-/// at symmetric volatility $\sigma_1 = \sigma_2 = \sigma$.
-fn bs_conditional_vol_eval<T: Real>(
-    spec: &SpreadOptionSpec<T>,
-    sigma: T,
-    rho: T,
-    rates: BsSpreadRates<T>,
-    nodes: &[(f64, f64)],
-) -> (T, T) {
-    let sqrt_t = spec.expiry.sqrt();
-    let s = sigma * sqrt_t;
-    let beta = rho * s;
-    let sqrt_1mr2 = ((T::one() - rho) * (T::one() + rho)).sqrt();
-    let s_cond = s * sqrt_1mr2;
-    let moments = ConditionalBsMoments {
-        sd2: s,
-        sd2_sq: s * s,
-        beta,
-        sd_cond: s_cond,
-    };
-    let (price, df_r, sum_dsig) = conditional_bs_spread_quad(
-        spec,
-        rates,
-        moments,
-        nodes,
-        Some(&mut |w| T::one() - rho * w * 2.0 + w * w),
-    );
-    let dv_dsig = df_r * (sqrt_t / sqrt_1mr2) * sum_dsig;
-    (price, dv_dsig)
-}
+impl<T: Real> SpreadUnknown<T> {
+    fn parameters(self, x: T) -> [T; 3] {
+        match self {
+            Self::Correlation { sigma1, sigma2 } => [sigma1, sigma2, x],
+            Self::Volatility { rho } => [x, x, rho],
+        }
+    }
 
-/// Evaluate bivariate Black–Scholes spread price together with analytic first derivative
-/// `dV/drho` in `T` (preserving exact mixed partials for `Dual2` IFT) and primal second
-/// derivative `d2V/drho2` in `f64`. At $K = 0$, preserves exact 1st and 2nd right-derivatives
-/// on active `spec.strike` AD lanes via exact closed-form Margrabe strike sensitivities.
-fn bs_hurd_zhou_price_and_rho_jets<T: Real>(
-    spec: &SpreadOptionSpec<T>,
-    sigma1: T,
-    sigma2: T,
-    rho: T,
-    rates: BsSpreadRates<T>,
-    need_second: bool,
-) -> Result<(T, T, f64), QlError> {
-    if spec.strike.val() == 0.0 {
-        let f1 = spec.weight1 * spec.spot1 * (-rates.div_yields[0] * spec.expiry).exp();
-        let f2 = spec.weight2 * spec.spot2 * (-rates.div_yields[1] * spec.expiry).exp();
-        let s1_sq = sigma1 * sigma1 * spec.expiry;
-        let s2_sq = sigma2 * sigma2 * spec.expiry;
-        let c = sigma1 * sigma2 * spec.expiry;
-        let var = gaussian_log_ratio_variance(sigma1 - sigma2, sigma1 * sigma2, rho, spec.expiry);
-        let s = var.sqrt();
-        let ln_ratio = ln_ratio_near_one(f1, f2);
-        let d1 = ln_ratio / s + s * 0.5;
-        let d2 = d1 - s;
-        let mut price =
-            ql_vol::black76_undiscounted(f1, f2, s, T::one(), spec.option_type.is_call());
-        let vega = f1 * d1.norm_pdf();
-        let mut dv_drho = -vega * (c / s);
-        let s_f = s.val();
-        let c_f = c.val();
-        let d2v_drho2 = vega.val() * (c_f * c_f) / (s_f * s_f * s_f) * (d1.val() * d2.val() - 1.0);
-        if spec.strike.has_nonzero_derivative_lanes() {
-            let df_r = (-rates.rate * spec.expiry).exp();
-            let mu_w = ln_ratio - (s1_sq - s2_sq) * 0.5;
-            let d0 = mu_w / s;
-            let dv_dk = if spec.option_type.is_call() {
-                -df_r * d0.norm_cdf()
-            } else {
-                df_r * (-d0).norm_cdf()
+    fn exchange_root(
+        self,
+        [f1, f2, gap, expiry, price]: [T; 5],
+        is_call: bool,
+    ) -> Result<T, QlError> {
+        let vol = ql_vol::implied_black_with_difference(f1, f2, gap, expiry, price, is_call)
+            .map_err(|_| QlError::InvalidArgument("invalid implied exchange price"))?;
+        let x = match self {
+            Self::Correlation { sigma1, sigma2 } => {
+                let gap = sigma1 - sigma2;
+                T::one() - ((vol - gap) / sigma2) * ((vol + gap) / sigma1) * 0.5
+            }
+            Self::Volatility { rho } => vol / ((T::one() - rho) * 2.).sqrt(),
+        };
+        self.checked_root(x)
+    }
+
+    fn checked_root(self, x: T) -> Result<T, QlError> {
+        let interior = match self {
+            Self::Correlation { .. } => x.val().abs() < 1.,
+            Self::Volatility { .. } => x.val() > 0.,
+        };
+        if !interior || !x.all_lanes_finite() {
+            return Err(QlError::InvalidArgument(
+                "price outside implied spread domain",
+            ));
+        }
+        Ok(x)
+    }
+
+    fn exchange(
+        self,
+        spec: &SpreadOptionSpec<T>,
+        [f1, f2, k]: [T; 3],
+        gap: T,
+        target: T,
+    ) -> Result<T, QlError> {
+        let is_call = spec.option_type.is_call();
+        if let SpreadUnknown::Correlation { sigma1, sigma2 } = self.primal() {
+            // Inverting a rounded endpoint premium can move rho a few ulps
+            // into the open interval. Test the prices themselves first.
+            let endpoint = |rho| {
+                let sd =
+                    gaussian_log_ratio_sd(sigma1 - sigma2, sigma1, sigma2, rho, spec.expiry.val());
+                gaussian_exchange_price(f1.val(), f2.val(), gap.val(), sd, spec.option_type)
             };
-            price += spec.strike * dv_dk;
-            if need_second {
-                let d0_f = d0.val();
-                let df_r_f = df_r.val();
-                let var_f = var.val();
-                let s1_sq_f = s1_sq.val();
-                let s2_sq_f = s2_sq.val();
-                let rho_f = rho.val();
-                let alpha = (s2_sq_f - rho_f * c_f) / var_f;
-                let expo = -0.5 * d0_f * d0_f + 0.5 * s2_sq_f - alpha * mu_w.val()
-                    + 0.5 * s1_sq_f * s2_sq_f * (1.0 - rho_f * rho_f) / var_f;
-                let d2v_dk2_f = (df_r_f * df_r_f / (f2.val() * s_f * TAU.sqrt())) * expo.exp();
-                price += spec.strike * spec.strike * (0.5 * d2v_dk2_f);
-                let d2v_drho_dk_f = -df_r_f * d0_f.norm_pdf() * d0_f * c_f / var_f;
-                dv_drho += spec.strike * d2v_drho_dk_f;
+            if target.val() <= endpoint(1.)? || target.val() >= endpoint(-1.)? {
+                return Err(QlError::InvalidArgument(
+                    "exchange price outside implied correlation domain",
+                ));
             }
         }
-        return Ok((price, dv_drho, d2v_drho2));
+        let input = [f1, f2, gap, spec.expiry, target];
+        if !k.has_nonzero_derivative_lanes() {
+            return self.exchange_root(input, is_call);
+        }
+
+        // A live strike still moves the exercise boundary at K=0. Reuse
+        // the two-asset law's exact lognormal density at that boundary.
+        let root = self.primal().exchange_root(input.map(Real::val), is_call)?;
+        let [a, b, rho] = self.primal().parameters(root);
+        let t = spec.expiry.val().sqrt();
+        let sd = gaussian_log_ratio_sd(a - b, a, b, rho, spec.expiry.val());
+        let d1 = ql_math::scaled_math::log_ratio(f1.val(), f2.val()) / sd + sd * 0.5;
+        let slope = f1.val()
+            * d1.norm_pdf()
+            * match self {
+                Self::Correlation { .. } => -(a * t / sd) * (b * t),
+                Self::Volatility { .. } => sd / root,
+            };
+        let invalid = |_| QlError::InvalidArgument("singular implied exchange lift");
+        ql_ad::try_ift_lift_1d_fallible(
+            root,
+            slope,
+            |x| {
+                let [a, b, rho] = self.parameters(x);
+                let law = ql_vol::TwoAssetLaw {
+                    means: [f1, f2],
+                    weights: [T::one(), -T::one()],
+                    spread: T::zero(),
+                    annual_vols: [a * spec.expiry.sqrt(), b * spec.expiry.sqrt()],
+                    correlation: rho,
+                    expiry: 1.,
+                    model: ql_vol::TwoAssetModel::ShiftedLognormal {
+                        shifts: [T::zero(); 2],
+                    },
+                };
+                let price = law
+                    .price(k, is_call, false, Default::default())
+                    .map_err(|_| {
+                        QlError::InvalidArgument("non-finite exchange strike derivatives")
+                    })?;
+                let residual = price.option_rate - target;
+                Ok(residual - residual.val())
+            },
+            invalid,
+        )
     }
 
-    let nodes = build_bs_spread_nodes(spec, rates, sigma1.val(), sigma2.val(), rho.val());
-    let (price, dv_drho) = bs_conditional_rho_eval(spec, sigma1, sigma2, rho, rates, &nodes);
-    let d2v_drho2 = if need_second {
-        let lift = |x: T| ql_ad::Dual::<1>::from_value(x.val());
-        let sp_d = spec.map_real(lift);
-        let rates_d = rates.map_real(lift);
-        let (_, dv_d) = bs_conditional_rho_eval(
-            &sp_d,
-            lift(sigma1),
-            lift(sigma2),
-            ql_ad::Dual::<1>::variable(rho.val(), 0),
-            rates_d,
-            &nodes,
-        );
-        dv_d.d[0]
-    } else {
-        0.0
-    };
-    Ok((price, dv_drho, d2v_drho2))
-}
+    fn primal(self) -> SpreadUnknown<f64> {
+        match self {
+            Self::Correlation { sigma1, sigma2 } => SpreadUnknown::Correlation {
+                sigma1: sigma1.val(),
+                sigma2: sigma2.val(),
+            },
+            Self::Volatility { rho } => SpreadUnknown::Volatility { rho: rho.val() },
+        }
+    }
 
-/// Evaluate bivariate Black–Scholes spread price at symmetric volatility $\sigma_1 = \sigma_2 = \sigma$
-/// together with exact `dV/dsigma` in `T` and `d2V/dsigma2` in `f64`. At $K = 0$, preserves exact
-/// 1st and 2nd right-derivatives on active `spec.strike` AD lanes.
-fn bs_hurd_zhou_price_and_vol_jets<T: Real>(
-    spec: &SpreadOptionSpec<T>,
-    sigma: T,
-    rho: T,
-    rates: BsSpreadRates<T>,
-    need_second: bool,
-) -> Result<(T, T, f64), QlError> {
-    if spec.strike.val() == 0.0 {
-        let f1 = spec.weight1 * spec.spot1 * (-rates.div_yields[0] * spec.expiry).exp();
-        let f2 = spec.weight2 * spec.spot2 * (-rates.div_yields[1] * spec.expiry).exp();
-        let c = ((T::one() - rho) * 2.0 * spec.expiry).sqrt();
-        let s = sigma * c;
-        let ln_ratio = ln_ratio_near_one(f1, f2);
-        let d1 = ln_ratio / s + s * 0.5;
-        let d2 = d1 - s;
-        let mut price =
-            ql_vol::black76_undiscounted(f1, f2, s, T::one(), spec.option_type.is_call());
-        let vega = f1 * d1.norm_pdf();
-        let mut dv_dsig = vega * c;
-        let d2v_dsig2 = vega.val() * c.val() * c.val() * d1.val() * d2.val() / s.val();
-        if spec.strike.has_nonzero_derivative_lanes() {
-            let df_r = (-rates.rate * spec.expiry).exp();
-            let d0 = ln_ratio / s;
-            let dv_dk = if spec.option_type.is_call() {
-                -df_r * d0.norm_cdf()
+    fn solve(
+        self,
+        target: T,
+        spec: &SpreadOptionSpec<T>,
+        rates: BsSpreadRates<T>,
+        config: &HurdZhouQuadConfig,
+    ) -> Result<T, QlError> {
+        config.validate()?;
+        spec.validate(false)?;
+        let valid = match self {
+            Self::Correlation { sigma1, sigma2 } => sigma1.val() > 0. && sigma2.val() > 0.,
+            Self::Volatility { rho } => rho.val().abs() < 1.,
+        };
+        if !valid
+            || spec.expiry.val() <= 0.
+            || target.val() <= 0.
+            || !self
+                .parameters(T::zero())
+                .iter()
+                .chain(&rates.div_yields)
+                .chain([&rates.rate, &target])
+                .all(Real::all_lanes_finite)
+        {
+            return Err(QlError::InvalidArgument("invalid implied spread inputs"));
+        }
+        let legs = spec.prepaid_legs(rates.rate, rates.div_yields, spec.expiry);
+        let [f1, f2, k] = legs;
+        let gap = spec.prepaid_gap(rates.rate, rates.div_yields, legs);
+        // Use the same side at equality in both the time value and price,
+        // so differentiating parity does not leave a spurious ATM delta.
+        let call = gap.val() <= 0.;
+        let intrinsic = match (call, spec.option_type.is_call()) {
+            (true, false) => -gap,
+            (false, true) => gap,
+            _ => T::zero(),
+        };
+        let cap = if spec.option_type.is_call() {
+            f1
+        } else {
+            f2 + k
+        };
+        if !legs.iter().all(Real::all_lanes_finite)
+            || target.val() <= intrinsic.val()
+            || target.val() >= cap.val()
+        {
+            return Err(QlError::InvalidArgument(
+                "spread price outside strict no-arbitrage bounds",
+            ));
+        }
+        if spec.strike.val() == 0. {
+            return self.exchange(spec, legs, gap + k, target);
+        }
+
+        // Solve for the time value. This keeps a large intrinsic component
+        // out of the residual and avoids discounting trial prices twice.
+        let target = target - intrinsic;
+        let sp = SpreadOptionSpec {
+            spot1: f1,
+            spot2: f2,
+            weight1: T::one(),
+            weight2: T::one(),
+            strike: k,
+            expiry: spec.expiry,
+            option_type: if call {
+                OptionType::Call
             } else {
-                df_r * (-d0).norm_cdf()
-            };
-            price += spec.strike * dv_dk;
-            if need_second {
-                let sig2_t = sigma.val() * sigma.val() * spec.expiry.val();
-                let rho_f = rho.val();
-                let s_f = s.val();
-                let d0_f = d0.val();
-                let df_r_f = df_r.val();
-                let expo =
-                    -0.5 * d0_f * d0_f - 0.5 * ln_ratio.val() + 0.25 * (3.0 + rho_f) * sig2_t;
-                let d2v_dk2_f = (df_r_f * df_r_f / (f2.val() * s_f * TAU.sqrt())) * expo.exp();
-                price += spec.strike * spec.strike * (0.5 * d2v_dk2_f);
-                let d2v_dsig_dk_f = df_r_f * d0_f.norm_pdf() * d0_f / sigma.val();
-                dv_dsig += spec.strike * d2v_dsig_dk_f;
+                OptionType::Put
+            },
+        };
+        let rates = BsSpreadRates {
+            rate: T::zero(),
+            div_yields: [T::zero(); 2],
+        };
+        let sp_f = sp.map_real(|x| x.val());
+        let rates_f = rates.map_real(|x| x.val());
+        let unknown = self.primal();
+        let point = |x| {
+            let [a, b, rho] = unknown.parameters(x);
+            let grid = build_bs_spread_nodes(&sp_f, rates_f, a, b, rho);
+            let (price, slope) = unknown.price_and_slope(&sp_f, rates_f, x, &grid);
+            (x, grid, price - target.val(), slope)
+        };
+        let no_root = QlError::InvalidArgument("spread price outside implied parameter domain");
+        let (lo, hi, left, right) = match unknown {
+            SpreadUnknown::Correlation { sigma1, sigma2 } => {
+                let endpoint = |rho| {
+                    let (u, v, w, gap) = super::gaussian_spread::gaussian_cov_and_singular_gap_bs(
+                        sigma1,
+                        sigma2,
+                        rho,
+                        sp_f.expiry,
+                    );
+                    gaussian_conditional_spread_price_exact(&sp_f, u, v, w, Some(gap), rates_f)
+                        .map(|p| p - target.val())
+                };
+                let (left, right) = (endpoint(-1.)?, endpoint(1.)?);
+                if left <= 0. || right >= 0. {
+                    return Err(no_root);
+                }
+                (-1., 1., left, right)
             }
-        }
-        return Ok((price, dv_dsig, d2v_dsig2));
-    }
-
-    let nodes = build_bs_spread_nodes(spec, rates, sigma.val(), sigma.val(), rho.val());
-    let (price, dv_dsig) = bs_conditional_vol_eval(spec, sigma, rho, rates, &nodes);
-    let d2v_dsig2 = if need_second {
-        let lift = |x: T| ql_ad::Dual::<1>::from_value(x.val());
-        let sp_d = spec.map_real(lift);
-        let rates_d = rates.map_real(lift);
-        let (_, dv_d) = bs_conditional_vol_eval(
-            &sp_d,
-            ql_ad::Dual::<1>::variable(sigma.val(), 0),
-            lift(rho),
-            rates_d,
-            &nodes,
-        );
-        dv_d.d[0]
-    } else {
-        0.0
-    };
-    Ok((price, dv_dsig, d2v_dsig2))
-}
-
-/// Safeguarded Newton–bisection solver on a monotone bracket `(lo, hi)` where `eval(x)` returns
-/// `(residual, slope)`. `increasing` indicates whether `residual` is strictly increasing in `x`.
-fn safeguarded_newton_1d(
-    mut lo: f64,
-    mut hi: f64,
-    mut x: f64,
-    tol: f64,
-    increasing: bool,
-    eval: impl Fn(f64) -> Result<(f64, f64), QlError>,
-    err_msg: &'static str,
-) -> Result<f64, QlError> {
-    for _ in 0..64 {
-        let (res, slope) = eval(x)?;
-        if res.abs() <= tol || (hi - lo) <= 1e-13 * (1.0 + x.abs()) {
-            return Ok(x);
-        }
-        let go_right = if increasing { res < 0.0 } else { res > 0.0 };
-        if go_right {
-            lo = x;
-        } else {
-            hi = x;
-        }
-        let slope_ok = slope.is_finite()
-            && if increasing {
-                slope > 1e-16
+            SpreadUnknown::Volatility { .. } => {
+                let mut hi = 0.5 / sp_f.expiry.sqrt();
+                let mut right = point(hi).2;
+                while right < 0. {
+                    hi *= 2.;
+                    if !hi.is_finite() {
+                        return Err(no_root);
+                    }
+                    right = point(hi).2;
+                }
+                (0., hi, -target.val(), right)
+            }
+        };
+        // One final Newton step uses the unrounded residual and the same
+        // quadrature. Measure convergence in parameter units.
+        let mut last = None;
+        let solve = |x| {
+            if x == lo {
+                return (left, 0.);
+            }
+            if x == hi {
+                return (right, 0.);
+            }
+            let trial = point(x);
+            let (r, s) = (trial.2, trial.3);
+            last = Some(trial);
+            let unit = if lo == 0. { x } else { 1. };
+            if (r / s).abs() <= 1e-13 * unit {
+                (0., s)
             } else {
-                slope < -1e-16
-            };
-        let cand = if slope_ok {
-            x - res / slope
-        } else {
-            0.5 * (lo + hi)
+                (r, s)
+            }
         };
-        x = if cand > lo && cand < hi {
-            cand
-        } else {
-            0.5 * (lo + hi)
-        };
+        let root = ql_math::newton_safe_solve(solve, lo, hi, 0., 128).map_err(|_| no_root)?;
+        let (_, nodes, residual, slope) =
+            last.filter(|v| v.0 == root).unwrap_or_else(|| point(root));
+        let lifted = ql_ad::try_ift_lift_1d_iterated(root, slope, |x| {
+            if T::derivative_order() == 0 {
+                return T::from_f64(residual);
+            }
+            let moments = self.moments(x, sp.expiry);
+            conditional_bs_spread_quad(&sp, rates, moments, &nodes, None).0 - target
+        })
+        .map_err(|_| QlError::InvalidArgument("singular or non-finite implied spread lift"))?;
+        self.checked_root(lifted)
     }
-    Err(QlError::InvalidArgument(err_msg))
+
+    fn moments(self, x: T, expiry: T) -> ConditionalBsMoments<T> {
+        let [a, b, rho] = self.parameters(x);
+        let s1 = a * expiry.sqrt();
+        let s2 = b * expiry.sqrt();
+        ConditionalBsMoments {
+            sd2: s2,
+            sd2_sq: s2 * s2,
+            beta: rho * s1,
+            sd_cond: s1 * ((T::one() - rho) * (T::one() + rho)).sqrt(),
+        }
+    }
 }
 
-/// 1D IFT implied correlation inversion for a bivariate Black–Scholes spread ($K > 0$)
-/// or exchange ($K = 0$, Margrabe) option. Solves for the unique $\rho^* \in (-1, 1)$ in primal
-/// `f64` via safeguarded Newton–bisection and lifts exact `Dual`/`Dual2`/`TapeVar` sensitivities
-/// via [`ql_ad::try_ift_lift_1d`] inside [`ql_ad::TapeScope::rollback_on_err`].
+impl SpreadUnknown<f64> {
+    fn price_and_slope(
+        self,
+        sp: &SpreadOptionSpec,
+        rates: BsSpreadRates<f64>,
+        x: f64,
+        nodes: &[(f64, f64)],
+    ) -> (f64, f64) {
+        let m = self.moments(x, sp.expiry);
+        let [_, _, rho] = self.parameters(x);
+        let residual_var = (1. - rho) * (1. + rho);
+        let mut weight = |w: f64| match self {
+            Self::Correlation { .. } => w,
+            Self::Volatility { .. } => residual_var + (w - rho) * (w - rho),
+        };
+        let (p, df, sum) = conditional_bs_spread_quad(sp, rates, m, nodes, Some(&mut weight));
+        let scale = match self {
+            Self::Correlation { .. } => -m.sd2,
+            Self::Volatility { .. } => sp.expiry.sqrt(),
+        };
+        (p, df * scale / residual_var.sqrt() * sum)
+    }
+}
+
+/// Implied correlation in $(-1,1)$ for a bivariate Black–Scholes spread ($K > 0$)
+/// or exchange ($K = 0$, Margrabe) option. The positive-strike solve uses safeguarded
+/// Newton steps in `f64` and replays the conditional price for each AD order.
 #[allow(clippy::too_many_arguments)]
 pub fn try_implied_correlation_spread<T: Real>(
     target_price: T,
@@ -1228,71 +1516,20 @@ pub fn try_implied_correlation_spread<T: Real>(
     config: &HurdZhouQuadConfig,
 ) -> Result<T, QlError> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        config.validate()?;
-        spec.validate(false)?;
-        if [
+        SpreadUnknown::Correlation { sigma1, sigma2 }.solve(
             target_price,
-            sigma1,
-            sigma2,
-            risk_free_rate,
-            dividend_yield1,
-            dividend_yield2,
-        ]
-        .iter()
-        .any(|x| !x.all_lanes_finite())
-            || sigma1.val() <= 0.0
-            || sigma2.val() <= 0.0
-            || spec.expiry.val() <= 0.0
-            || target_price.val() <= 0.0
-        {
-            return Err(QlError::InvalidArgument(
-                "invalid inputs for implied spread correlation",
-            ));
-        }
-
-        let spec_f = spec.map_real(|x| x.val());
-        let rates = BsSpreadRates {
-            rate: risk_free_rate,
-            div_yields: [dividend_yield1, dividend_yield2],
-        };
-        let rates_f = rates.map_real(|x| x.val());
-        let (s1_f, s2_f) = (sigma1.val(), sigma2.val());
-        let target_f = target_price.val();
-
-        let eval_f = |rho: f64| -> Result<(f64, f64), QlError> {
-            let (p, dp, _) =
-                bs_hurd_zhou_price_and_rho_jets(&spec_f, s1_f, s2_f, rho, rates_f, false)?;
-            Ok((p - target_f, dp))
-        };
-
-        // Price is strictly decreasing in rho: f(lo) > 0 > f(hi).
-        let (lo, hi) = (-0.999, 0.999);
-        if eval_f(lo)?.0 <= 0.0 || eval_f(hi)?.0 >= 0.0 {
-            return Err(QlError::InvalidArgument(
-                "target spread price outside implied correlation bracket (-0.999, 0.999)",
-            ));
-        }
-        let tol = 1e-12 * target_f.abs().max(1e-12);
-        let rho = safeguarded_newton_1d(
-            lo,
-            hi,
-            0.0,
-            tol,
-            false,
-            eval_f,
-            "implied spread correlation solver did not converge",
-        )?;
-
-        let (price_t, dv_drho_t, d2v_drho2_f) =
-            bs_hurd_zhou_price_and_rho_jets(spec, sigma1, sigma2, T::from_f64(rho), rates, true)?;
-        let residual_t = price_t - target_price;
-        ql_ad::try_ift_lift_1d(rho, |_| residual_t, dv_drho_t, d2v_drho2_f)
-            .map_err(|_| QlError::InvalidArgument("singular or non-finite IFT correlation lift"))
+            spec,
+            BsSpreadRates {
+                rate: risk_free_rate,
+                div_yields: [dividend_yield1, dividend_yield2],
+            },
+            config,
+        )
     })
 }
 
-/// 1D IFT implied spread-volatility inversion solving for symmetric bivariate Black–Scholes
-/// volatility $\sigma^* > 0$ ($\sigma_1 = \sigma_2 = \sigma^*$) at fixed $\rho \in (-1, 1)$.
+/// Implied symmetric volatility $\sigma_1 = \sigma_2 = \sigma^* > 0$ of a
+/// bivariate Black–Scholes spread at fixed correlation $\rho \in (-1, 1)$.
 pub fn try_implied_spread_vol<T: Real>(
     target_price: T,
     spec: &SpreadOptionSpec<T>,
@@ -1303,72 +1540,14 @@ pub fn try_implied_spread_vol<T: Real>(
     config: &HurdZhouQuadConfig,
 ) -> Result<T, QlError> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        config.validate()?;
-        spec.validate(false)?;
-        if [
+        SpreadUnknown::Volatility { rho }.solve(
             target_price,
-            rho,
-            risk_free_rate,
-            dividend_yield1,
-            dividend_yield2,
-        ]
-        .iter()
-        .any(|x| !x.all_lanes_finite())
-            || rho.val() <= -1.0
-            || rho.val() >= 1.0
-            || spec.expiry.val() <= 0.0
-            || target_price.val() <= 0.0
-        {
-            return Err(QlError::InvalidArgument(
-                "invalid inputs for implied spread volatility",
-            ));
-        }
-
-        let spec_f = spec.map_real(|x| x.val());
-        let rates = BsSpreadRates {
-            rate: risk_free_rate,
-            div_yields: [dividend_yield1, dividend_yield2],
-        };
-        let rates_f = rates.map_real(|x| x.val());
-        let rho_f = rho.val();
-        let target_f = target_price.val();
-
-        let eval_f = |sig: f64| -> Result<(f64, f64), QlError> {
-            let (p, dp, _) = bs_hurd_zhou_price_and_vol_jets(&spec_f, sig, rho_f, rates_f, false)?;
-            Ok((p - target_f, dp))
-        };
-
-        // Price is strictly increasing in sigma: f(lo) < 0 < f(hi).
-        let lo = 1e-3;
-        let mut hi = 0.5;
-        if eval_f(lo)?.0 >= 0.0 {
-            return Err(QlError::InvalidArgument(
-                "target spread price below minimum implied volatility bracket",
-            ));
-        }
-        while eval_f(hi)?.0 <= 0.0 {
-            hi *= 2.0;
-            if hi > 5.0 {
-                return Err(QlError::InvalidArgument(
-                    "target spread price exceeds maximum implied volatility bracket",
-                ));
-            }
-        }
-        let tol = 1e-12 * target_f.abs().max(1e-12);
-        let sigma = safeguarded_newton_1d(
-            lo,
-            hi,
-            0.25_f64.clamp(lo + 1e-4, hi - 1e-4),
-            tol,
-            true,
-            eval_f,
-            "implied spread volatility solver did not converge",
-        )?;
-
-        let (price_t, dv_dsig_t, d2v_dsig2_f) =
-            bs_hurd_zhou_price_and_vol_jets(spec, T::from_f64(sigma), rho, rates, true)?;
-        let residual_t = price_t - target_price;
-        ql_ad::try_ift_lift_1d(sigma, |_| residual_t, dv_dsig_t, d2v_dsig2_f)
-            .map_err(|_| QlError::InvalidArgument("singular or non-finite IFT volatility lift"))
+            spec,
+            BsSpreadRates {
+                rate: risk_free_rate,
+                div_yields: [dividend_yield1, dividend_yield2],
+            },
+            config,
+        )
     })
 }

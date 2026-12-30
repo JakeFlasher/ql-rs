@@ -6,6 +6,7 @@ repository.workspace = true
 description = "Commodity futures, equilibrium models, and spread options"
 keywords = ["finance", "commodities"]
 categories = ["finance"]
+
 [dependencies]
 thiserror.workspace = true
 ql-ad.workspace = true
@@ -17,5 +18,6 @@ ql-vol.workspace = true
 nalgebra.workspace = true
 
 [lib]
+bench = false
 test = false
 doctest = false

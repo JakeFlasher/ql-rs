@@ -660,6 +660,41 @@ fn collocation_checks_both_supplied_tails() {
 }
 
 #[test]
+fn failed_collocation_sampling_restores_the_callers_tape() {
+    use ql_ad::TapeScope;
+    let _guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(1.));
+    TapeScope::set_mark();
+    let mut draws = 0;
+    let fit = StochasticCollocationInvCdf::try_new(
+        |p| {
+            draws += 1;
+            let value = x * p;
+            if draws == 3 { f64::NAN } else { value.val }
+        },
+        5,
+    );
+    assert_eq!(fit, Err(QmcError::InvalidState));
+    assert_eq!(draws, 3);
+    assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
+}
+
+#[test]
+fn nonfinite_collocation_queries_have_no_value_or_slope() {
+    for method in [
+        CollocationInterpKind::BarycentricLagrange,
+        CollocationInterpKind::MonotonicCubic,
+    ] {
+        let fit =
+            StochasticCollocationInvCdf::try_with_interp(|p| p, 5, None, None, method).unwrap();
+        for z in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(fit.value(z).is_nan());
+            assert!(fit.derivative(z).is_nan());
+        }
+    }
+}
+
+#[test]
 fn collocation_keeps_representable_lower_tail_probabilities() {
     for low in [1e-20, 1e-200, f64::from_bits(1)] {
         let sc =
@@ -794,5 +829,117 @@ fn halton_try_with_shifts_enforces_unit_interval_invariant() {
     for _ in 0..64 {
         seq.try_next_point(&mut pt).unwrap();
         assert!(pt.iter().all(|&u| (0.0..1.0).contains(&u)), "pt = {pt:?}");
+    }
+}
+
+#[test]
+fn shifted_halton_wrap_uses_the_side_of_the_exact_radical_inverse() {
+    // At base 3, 7/9 + shift rounds below one in the digit loop but
+    // exceeds one by 5/(9 * 2^55). Base 5, 98/125 has the opposite error.
+    let seq =
+        HaltonSequence::try_with_shifts(3, vec![0; 3], vec![0., 0.222_222_222_222_222_24, 0.216])
+            .unwrap();
+    let mut draw = [0.; 3];
+    seq.point_at(5, &mut draw).unwrap();
+    assert_eq!(draw[1], 5. / (9. * 2f64.powi(55)));
+    seq.point_at(98, &mut draw).unwrap();
+    assert_eq!(draw[2], 1f64.next_down());
+}
+
+#[test]
+fn tiny_halton_normals_keep_interior_quantiles_and_the_zero_boundary() {
+    let mut seq = HaltonSequence::new(1);
+    seq.seek((1_u64 << 63) - 1);
+    let mut draw = [0.];
+    seq.try_next_normal_point(&mut draw).unwrap();
+    assert_eq!(draw, [inv_norm_cdf_f64(2f64.powi(-64))]);
+    let mut wrap = HaltonSequence::try_with_shifts(1, vec![0], vec![0.5]).unwrap();
+    wrap.try_next_normal_point(&mut draw).unwrap();
+    assert_eq!(draw, [inv_norm_cdf_f64(1e-16)]);
+}
+
+#[test]
+fn extreme_collocation_units_preserve_linear_and_constant_quantiles() {
+    for method in [
+        CollocationInterpKind::BarycentricLagrange,
+        CollocationInterpKind::MonotonicCubic,
+    ] {
+        for unit in [1e-200, 3e307] {
+            let sc = StochasticCollocationInvCdf::try_with_interp(
+                |p| unit * inv_norm_cdf_f64(p),
+                5,
+                None,
+                None,
+                method,
+            )
+            .unwrap();
+            for z in [0., 0.1, 0.5, 4.] {
+                let v = sc.eval_ad(Dual::<1>::variable(z, 0));
+                assert!(
+                    (v.val / unit - z).abs() < 1e-12,
+                    "{method:?} z={z} unit={unit} {v:?}"
+                );
+                assert!(
+                    (v.d[0] / unit - 1.).abs() < 1e-12,
+                    "{method:?} z={z} unit={unit} {v:?}"
+                );
+            }
+        }
+        let sc =
+            StochasticCollocationInvCdf::try_with_interp(|_| 1e308, 5, None, None, method).unwrap();
+        for z in [0., 0.1, 0.5, 2., 4.] {
+            assert_eq!((sc.value(z), sc.derivative(z)), (1e308, 0.));
+        }
+    }
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn unallocatable_qmc_buffers_are_rejected_before_prime_generation() {
+    // The Rust layout is valid, but the array exceeds addressable memory.
+    let dimension = 1 << 56;
+    assert_eq!(
+        HaltonSequence::try_new(dimension),
+        Err(QmcError::InvalidDimension)
+    );
+    assert_eq!(
+        FaureSequence::try_new(dimension),
+        Err(QmcError::InvalidDimension)
+    );
+    assert_eq!(
+        HaltonSequence::try_with_options(dimension, 0, true, true),
+        Err(QmcError::InvalidSeed)
+    );
+}
+
+#[test]
+fn extreme_two_node_collocation_preserves_forward_and_reverse_jets() {
+    use ql_ad::TapeScope;
+    let unit = 1e308;
+    for method in [
+        CollocationInterpKind::BarycentricLagrange,
+        CollocationInterpKind::MonotonicCubic,
+    ] {
+        let sc = StochasticCollocationInvCdf::try_with_interp(
+            |p| unit * inv_norm_cdf_f64(p),
+            2,
+            None,
+            None,
+            method,
+        )
+        .unwrap();
+        let _guard = TapeScope::guard_with_hessian();
+        let z = TapeScope::with_active(|t| t.input(0.1));
+        let y = sc.eval_ad(z);
+        let (_, g, h) = TapeScope::with_active(|t| t.value_grad_and_hessian(&y, &[z]));
+        let forward = sc.eval_ad(Dual2::<1>::variable(0.1, 0));
+        for (price, grad, hess) in [
+            (y.val, g[0], h[0][0]),
+            (forward.val, forward.d1[0], forward.d2[0][0]),
+        ] {
+            assert!((price / unit - 0.1).abs() < 1e-14);
+            assert!((grad / unit - 1.).abs() < 1e-14);
+            assert!((hess / unit).abs() < 1e-14);
+        }
     }
 }

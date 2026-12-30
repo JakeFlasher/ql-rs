@@ -1,17 +1,18 @@
-//! Hagan–Lawson–Lesniewski–Woodward / Doust arbitrage-free SABR smile model.
+//! Arbitrage-free SABR smile from the effective forward equation.
 //!
 //! Solves the 1D conservative free-boundary forward Fokker–Planck PDE of Hagan, Kumar,
 //! Lesniewski & Woodward (2014, *"Arbitrage-Free SABR"*) for $\beta \in (0, 1)$ using
 //! Rannacher smoothing followed by the L-stable second-order Lawson–Swayne DIRK scheme,
-//! tracking exact zero-strike absorption probability $P_L(\tau) = \mathbb{P}(F_\tau = 0)$
+//! tracking zero-strike absorption probability $P_L(\tau) = \mathbb{P}(F_\tau = 0)$
 //! and strictly non-negative continuous risk-neutral density $q(K) \ge 0$ while conserving
 //! unit total probability and martingale forward $\mathbb{E}[F_\tau] = F_0$ to machine precision.
 
 use crate::bachelier::lift_bachelier_otm_vol;
 use crate::black::{VolError, lift_black_otm_vol};
 use crate::kahale_smile::SmileSectionSlice;
-use ql_ad::Real;
-use ql_math::solve_tridiagonal;
+use crate::kls_sabr_pde_and_arbitrage::{KlsSabrParams, advance_sabr};
+use ql_ad::{Real, TapeScope};
+use ql_math::ou_moments::log_ratio as ln1prel;
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +86,7 @@ impl<T: Real> NoArbSabrParams<T> {
 /// Numerical grid and time-stepping configuration for [`NoArbSabrSmile`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NoArbSabrConfig {
-    /// Number of uniform spatial intervals on $[0, F_0]$ (default `100`).
+    /// Number of spatial intervals on $[0, F_0]$ (default `100`).
     pub left_intervals: usize,
     /// Number of smoothly stretched spatial intervals on $[F_0, F_{\max}]$ (default `200`).
     pub right_intervals: usize,
@@ -113,62 +114,16 @@ pub struct NoArbSabrSmile<T: Real = f64> {
     abs_prob_upper: T,
     /// Suffix zeroth moments $\sum_{m=k}^{M-1} \int_{F_m}^{F_{m+1}} q(f)\,df + P_R$.
     tail_m0: Vec<T>,
-    /// Suffix first moments $\sum_{m=k}^{M-1} \int_{F_m}^{F_{m+1}} f\,q(f)\,df + F_M P_R$.
-    tail_m1: Vec<T>,
+    /// Undiscounted calls at grid points, including upper absorption.
+    calls: Vec<T>,
     /// Prefix zeroth moments $P_L + \sum_{m=0}^{k-1} \int_{F_m}^{F_{m+1}} q(f)\,df$.
     head_m0: Vec<T>,
-    /// Prefix first moments $\sum_{m=0}^{k-1} \int_{F_m}^{F_{m+1}} f\,q(f)\,df$.
-    head_m1: Vec<T>,
+    /// Undiscounted puts at grid points, including lower absorption.
+    puts: Vec<T>,
 }
 
 /// Upstream QuantLib compatibility alias.
 pub type NoArbSabrSmileSection<T = f64> = NoArbSabrSmile<T>;
-
-#[inline]
-fn hagan_effective_d2<T: Real>(
-    params: &NoArbSabrParams<T>,
-    f: T,
-    f0_pow_beta: T,
-    f0_pow_omb: T,
-    omb: T,
-    time: T,
-) -> T {
-    let f0 = params.forward;
-    let beta = params.beta;
-    let f_pow_beta = f.pow(beta);
-    let f_pow_omb = f * (T::one() / f_pow_beta);
-
-    let df = f - f0;
-    let rel = df.val() / f0.val();
-    let y = if rel.abs() <= 1e-6 {
-        let r = df / f0;
-        let b1 = -beta * 0.5;
-        let b2 = -beta * (-beta - 1.0) / 6.0;
-        let b3 = -beta * (-beta - 1.0) * (-beta - 2.0) / 24.0;
-        df * (f0_pow_omb / f0) * (T::one() + r * (b1 + r * (b2 + r * b3)))
-    } else {
-        (f_pow_omb - f0_pow_omb) / omb
-    };
-
-    let zeta = (params.nu / params.alpha) * y;
-    let e2 = (T::one() - params.rho * params.rho) + (zeta + params.rho) * (zeta + params.rho);
-
-    let gamma0 = if rel.abs() <= 1e-6 {
-        let r = df / f0;
-        let bm1 = beta - T::one();
-        let c1 = bm1 * 0.5;
-        let c2 = bm1 * (beta - 2.0) / 6.0;
-        let c3 = bm1 * (beta - 2.0) * (beta - 3.0) / 24.0;
-        beta * (f0_pow_beta / f0) * (T::one() + r * (c1 + r * (c2 + r * c3)))
-    } else {
-        (f_pow_beta - f0_pow_beta) / df
-    };
-
-    let exp_arg = (params.rho * params.nu * params.alpha * gamma0 * time)
-        .max_val(T::from_f64(-40.0))
-        .min_val(T::from_f64(40.0));
-    params.alpha * params.alpha * f_pow_beta * f_pow_beta * e2 * exp_arg.exp()
-}
 
 impl<T: Real> NoArbSabrSmile<T> {
     /// Builds an arbitrage-free SABR smile with default PDE resolution.
@@ -198,6 +153,11 @@ impl<T: Real> NoArbSabrSmile<T> {
         params: NoArbSabrParams<T>,
         config: NoArbSabrConfig,
     ) -> Result<Self, NoArbSabrError> {
+        TapeScope::rollback_on_err(|| Self::build(params, config))
+    }
+
+    fn build(params: NoArbSabrParams<T>, config: NoArbSabrConfig) -> Result<Self, NoArbSabrError> {
+        use NoArbSabrError::InvalidInput;
         params.validate()?;
         if config.left_intervals < 16 || config.right_intervals < 32 || config.time_steps < 4 {
             return Err(NoArbSabrError::InvalidInput(
@@ -207,26 +167,40 @@ impl<T: Real> NoArbSabrSmile<T> {
 
         let m_l = config.left_intervals;
         let m_r = config.right_intervals;
-        let m_total = m_l + m_r; // indices 0..=m_total, with j_star = m_l
+        let m_total = m_l
+            .checked_add(m_r)
+            .ok_or(InvalidInput("SABR grid size overflow"))?;
+        if m_total.checked_mul(config.time_steps).is_none()
+            || std::alloc::Layout::array::<[T; 3]>(m_total).is_err()
+        {
+            return Err(InvalidInput("SABR grid size overflow"));
+        }
 
-        // Determine primal upper domain multiplier so right-boundary leakage is negligible.
-        let f0_v = params.forward.val();
-        let tau_v = params.expiry.val();
-        let beta_v = params.beta.val();
-        let alpha_v = params.alpha.val();
-        let nu_v = params.nu.val();
-        let sigma_atm_v = alpha_v * f0_v.powf(beta_v - 1.0);
-        let eff_std = (sigma_atm_v + 0.6 * nu_v * tau_v.sqrt()) * tau_v.sqrt();
-        let log_mult = (8.5 * eff_std).clamp(1.2, 4.5);
-        let cev_z0 = f0_v.powf(1.0 - beta_v) / (alpha_v * (1.0 - beta_v));
-        let cev_z_hi = cev_z0 + 9.0 * tau_v.sqrt() * (1.2 * nu_v * tau_v.sqrt()).cosh();
-        let cev_f_hi =
-            ((1.0 - beta_v) * alpha_v * cev_z_hi).powf(1.0 / (1.0 - beta_v)) / f0_v.max(1e-18);
-        let ratio_max = log_mult.exp().max(cev_f_hi).clamp(4.0, 60.0);
+        // Retain the derivative of the moving right boundary. In CEV
+        // coordinates log(F_hi/F) = log1p((1-β)u)/(1-β), smooth at β=1.
+        let root_t = params.expiry.sqrt();
+        let sigma = params.alpha * params.forward.pow(params.beta - T::one());
+        let n = params.nu * root_t;
+        let log_mult = (sigma + n * 0.6) * root_t * 8.5;
+        let ratio_max = if log_mult.val() >= 60_f64.ln() {
+            T::from_f64(60.)
+        } else {
+            let u = sigma * root_t * 9. * (n * 1.2).cosh();
+            let log_cev = u * ln1prel((T::one() - params.beta) * u);
+            if !log_cev.all_lanes_finite() {
+                return Err(InvalidInput("SABR grid boundary is unrepresentable"));
+            }
+            log_mult
+                .max_val(log_cev)
+                .max_val(T::from_f64(4_f64.ln()))
+                .min_val(T::from_f64(60_f64.ln()))
+                .exp()
+        };
 
-        // Build C^2-smooth spatial mesh with F_0 = 0, F_{m_l} = F_0 identically,
-        // F_{m_l + 1} = F_0 + h_l (exact symmetry around F_0!), and cubic right-wing stretch to F_max.
-        let h_l = params.forward / (m_l as f64);
+        // Resolve narrow laws on both sides of the forward. A fixed hat
+        // width h alone would price the initial ATM Dirac mass at h/6.
+        let core = (sigma * root_t * 16.).min_val(T::one());
+        let h_l = params.forward * core / (m_l as f64);
         let f_max = params.forward * ratio_max;
         let uniform_right_end = params.forward + h_l * (m_r as f64);
         let cubic_excess = if f_max.val() > uniform_right_end.val() {
@@ -242,181 +216,101 @@ impl<T: Real> NoArbSabrSmile<T> {
             } else if j == m_l {
                 f_grid.push(params.forward);
             } else {
-                f_grid.push(h_l * (j as f64));
+                let u = 1. - (j as f64 * 2. / m_l as f64).min(1.);
+                let wing = params.forward * (T::one() - core) * (1. - u * u * u);
+                f_grid.push(h_l * (j as f64) + wing);
             }
         }
-        // Keep k = 1 uniform so (F_{j*-1} + 4 F_{j*} + F_{j*+1})/6 == F_0 identically,
-        // and stretch smoothly via ((k - 1)/(m_r - 1))^3 for k >= 1.
-        let denom_r = (m_r - 1).max(1) as f64;
+        // Keep the first cell symmetric at the forward.
+        let denom_r = (m_r - 1) as f64;
         for k in 1..=m_r {
             let u = ((k - 1) as f64) / denom_r;
-            let f_val = params.forward + h_l * (k as f64) + cubic_excess * (u * u * u);
+            let v = (2. * u - 1.).max(0.);
+            let stretch = core * (u * u * u) + (T::one() - core) * (v * v * v);
+            let f_val = params.forward + h_l * (k as f64) + cubic_excess * stretch;
             f_grid.push(f_val);
         }
 
-        // Dual cell widths w_j = (F_{j+1} - F_{j-1}) / 2 and hat-moment centroids
-        // F_tilde_j = (F_{j-1} + F_j + F_{j+1}) / 3 so piecewise-linear q(f) conserves BOTH
-        // zeroth moment (1) and first moment (F_0) to 1e-15!
-        let n_int = m_total - 1; // interior nodes j = 1..=m_total - 1
-        let mut w_int = Vec::with_capacity(n_int);
-        let mut f_tilde = Vec::with_capacity(m_total + 1);
-        f_tilde.push(T::zero());
-        for j in 1..m_total {
-            w_int.push((f_grid[j + 1] - f_grid[j - 1]) * 0.5);
-            f_tilde.push((f_grid[j - 1] + f_grid[j] + f_grid[j + 1]) / 3.0);
+        if !f_grid.iter().all(Real::all_lanes_finite)
+            || f_grid.windows(2).any(|p| p[0].val() >= p[1].val())
+        {
+            return Err(InvalidInput("SABR grid collapsed or became non-finite"));
         }
-        f_tilde.push(f_grid[m_total]);
-
-        let mut df_tilde = Vec::with_capacity(m_total);
-        for m in 0..m_total {
-            df_tilde.push(f_tilde[m + 1] - f_tilde[m]);
-        }
-
-        // Initial Dirac condition at j = m_l (interior index m_l - 1): w_{m_l} * Q_{m_l} = 1.
-        let mut q = vec![T::zero(); n_int];
-        q[m_l - 1] = T::one() / w_int[m_l - 1];
-
-        let omb = T::one() - params.beta;
-        let f0_pow_beta = params.forward.pow(params.beta);
-        let f0_pow_omb = params.forward * (T::one() / f0_pow_beta);
-
-        let mut abs_prob_zero = T::zero();
-        let mut abs_prob_upper = T::zero();
-
-        let mut lower = vec![T::zero(); n_int.saturating_sub(1)];
-        let mut diag = vec![T::one(); n_int];
-        let mut upper = vec![T::zero(); n_int.saturating_sub(1)];
-        let mut d2_vec = vec![T::zero(); n_int];
-        let mut q_stage1 = vec![T::zero(); n_int];
-        let mut q_stage2 = vec![T::zero(); n_int];
-        let mut scratch = vec![T::zero(); n_int];
-
-        let total_units = config.time_steps as f64 + 1.0;
-        let dt_main = params.expiry / total_units;
-        let dt_rannacher = dt_main * 0.25; // 4 Rannacher implicit Euler substeps covering 1 unit
-
-        let mut solve_implicit = |theta_dt: T,
-                                  t_eval: T,
-                                  rhs_in: &[T],
-                                  out_q: &mut [T],
-                                  d2_out: &mut [T]| {
-            for (idx, d2_slot) in d2_out.iter_mut().enumerate().take(n_int) {
-                let j = idx + 1;
-                *d2_slot =
-                    hagan_effective_d2(&params, f_grid[j], f0_pow_beta, f0_pow_omb, omb, t_eval);
-            }
-            for idx in 0..n_int {
-                let j = idx + 1;
-                let inv_2w = T::from_f64(0.5) / w_int[idx];
-                let inv_dl = T::one() / df_tilde[j - 1];
-                let inv_dr = T::one() / df_tilde[j];
-                let coeff_j = theta_dt * d2_out[idx] * inv_2w;
-                diag[idx] = T::one() + coeff_j * (inv_dl + inv_dr);
-                if idx > 0 {
-                    let coeff_prev = theta_dt * d2_out[idx - 1] * inv_2w;
-                    lower[idx - 1] = -coeff_prev * inv_dl;
-                }
-                if idx + 1 < n_int {
-                    let coeff_next = theta_dt * d2_out[idx + 1] * inv_2w;
-                    upper[idx] = -coeff_next * inv_dr;
-                }
-            }
-            solve_tridiagonal(&lower, &diag, &upper, rhs_in, out_q, &mut scratch);
+        let sabr = KlsSabrParams {
+            forward: params.forward,
+            expiry: params.expiry,
+            alpha: params.alpha,
+            beta: params.beta,
+            rho: params.rho,
+            nu: params.nu,
+            shift: T::zero(),
         };
-
-        let mut t_cur = T::zero();
-
-        // 1. Four Rannacher Backward-Euler smoothing substeps (strictly M-matrix positive).
-        for _ in 0..4 {
-            let t_next = t_cur + dt_rannacher;
-            solve_implicit(dt_rannacher, t_next, &q, &mut q_stage1, &mut d2_vec);
-            abs_prob_zero += dt_rannacher * d2_vec[0] * q_stage1[0] / (df_tilde[0] * 2.0);
-            abs_prob_upper += dt_rannacher * d2_vec[n_int - 1] * q_stage1[n_int - 1]
-                / (df_tilde[m_total - 1] * 2.0);
-            q.copy_from_slice(&q_stage1);
-            t_cur = t_next;
-        }
-
-        // 2. Lawson–Swayne 2-stage L-stable second-order DIRK steps.
-        let b_ls = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
-        let c2_ls = std::f64::consts::SQRT_2 + 1.0;
-        let c1_ls = -std::f64::consts::SQRT_2;
-        let b_dt = dt_main * b_ls;
-
-        let mut d2_stage1 = vec![T::zero(); n_int];
-        for _ in 0..config.time_steps {
-            let t1 = t_cur + b_dt;
-            solve_implicit(b_dt, t1, &q, &mut q_stage1, &mut d2_stage1);
-            let t2 = t1 + b_dt;
-            solve_implicit(b_dt, t2, &q_stage1, &mut q_stage2, &mut d2_vec);
-
-            // Exact boundary flux conservation: Q^{n+1} - Q^n = b*dt * (L_1 Q^{(1)} + (sqrt(2)+1) L_2 Q^{(2)}).
-            let flux_l1 = d2_stage1[0] * q_stage1[0] / (df_tilde[0] * 2.0);
-            let flux_l2 = d2_vec[0] * q_stage2[0] / (df_tilde[0] * 2.0);
-            abs_prob_zero += b_dt * (flux_l1 + flux_l2 * c2_ls);
-
-            let flux_r1 =
-                d2_stage1[n_int - 1] * q_stage1[n_int - 1] / (df_tilde[m_total - 1] * 2.0);
-            let flux_r2 = d2_vec[n_int - 1] * q_stage2[n_int - 1] / (df_tilde[m_total - 1] * 2.0);
-            abs_prob_upper += b_dt * (flux_r1 + flux_r2 * c2_ls);
-
-            for idx in 0..n_int {
-                q[idx] = q_stage2[idx] * c2_ls + q_stage1[idx] * c1_ls;
-            }
-            t_cur += dt_main;
-        }
-
-        // Clamp only negligible machine-epsilon tail roundoff at final maturity T.
-        for q_val in &mut q {
-            if q_val.val() < 0.0 && !q_val.has_nonzero_derivative_lanes() {
-                *q_val = T::zero();
-            } else if q_val.val() < -1e-14 {
-                *q_val = q_val.max_val(T::zero());
-            }
-        }
-
-        abs_prob_zero = abs_prob_zero.max_val(T::zero()).min_val(T::one());
-        abs_prob_upper = abs_prob_upper.max_val(T::zero()).min_val(T::one());
-
-        // Assemble full nodal density vector q_nodal[0..=m_total] with q_nodal[0] = q_nodal[m_total] = 0.
-        let mut q_nodal = Vec::with_capacity(m_total + 1);
-        q_nodal.push(T::zero());
-        q_nodal.extend_from_slice(&q);
-        q_nodal.push(T::zero());
-
-        // Precompute exact cell moments of piecewise-linear continuous density q(f) on each [F_m, F_{m+1}].
-        let mut cell_m0 = Vec::with_capacity(m_total);
-        let mut cell_m1 = Vec::with_capacity(m_total);
-        for m in 0..m_total {
-            let h = f_grid[m + 1] - f_grid[m];
-            let qm = q_nodal[m];
-            let qp = q_nodal[m + 1];
-            cell_m0.push(h * (qm + qp) * 0.5);
-            cell_m1.push(
-                h * ((f_grid[m] * 2.0 + f_grid[m + 1]) * qm
-                    + (f_grid[m] + f_grid[m + 1] * 2.0) * qp)
-                    / 6.0,
+        // Evolve the mass of each linear hat, whose centroid differs from
+        // the mesh point in the stretched wing. Fluxes between centroids
+        // preserve the first moment of the reconstructed density.
+        let width = |j: usize| (f_grid[j + 1] - f_grid[j - 1]) * 0.5;
+        let mut centers = Vec::with_capacity(m_total + 1);
+        centers.push(T::zero());
+        centers.extend(f_grid.windows(3).map(|p| (p[0] + p[1] + p[2]) / 3.));
+        centers.push(f_grid[m_total]);
+        let mut nodes = Vec::with_capacity(m_total - 1);
+        for j in 1..m_total {
+            let dl = centers[j] - centers[j - 1];
+            let dr = centers[j + 1] - centers[j];
+            nodes.push(
+                sabr.node(f_grid[j], None, width(j), dl, dr)
+                    .map_err(InvalidInput)?,
             );
         }
+        let (q, abs_prob_zero, abs_prob_upper) =
+            advance_sabr(&nodes, m_l - 1, params.expiry, config.time_steps, 40.)
+                .map_err(InvalidInput)?;
+        let mut q_nodal = Vec::with_capacity(m_total + 1);
+        q_nodal.push(T::zero());
+        q_nodal.extend(
+            q.into_iter()
+                .enumerate()
+                .map(|(i, mass)| mass / width(i + 1)),
+        );
+        q_nodal.push(T::zero());
 
+        // Integrate outwards from each boundary in payoff units. This
+        // avoids subtracting two first moments of order F at small vol.
         let mut tail_m0 = vec![T::zero(); m_total + 1];
-        let mut tail_m1 = vec![T::zero(); m_total + 1];
-        tail_m0[m_total] = abs_prob_upper;
-        tail_m1[m_total] = f_grid[m_total] * abs_prob_upper;
-        for m in (0..m_total).rev() {
-            tail_m0[m] = tail_m0[m + 1] + cell_m0[m];
-            tail_m1[m] = tail_m1[m + 1] + cell_m1[m];
-        }
-
         let mut head_m0 = vec![T::zero(); m_total + 1];
-        let mut head_m1 = vec![T::zero(); m_total + 1];
+        let mut calls = vec![T::zero(); m_total + 1];
+        let mut puts = vec![T::zero(); m_total + 1];
+        tail_m0[m_total] = abs_prob_upper;
         head_m0[0] = abs_prob_zero;
-        head_m1[0] = T::zero();
         for m in 0..m_total {
-            head_m0[m + 1] = head_m0[m] + cell_m0[m];
-            head_m1[m + 1] = head_m1[m] + cell_m1[m];
+            let h = f_grid[m + 1] - f_grid[m];
+            let (q0, q1) = (q_nodal[m], q_nodal[m + 1]);
+            let mass = h * (q0 + q1) * 0.5;
+            head_m0[m + 1] = head_m0[m] + mass;
+            tail_m0[m] = mass;
+            puts[m + 1] = puts[m] + h * (head_m0[m] + h * (q0 / 3. + q1 / 6.));
+        }
+        for m in (0..m_total).rev() {
+            let h = f_grid[m + 1] - f_grid[m];
+            let next = tail_m0[m + 1];
+            calls[m] = calls[m + 1] + h * (next + h * (q_nodal[m] / 6. + q_nodal[m + 1] / 3.));
+            tail_m0[m] += next;
         }
 
+        if !q_nodal
+            .iter()
+            .chain(&head_m0)
+            .chain(&puts)
+            .chain(&tail_m0)
+            .chain(&calls)
+            .all(Real::all_lanes_finite)
+            || (abs_prob_zero.val() + tail_m0[0].val() - 1.).abs() > 1e-10
+            || (calls[0].val() - params.forward.val()).abs() > 1e-10 * params.forward.val()
+        {
+            return Err(InvalidInput(
+                "SABR density failed probability or forward conservation",
+            ));
+        }
         Ok(Self {
             params,
             f_grid,
@@ -424,9 +318,9 @@ impl<T: Real> NoArbSabrSmile<T> {
             abs_prob_zero,
             abs_prob_upper,
             tail_m0,
-            tail_m1,
+            calls,
             head_m0,
-            head_m1,
+            puts,
         })
     }
 
@@ -442,7 +336,7 @@ impl<T: Real> NoArbSabrSmile<T> {
 
     #[inline]
     pub fn numerical_forward(&self) -> T {
-        self.tail_m1[0]
+        self.calls[0]
     }
 
     #[inline]
@@ -476,7 +370,7 @@ impl<T: Real> NoArbSabrSmile<T> {
         self.abs_prob_zero
     }
 
-    /// Upper-boundary truncation probability (negligible, $< 10^{-12}$).
+    /// Probability absorbed at the upper numerical boundary.
     #[inline]
     pub fn upper_boundary_probability(&self) -> T {
         self.abs_prob_upper
@@ -503,10 +397,13 @@ impl<T: Real> NoArbSabrSmile<T> {
         ((T::one() - u) * self.q_nodal[m] + u * self.q_nodal[m + 1]).max_val(T::zero())
     }
 
-    /// Undiscounted digital call price $-C'(K) = \mathbb{P}(F_\tau > K) \in [0, 1 - P_L]$.
+    /// Undiscounted digital call price $\mathbb{P}(F_\tau > K)$.
     pub fn digital_call_undiscounted(&self, strike: T) -> T {
         let m_total = self.f_grid.len() - 1;
-        if strike.val() <= 0.0 {
+        if strike.val() < 0.0 {
+            return T::one();
+        }
+        if strike.val() == 0.0 {
             return self.tail_m0[0];
         }
         if strike.val() >= self.f_grid[m_total].val() {
@@ -522,10 +419,14 @@ impl<T: Real> NoArbSabrSmile<T> {
     }
 
     /// Undiscounted call price $C(K) = \mathbb{E}[(F_\tau - K)_+]$ with $C(0) = F_0$ and $C''(K) = q(K) \ge 0$.
+    /// At either atom, strike risk is the right derivative, minus the strict digital call.
     pub fn call_price_undiscounted(&self, strike: T) -> T {
         let m_total = self.f_grid.len() - 1;
-        if strike.val() <= 0.0 {
-            return self.tail_m1[0] - strike;
+        if strike.val() < 0.0 {
+            return self.calls[0] - strike;
+        }
+        if strike.val() == 0. {
+            return self.calls[0] - strike * self.tail_m0[0];
         }
         if strike.val() >= self.f_grid[m_total].val() {
             return T::zero();
@@ -533,32 +434,25 @@ impl<T: Real> NoArbSabrSmile<T> {
         let m = self.locate_cell(strike.val());
         let q_k = self.density(strike);
         let rem = self.f_grid[m + 1] - strike;
-        let partial = rem * rem * (q_k / 6.0 + self.q_nodal[m + 1] / 3.0);
-        let tail = self.tail_m1[m + 1] - strike * self.tail_m0[m + 1];
-        (partial + tail).max_val(T::zero())
+        self.calls[m + 1]
+            + rem * (self.tail_m0[m + 1] + rem * (q_k / 6. + self.q_nodal[m + 1] / 3.))
     }
 
     /// Undiscounted put price $P(K) = \mathbb{E}[(K - F_\tau)_+] = K P_L + \int_0^K (K - f) q(f)\,df$,
-    /// integrated directly from $0$ to $K$ when $K < F_0$ to preserve full relative accuracy as $K \to 0^+$.
+    /// integrated directly from $0$ to $K$ to retain small time values.
+    /// At either atom, strike risk is the right derivative, the inclusive digital put.
     pub fn put_price_undiscounted(&self, strike: T) -> T {
-        if strike.val() <= 0.0 {
+        if strike.val() < 0.0 {
             return T::zero();
         }
         let m_total = self.f_grid.len() - 1;
         if strike.val() >= self.f_grid[m_total].val() {
-            return strike - self.tail_m1[0];
+            return strike - self.calls[0];
         }
-        if strike.val() <= self.params.forward.val() {
-            let m = self.locate_cell(strike.val());
-            let q_k = self.density(strike);
-            let left_span = strike - self.f_grid[m];
-            let partial = left_span * left_span * (self.q_nodal[m] / 3.0 + q_k / 6.0);
-            let head = strike * self.head_m0[m] - self.head_m1[m];
-            (head + partial).max_val(T::zero())
-        } else {
-            // Above forward, put = call + K - F_0; use OTM call + (K - F_0) (both positive!).
-            self.call_price_undiscounted(strike) + (strike - self.tail_m1[0])
-        }
+        let m = self.locate_cell(strike.val());
+        let h = strike - self.f_grid[m];
+        self.puts[m]
+            + h * (self.head_m0[m] + h * (self.q_nodal[m] / 3. + self.density(strike) / 6.))
     }
 
     /// Discounted option price (`is_call == true` for call, `false` for put).
@@ -571,43 +465,54 @@ impl<T: Real> NoArbSabrSmile<T> {
         discount * undisc
     }
 
-    /// Discounted digital option price (`is_call == true` for digital call, `false` for digital put).
+    /// Discounted digitals pay for $F_T>K$ (call) or $F_T\le K$ (put).
     pub fn digital_option_price(&self, strike: T, is_call: bool, discount: T) -> T {
-        let call_dig = self.digital_call_undiscounted(strike);
-        let undisc = if is_call {
-            call_dig
+        let probability = if is_call {
+            self.digital_call_undiscounted(strike)
+        } else if strike.val() < 0. {
+            T::zero()
+        } else if strike.val() >= self.f_grid[self.f_grid.len() - 1].val() {
+            T::one()
         } else {
-            (T::one() - call_dig).max_val(T::zero()).min_val(T::one())
+            // Integrate the lower tail directly, including the zero atom.
+            let m = self.locate_cell(strike.val());
+            let partial =
+                (strike - self.f_grid[m]) * (self.q_nodal[m] + self.density(strike)) * 0.5;
+            (self.head_m0[m] + partial).min_val(T::one())
         };
-        discount * undisc
+        discount * probability
     }
 
     /// Implied Black-76 lognormal volatility $\sigma_B(K)$ with exact AD/IFT sensitivities.
     pub fn implied_black_vol(&self, strike: T) -> Result<T, VolError> {
-        if !strike.all_lanes_finite() || strike.val() <= 0.0 {
-            return Err(VolError::InvalidInput);
-        }
-        let (fwd, is_call, otm) = self.otm_price_undiscounted(strike);
-        if otm.val() <= 0.0 {
-            return Ok(T::zero());
-        }
-        lift_black_otm_vol(fwd, strike, self.params.expiry, otm, is_call, 0)
+        TapeScope::rollback_on_err(|| {
+            if !strike.all_lanes_finite() || strike.val() <= 0.0 {
+                return Err(VolError::InvalidInput);
+            }
+            let (fwd, is_call, otm) = self.otm_price_undiscounted(strike);
+            if otm.val() <= 0.0 {
+                return Ok(T::zero());
+            }
+            lift_black_otm_vol(fwd, strike, self.params.expiry, otm, is_call, 0)
+        })
     }
 
     /// Implied Bachelier normal volatility $\sigma_N(K)$ with exact AD/IFT sensitivities.
     pub fn implied_normal_vol(&self, strike: T) -> Result<T, VolError> {
-        if !strike.all_lanes_finite() || strike.val() < 0.0 {
-            return Err(VolError::InvalidInput);
-        }
-        let (fwd, is_call, otm) = self.otm_price_undiscounted(strike);
-        if otm.val() <= 0.0 {
-            return Ok(T::zero());
-        }
-        lift_bachelier_otm_vol(fwd, strike, self.params.expiry, otm, is_call, 0)
+        TapeScope::rollback_on_err(|| {
+            if !strike.all_lanes_finite() || strike.val() < 0.0 {
+                return Err(VolError::InvalidInput);
+            }
+            let (fwd, is_call, otm) = self.otm_price_undiscounted(strike);
+            if otm.val() <= 0.0 {
+                return Ok(T::zero());
+            }
+            lift_bachelier_otm_vol(fwd, strike, self.params.expiry, otm, is_call, 0)
+        })
     }
 
     fn otm_price_undiscounted(&self, strike: T) -> (T, bool, T) {
-        let fwd = self.tail_m1[0];
+        let fwd = self.calls[0];
         let is_call = strike.val() >= fwd.val();
         let otm = if is_call {
             self.call_price_undiscounted(strike)

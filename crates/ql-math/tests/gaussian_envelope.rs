@@ -92,6 +92,41 @@ fn normal_moments_keep_remote_exercise_and_nearly_equal_loadings() {
 }
 
 #[test]
+fn common_loading_does_not_move_a_switch_outside_the_resolution_of_the_mesh() {
+    let b = 1e16;
+    for (a, c, d, price_ref, discount_ref) in [
+        (1., 1., 2., 0.3173105078629141, 0.6826894921370859),
+        (0.6, 1.7, 6., 0.002692001911277265, 0.5973079980887227),
+        (5., 0.04, 2., 0.038453176200097985, 0.0015468237999020158),
+    ] {
+        // Under the first term's measure, z* = log(c/a)/d - d/2.
+        // E[min] = a Φ(z*) + c Φ(-z* - d).
+        let rows = [profile(0., &[(a, b)]), profile(0., &[(c, b + d)])];
+        let out = price(&rows, opts(1e-12, 1200)).unwrap();
+        check(&out, price_ref, discount_ref, 1e-12);
+        assert_eq!(out.means, [a, c]);
+    }
+    // Remove shared cash and zero terms before the change of measure.
+    // The remaining crossings solve 2 exp(-4) x² - x + 1/2 = 0,
+    // where x = exp(-2z - 2).
+    let rows = [
+        profile(-2., &[(2., 0.25), (1., b + 2.), (0., f64::MAX)]),
+        profile(-2., &[(2., 0.25), (0.5, b), (2., b + 4.)]),
+    ];
+    check(
+        &price(&rows, opts(1e-12, 1200)).unwrap(),
+        0.6494356423901772,
+        0.3505643576098228,
+        1e-12,
+    );
+    let remote = [
+        profile(0., &[(1., f64::MAX.next_down())]),
+        profile(0., &[(1., f64::MAX)]),
+    ];
+    check(&price(&remote, opts(1e-20, 200)).unwrap(), 0., 1., 1e-20);
+}
+
+#[test]
 fn common_cash_is_removed_before_rounding_and_zero_loads_can_be_signed() {
     let a = profile(
         -1e300,

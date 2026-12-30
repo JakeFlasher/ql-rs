@@ -562,6 +562,106 @@ fn snapshot_validates_qccp_and_bilateral_winners_22_jets_and_all_rendered_sectio
 }
 
 #[test]
+fn large_acr_snapshot_accepts_roundoff_but_rejects_an_inconsistent_residual() {
+    let desk = DeskWorkstation::new();
+    let mut spec = build_ctp_ima_spec(&desk, vec![QccpClearingFrtbRoute::Bilateral]);
+    spec.axes.desk_ima_masks = vec![3];
+    spec.axes.nmrf_subscription_masks = vec![0];
+    spec.axes.quote_hedges.truncate(1);
+    spec.axes.ctp_hedge_lots.truncate(1);
+    spec.axes.client_account_routes.truncate(1);
+    spec.axes.default_fund_routes.truncate(1);
+    for loss in spec
+        .risk_class_blocks
+        .iter_mut()
+        .flatten()
+        .flatten()
+        .flatten()
+        .flatten()
+    {
+        *loss *= 1e8;
+    }
+    let prepared = prepare_frtb_ctp_ima_bnb(&spec).unwrap();
+    let mut report = solve_frtb_ctp_ima_bnb(&prepared).unwrap();
+    let snapshot = |report: &FrtbCtpImaBnbReport<2>| {
+        FrtbCtpImaQuoteSnapshot::from_solved(
+            &prepared,
+            report,
+            desk.base_market.clone(),
+            desk.scenario,
+        )
+    };
+    snapshot(&report).unwrap();
+    let attribution = &report.winner.as_ref().unwrap().ima_dag_attribution;
+    assert!(attribution.euler_conservation_residual <= 4. * f64::EPSILON * attribution.acr_total);
+    report
+        .winner
+        .as_mut()
+        .unwrap()
+        .ima_dag_attribution
+        .euler_conservation_residual = 1.;
+    assert!(snapshot(&report).is_err());
+}
+
+#[test]
+fn offsetting_trades_keep_the_same_capital_and_checked_desk_allocations() {
+    let desk = DeskWorkstation::new();
+    let mut spec = build_ctp_ima_spec(&desk, vec![QccpClearingFrtbRoute::Bilateral]);
+    spec.axes.desk_ima_masks = vec![3];
+    spec.axes.nmrf_subscription_masks = vec![0];
+    spec.axes.quote_hedges.truncate(1);
+    spec.axes.ctp_hedge_lots.truncate(1);
+    spec.axes.client_account_routes.truncate(1);
+    spec.axes.default_fund_routes.truncate(1);
+    let mut price = |offset| {
+        for row in spec
+            .risk_class_blocks
+            .iter_mut()
+            .flatten()
+            .flatten()
+            .flatten()
+        {
+            row.copy_from_slice(&[offset, 25., -offset, 0., 0., 0.]);
+        }
+        let p = prepare_frtb_ctp_ima_bnb(&spec).unwrap();
+        let mut report = solve_frtb_ctp_ima_bnb(&p).unwrap();
+        let build = |report: &FrtbCtpImaBnbReport<2>| {
+            FrtbCtpImaQuoteSnapshot::from_solved(
+                &p,
+                report,
+                desk.base_market.clone(),
+                desk.scenario,
+            )
+        };
+        let snapshot = build(&report).unwrap();
+        let first = &mut report.winner.as_mut().unwrap().desk_euler_attributions[0].3;
+        *first = first.next_up();
+        assert!(build(&report).is_err());
+        snapshot.output("ima_acr_capital").unwrap().value()
+    };
+    let unhedged = price(0.);
+    assert_eq!(price(1e17), unhedged);
+}
+
+#[test]
+fn snapshot_rejects_a_charge_one_ulp_above_the_hard_cap() {
+    let desk = DeskWorkstation::new();
+    let mut spec = build_ctp_ima_spec(&desk, vec![QccpClearingFrtbRoute::Bilateral]);
+    let p = prepare_frtb_ctp_ima_bnb(&spec).unwrap();
+    let uncapped = solve_frtb_ctp_ima_bnb(&p).unwrap();
+    let charge = uncapped.winner.unwrap().total_regulatory_capital.val;
+    spec.capital_cap = Some(charge);
+    let p = prepare_frtb_ctp_ima_bnb(&spec).unwrap();
+    let mut report = solve_frtb_ctp_ima_bnb(&p).unwrap();
+    let snapshot = |report: &FrtbCtpImaBnbReport<2>| {
+        FrtbCtpImaQuoteSnapshot::from_solved(&p, report, desk.base_market.clone(), desk.scenario)
+    };
+    snapshot(&report).unwrap();
+    report.winner.as_mut().unwrap().total_regulatory_capital.val = charge.next_up();
+    assert!(snapshot(&report).is_err());
+}
+
+#[test]
 fn from_report_rejects_hessian_euler_enclosure_statutory_and_context_tampering() {
     let desk = DeskWorkstation::new();
     let spec = build_ctp_ima_spec(
@@ -586,6 +686,27 @@ fn from_report_rejects_hessian_euler_enclosure_statutory_and_context_tampering()
             .is_err()
         );
     };
+
+    let mut stale = valid_report.clone();
+    stale.winner.as_mut().unwrap().nmrf_ses_capital.d1[0] += 1.;
+    expect_err(&prepared, &stale);
+    let mut stale = valid_report.clone();
+    stale
+        .winner
+        .as_mut()
+        .unwrap()
+        .ima_dag_attribution
+        .trade_imcc_current_attributions[0] += 1.;
+    expect_err(&prepared, &stale);
+    let mut stale = valid_report.clone();
+    stale.visited_leaves = 0;
+    stale.pruned_leaves = stale.full_cardinality;
+    stale.pruned_by_cap = 0;
+    stale.pruned_by_bound = stale.full_cardinality;
+    expect_err(&prepared, &stale);
+    let mut stale = valid_report.clone();
+    stale.cap_status = QccpClearingFrtbCapStatus::CapInfeasible;
+    expect_err(&prepared, &stale);
 
     // 1. Nonsymmetric Hessian on winner / CTP / IMA / QCCP jets.
     let mut r = valid_report.clone();

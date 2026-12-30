@@ -6,12 +6,20 @@ pub(super) fn exercise_action(
     continuation: f64,
     obstacles: StepObstacles,
 ) -> Option<(f64, StoppingAction)> {
-    if schedule
-        .crossed_events
-        .iter()
-        .any(|e| matches!(e.kind, EventKind::MandatoryConversion))
-    {
-        return Some((obstacles.conversion, StoppingAction::Conversion));
+    let (value, action, _) = apply_exercise(contract, schedule, continuation, obstacles);
+    action.map(|a| (value, a))
+}
+
+/// Return the fitted value, settlement choice, and whether the issuer or
+/// contract ends the game. A binding call can settle entirely in shares.
+fn apply_exercise(
+    contract: &ResolvedConvertibleBond,
+    schedule: &LsmcStepSchedule<'_>,
+    continuation: f64,
+    obstacles: StepObstacles,
+) -> (f64, Option<StoppingAction>, bool) {
+    if schedule.mandatory_conversion() {
+        return (obstacles.conversion, Some(StoppingAction::Conversion), true);
     }
     let mut best = continuation;
     let mut action = None;
@@ -26,19 +34,14 @@ pub(super) fn exercise_action(
         holder(put, StoppingAction::HolderPut);
     }
     if let Some(call) = obstacles.call {
-        let priority = &contract.event_book.conflict_policy.priority;
-        let put_first = priority
-            .iter()
-            .position(|p| *p == ExerciseConflictPriority::HolderPut)
-            < priority
-                .iter()
-                .position(|p| *p == ExerciseConflictPriority::IssuerCall);
+        let put_first = contract.event_book.conflict_policy.put_precedes_call();
         let ceiling = if put_first {
             call.max(obstacles.put.unwrap_or(f64::NEG_INFINITY))
         } else {
             call
         };
         if best > ceiling {
+            let binding = best > obstacles.conversion;
             if obstacles.conversion >= ceiling {
                 best = obstacles.conversion;
                 action = Some(StoppingAction::Conversion);
@@ -50,9 +53,10 @@ pub(super) fn exercise_action(
                     StoppingAction::IssuerCall
                 });
             }
+            return (best, action, binding);
         }
     }
-    action.map(|action| (best, action))
+    (best, action, false)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,28 +77,8 @@ pub(super) fn step_obstacles(
     sigma: f64,
 ) -> StepObstacles {
     let base_ratio = path.conversion_ratio(step);
-    let dilution_multiplier = config
-        .dilution
-        .as_ref()
-        .map_or(1.0, |terms| terms.effective_ratio_multiplier(base_ratio));
-    let diluted_base_ratio = diluted_conversion_ratio(base_ratio, config.dilution.as_ref());
-    let make_whole_ratio = if schedule.has_make_whole_event {
-        let remaining_years =
-            ((contract.spec.spec.maturity_date - schedule.date) as f64 / 365.0).max(0.0);
-        contract
-            .spec
-            .spec
-            .make_whole
-            .as_ref()
-            .and_then(|rule| rule.additional_ratio(remaining_years).ok())
-            .unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let mandatory = schedule
-        .crossed_events
-        .iter()
-        .any(|e| matches!(e.kind, EventKind::MandatoryConversion));
+    let voluntary_ratio = conversion_ratio_with_make_whole(config, schedule, base_ratio);
+    let mandatory = schedule.mandatory_conversion();
     let coupon = schedule
         .crossed_events
         .iter()
@@ -107,39 +91,20 @@ pub(super) fn step_obstacles(
         .filter(|e| contract.partial_redemption_fraction(e).is_some())
         .map(|e| e.cash_amount)
         .sum::<f64>();
-    let accrued = if contract.spec.spec.conversion.accrued_interest
-        || contract
-            .spec
-            .spec
-            .conversion_settlement
-            .accrued_interest_on_conversion
-    {
-        crate::cashflows::exercise_accrued_amount(
-            &contract.coupons,
-            schedule.date,
-            contract.spec.spec.face_per_unit,
-        )
-    } else {
-        0.0
-    };
     let conversion = if mandatory {
-        config
-            .mandatory_terms
-            .as_ref()
-            .map_or(diluted_base_ratio * spot, |terms| {
-                terms.mandatory_payoff(
-                    path.outstanding_principal[step],
-                    base_ratio,
-                    spot,
-                    config.dilution.as_ref(),
-                )
-            })
-            + coupon
+        crate::contract::mandatory_settlement(
+            path.outstanding_principal[step],
+            base_ratio,
+            spot,
+            config.mandatory_terms.as_ref(),
+            config.dilution.as_ref(),
+        )
+        .0 + coupon
             + partial
-    } else if config.mandatory_terms.is_none() && schedule.conv_avail {
-        (diluted_base_ratio + make_whole_ratio * dilution_multiplier) * spot
+    } else if schedule.conv_avail {
+        voluntary_ratio * spot
             + schedule.make_whole_cash
-            + accrued
+            + schedule.conversion_accrual
             + coupon
             + partial
     } else {
@@ -157,37 +122,31 @@ pub(super) fn step_obstacles(
         .get(step)
         .map_or(local_hazard, |m| m.hazard);
     let local_sigma = path.model_steps.get(step).map_or(local_sigma, |m| m.sigma);
-    let put = schedule.put_event.as_ref().and_then(|(price, trigger)| {
-        if trigger.is_none() || path.conditional_put[step] {
-            Some(
-                effective_put_floor_with_notice(
-                    *price,
-                    schedule.put_notice_days,
-                    rate,
-                    local_hazard,
-                ) + coupon
-                    + partial,
-            )
-        } else {
-            None
-        }
-    });
-    let call = schedule.call_event.as_ref().and_then(|(price, trigger)| {
-        (trigger.is_none() || path.soft_call[step]).then(|| {
-            effective_call_ceiling_with_notice(
-                *price,
-                schedule.call_notice_days,
-                schedule.conv_avail,
-                diluted_base_ratio + make_whole_ratio * dilution_multiplier,
+    let put = schedule
+        .put_event
+        .filter(|q| q.trigger.is_none() || path.conditional_put[step])
+        .map(|q| {
+            effective_put_floor_with_notice(q.price, q.notice.days, rate, local_hazard)
+                + coupon
+                + partial
+        });
+    let call = schedule
+        .call_event
+        .filter(|q| q.trigger.is_none() || path.soft_call[step])
+        .map(|q| {
+            let state = ExerciseNode {
                 spot,
                 rate,
-                schedule.borrow,
-                local_hazard,
-                local_sigma,
-            ) + coupon
-                + partial
-        })
-    });
+                borrow: schedule.borrow,
+                hazard: local_hazard,
+                sigma: local_sigma,
+                ratio: schedule.conv_avail.then_some(voluntary_ratio),
+                base_ratio,
+                dilution: config.dilution,
+                accrued: schedule.conversion_accrual + schedule.make_whole_cash,
+            };
+            state.call(q.price, q.notice).ceiling + coupon + partial
+        });
     StepObstacles {
         conversion,
         put,
@@ -196,73 +155,71 @@ pub(super) fn step_obstacles(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn recovery_value_at_spot(
+pub(super) fn recovery_value_at(
     path: &PathState,
     step: usize,
-    spot: f64,
     recovery_rate: f64,
     equity_loss: f64,
     default_policy: DefaultResolutionPolicy,
     dilution: Option<&crate::contract::DilutionTerms>,
 ) -> f64 {
-    if let Some(cash) = path.default_cash {
+    // A scheduled settlement does not override an earlier hypothetical jump.
+    if path.default_step == Some(step)
+        && let Some(cash) = path.default_cash
+    {
         return cash;
     }
     let cash_rec = path.outstanding_principal[step] * recovery_rate;
     let ratio = diluted_conversion_ratio(path.conversion_ratio(step), dilution);
-    let post_default_equity = ratio * (1.0 - equity_loss) * spot;
-    match default_policy {
-        DefaultResolutionPolicy::StockSettlement => post_default_equity,
-        _ => cash_rec.max(post_default_equity),
-    }
+    let post_default_equity = ratio * (1.0 - equity_loss) * path.spots[step];
+    default_policy
+        .continuous_payoffs(cash_rec, post_default_equity)
+        .0
 }
 
 /// Evaluate the fitted Snell-envelope approximation at one state.  The
 /// `defaulted_at_step` flag is explicit so the quadrature survival branch can
 /// evaluate the same state with default switched off while the actual path
-/// branch returns recovery when default occurs at this step.
+/// branch returns recovery when default occurs at this step. The second
+/// result is the voluntary holder reward, absent at a game endpoint.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn approximate_step_value(
     contract: &ResolvedConvertibleBond,
     config: &LsmcConfig,
     path: &PathState,
     step: usize,
-    spot: f64,
     steps: usize,
     terminal_context: &TerminalPayoffContext<'_>,
     schedule: &LsmcStepSchedule<'_>,
     step_bond_cash: &[f64],
-    fitted_coefficients: &[[f64; 20]],
+    fitted_coefficients: &[ContinuationFit],
     degree: usize,
     sigma: f64,
     recovery_rate: f64,
     equity_loss: f64,
     default_policy: DefaultResolutionPolicy,
     defaulted_at_step: bool,
-) -> (f64, Option<StoppingAction>) {
+) -> (f64, Option<f64>) {
     if path.default_step.is_some_and(|default| default < step) {
-        return (0.0, Some(StoppingAction::Default));
+        return (0.0, None);
     }
     if defaulted_at_step {
         return (
-            recovery_value_at_spot(
+            recovery_value_at(
                 path,
                 step,
-                spot,
                 recovery_rate,
                 equity_loss,
                 default_policy,
                 config.dilution.as_ref(),
             ),
-            Some(StoppingAction::Default),
+            None,
         );
     }
     if step == steps {
-        let mut terminal_path = path.clone();
-        terminal_path.spots[step] = spot;
-        let (value, action) = terminal_payoff(
+        let (value, _) = terminal_payoff(
             contract,
-            &terminal_path,
+            path,
             step,
             terminal_context,
             config.dilution.as_ref(),
@@ -270,24 +227,29 @@ pub(super) fn approximate_step_value(
             schedule,
             sigma,
         );
-        return (value, Some(action));
+        return (value, None);
     }
 
-    let coefficients = fitted_coefficients.get(step).copied().unwrap_or([0.0; 20]);
-    let mut basis = chebyshev_basis_stack(
-        spot / path.conversion_prices[step].max(1e-8),
-        config.basis_degree.saturating_add(1),
-    )
-    .0;
-    if degree == 20 {
-        basis[17..20]
-            .copy_from_slice(&continuation_basis(path, step, degree, config.basis_degree)[17..20]);
-    }
-    let continuation =
-        (dot(&coefficients[..degree], &basis[..degree]) + step_bond_cash[step]).max(0.0);
-    let obstacles = step_obstacles(contract, config, path, step, spot, schedule, sigma);
-    let decision = exercise_action(contract, schedule, continuation, obstacles);
-    decision.map_or((continuation, None), |(v, a)| (v, Some(a)))
+    let coefficients = fitted_coefficients.get(step).copied().unwrap_or_default();
+    let basis = continuation_basis(path, step, degree, config.basis_degree);
+    let continuation = (coefficients.value(&basis[..degree]) + step_bond_cash[step]).max(0.0);
+    let obstacles = step_obstacles(
+        contract,
+        config,
+        path,
+        step,
+        path.spots[step],
+        schedule,
+        sigma,
+    );
+    let (value, _, terminal) = apply_exercise(contract, schedule, continuation, obstacles);
+    let reward = (!terminal).then(|| {
+        obstacles
+            .conversion
+            .max(obstacles.put.unwrap_or(0.))
+            .max(0.)
+    });
+    (value, reward)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -295,6 +257,7 @@ pub(super) fn conditional_discounted_next_value(
     contract: &ResolvedConvertibleBond,
     config: &LsmcConfig,
     path: &PathState,
+    child: &mut PathState,
     step: usize,
     outer_index: usize,
     steps: usize,
@@ -306,7 +269,7 @@ pub(super) fn conditional_discounted_next_value(
     step_schedules: &[LsmcStepSchedule<'_>],
     step_bond_cash: &[f64],
     step_dfs: &[f64],
-    fitted_coefficients: &[[f64; 20]],
+    fitted_coefficients: &[ContinuationFit],
     degree: usize,
     sigma: f64,
 ) -> Result<f64, CbPricingError> {
@@ -337,9 +300,11 @@ pub(super) fn conditional_discounted_next_value(
     let rng = PhiloxRng::new(config.seed ^ 0xE18B_55D2_91A0_74C3);
     let draws = if local_sigma == 0.0 { 1 } else { 32 };
     let mut expectation = 0.0;
-    let mut child = path.clone();
-    child.default_step = deterministic_default;
-    child.default_cash = None;
+    let (probability, survival) = if deterministic_default == Some(next_step) {
+        (1.0, 0.0)
+    } else {
+        default_and_survival(local_hazard * dt)
+    };
     for draw in 0..draws {
         let z = rng.normal4((outer_index / 2 * 16 + draw / 2) as u64, step as u32)[0]
             * if (draw + outer_index) % 2 == 0 {
@@ -347,61 +312,27 @@ pub(super) fn conditional_discounted_next_value(
             } else {
                 -1.0
             };
-        let mut next_spot = previous_spot * (step_drift + local_sigma * sqrt_dt * z).exp();
-        for amount in &schedule.dividend_amounts {
-            next_spot = (next_spot - amount).max(0.0);
-        }
+        let cum_spot = previous_spot * (step_drift + local_sigma * sqrt_dt * z).exp();
+        let mut next_spot = schedule.ex_spot(cum_spot);
         let mut conversion_price = path.conversion_prices[step];
         let mut principal = path.outstanding_principal[step];
         let mut default_cash = None;
         let mut states = path.trigger_states[step].clone();
-        for event in &schedule.crossed_events {
-            if matches!(
-                event.kind,
-                EventKind::Reset {
-                    trigger: Some(_),
-                    ..
-                }
-            ) {
-                continue;
-            }
-            apply_path_event(
-                contract,
-                event,
-                &mut next_spot,
-                &mut conversion_price,
-                &mut principal,
-                &mut default_cash,
-                reset_event_active(contract, event, &states[1]),
-            );
-        }
+        schedule.apply_pre_close_terms(
+            contract,
+            cum_spot,
+            &mut conversion_price,
+            &mut principal,
+            &mut default_cash,
+        );
         if schedule.observe_close {
-            for (state, call) in states[0].iter_mut().zip(
-                contract
-                    .spec
-                    .spec
-                    .issuer_calls
-                    .iter()
-                    .filter(|c| c.trigger.is_some()),
-            ) {
-                if schedule.date >= call.start_date
-                    && schedule.date <= call.end_date
-                    && call.hard_protection_until.is_none_or(|d| schedule.date > d)
-                    && !call
-                        .call_waivers
-                        .iter()
-                        .any(|w| schedule.date >= w.start_date && schedule.date <= w.end_date)
-                {
-                    state.try_observe(
-                        schedule.date,
-                        Some(next_spot),
-                        conversion_price,
-                        ObservationStatus::Traded,
-                    )?;
-                } else {
-                    state.reset();
-                }
-            }
+            schedule.observe_calls(
+                contract,
+                &mut states[0],
+                next_spot,
+                conversion_price,
+                ObservationStatus::Traded,
+            )?;
             for state in &mut states[1] {
                 state.try_observe(
                     schedule.date,
@@ -453,8 +384,8 @@ pub(super) fn conditional_discounted_next_value(
         child.conversion_prices[next_step] = conversion_price;
         child.outstanding_principal[next_step] = principal;
         child.default_cash = default_cash;
-        child.soft_call[next_step] = states[0].iter().any(FutureTriggerPathState::active);
-        child.conditional_put[next_step] = states[2].iter().any(FutureTriggerPathState::active);
+        child.soft_call[next_step] = triggered(schedule.call_event, &states[0]);
+        child.conditional_put[next_step] = triggered(schedule.put_event, &states[2]);
         if !child.put_progress.is_empty() {
             child.put_progress[next_step] = trigger_progress(&states[2]);
         }
@@ -464,9 +395,8 @@ pub(super) fn conditional_discounted_next_value(
         let (alive, _) = approximate_step_value(
             contract,
             config,
-            &child,
+            child,
             next_step,
-            next_spot,
             steps,
             terminal_context,
             schedule,
@@ -479,161 +409,132 @@ pub(super) fn conditional_discounted_next_value(
             default_policy,
             false,
         );
-        let probability = if deterministic_default == Some(next_step) {
-            1.0
-        } else {
-            -(-local_hazard * dt).exp_m1()
-        };
-        let recovery = recovery_value_at_spot(
-            &child,
+        let recovery = recovery_value_at(
+            child,
             next_step,
-            next_spot,
             recovery_rate,
             equity_loss,
             default_policy,
             config.dilution.as_ref(),
         );
-        expectation += ((1.0 - probability) * alive + probability * recovery) / draws as f64;
+        expectation += (survival * alive + probability * recovery) / draws as f64;
     }
-    let beta = step_dfs[next_step] / step_dfs[step].max(1e-12);
+    let beta = step_dfs[next_step] / step_dfs[step];
     Ok(beta * expectation)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn effective_ratio_at_step(
-    contract: &ResolvedConvertibleBond,
+fn conversion_ratio_with_make_whole(
     config: &LsmcConfig,
-    path: &PathState,
-    step: usize,
     schedule: &LsmcStepSchedule<'_>,
-    terminal_context: &TerminalPayoffContext<'_>,
+    base_ratio: f64,
 ) -> f64 {
-    let base_ratio = path.conversion_ratio(step);
-    let dilution_multiplier = config
-        .dilution
-        .as_ref()
-        .map_or(1.0, |terms| terms.effective_ratio_multiplier(base_ratio));
-    let diluted_base_ratio = diluted_conversion_ratio(base_ratio, config.dilution.as_ref());
-    let make_whole_ratio = if schedule.has_make_whole_event {
-        let remaining_years =
-            ((contract.spec.spec.maturity_date - schedule.date) as f64 / 365.0).max(0.0);
-        contract
-            .spec
-            .spec
-            .make_whole
-            .as_ref()
-            .and_then(|rule| rule.additional_ratio(remaining_years).ok())
-            .unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let spot = path.spots[step].max(1e-12);
-    if step == path.spots.len().saturating_sub(1)
-        && terminal_context.mandatory
-        && config.mandatory_terms.is_some()
-    {
-        let mandatory = config
-            .mandatory_terms
-            .as_ref()
-            .map(|terms| {
-                terms.mandatory_payoff(
-                    path.outstanding_principal[step],
-                    base_ratio,
-                    spot,
-                    config.dilution.as_ref(),
-                ) / spot
-            })
-            .unwrap_or(diluted_base_ratio);
-        mandatory + make_whole_ratio * dilution_multiplier
-    } else {
-        diluted_base_ratio + make_whole_ratio * dilution_multiplier
-    }
+    diluted_conversion_ratio(
+        base_ratio + schedule.make_whole_ratio,
+        config.dilution.as_ref(),
+    )
 }
 
+// The pathwise engine admits fixed-strike GBM only. Differentiate the
+// notice-period payout at the stopping node, before propagating path
+// tangents and the discount/default terms leading up to that node.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn stopped_equity_payoff_at(
-    contract: &ResolvedConvertibleBond,
+pub(super) fn stopped_payoff_greeks(
     config: &LsmcConfig,
     path: &PathState,
     step: usize,
     action: StoppingAction,
-    step_schedules: &[LsmcStepSchedule<'_>],
-    terminal_context: &TerminalPayoffContext<'_>,
+    schedule: &LsmcStepSchedule<'_>,
+    sigma: f64,
     recovery_rate: f64,
     equity_loss: f64,
     default_policy: DefaultResolutionPolicy,
-) -> f64 {
-    let step = step.min(path.spots.len().saturating_sub(1));
+) -> ql_ad::Dual2<5> {
+    // Spot, effective volatility, rate, effective borrow, hazard.
+    type Jet = ql_ad::Dual2<5>;
+    let spot = Jet::variable(path.spots[step], 0);
+    let rate = Jet::variable(schedule.rf, 2);
+    let hazard = Jet::variable(schedule.hazard, 4);
     match action {
         StoppingAction::Conversion => {
-            effective_ratio_at_step(
-                contract,
-                config,
-                path,
-                step,
-                &step_schedules[step],
-                terminal_context,
-            ) * path.spots[step]
-        }
-        StoppingAction::Default => {
-            let cash_rec = path.outstanding_principal[step] * recovery_rate;
-            let ratio =
-                diluted_conversion_ratio(path.conversion_ratio(step), config.dilution.as_ref());
-            let post_default_equity =
-                ratio * (1.0 - equity_loss).max(0.0) * path.spots[step].max(0.0);
-            if matches!(default_policy, DefaultResolutionPolicy::StockSettlement)
-                || post_default_equity > cash_rec
-            {
-                post_default_equity
+            let base = path.conversion_ratio(step);
+            let ratio = if schedule.mandatory_conversion() {
+                diluted_conversion_ratio(base, config.dilution.as_ref())
             } else {
-                0.0
-            }
+                conversion_ratio_with_make_whole(config, schedule, base)
+            };
+            spot * ratio
         }
-        StoppingAction::Redemption | StoppingAction::IssuerCall | StoppingAction::HolderPut => 0.0,
+        StoppingAction::Default if path.default_cash.is_none() => {
+            let cash = Jet::from_value(path.outstanding_principal[step] * recovery_rate);
+            let shares =
+                diluted_conversion_ratio(path.conversion_ratio(step), config.dilution.as_ref());
+            default_policy
+                .continuous_payoffs(cash, spot * (shares * (1. - equity_loss)))
+                .0
+        }
+        StoppingAction::IssuerCall => schedule
+            .call_event
+            .filter(|q| q.notice.days > 0)
+            .map_or_else(Jet::default, |q| {
+                ExerciseNode {
+                    spot,
+                    rate,
+                    borrow: Jet::variable(schedule.borrow, 3),
+                    hazard,
+                    sigma: Jet::variable(sigma, 1),
+                    ratio: schedule.conv_avail.then(|| {
+                        conversion_ratio_with_make_whole(
+                            config,
+                            schedule,
+                            path.conversion_ratio(step),
+                        )
+                    }),
+                    base_ratio: path.conversion_ratio(step),
+                    dilution: config.dilution,
+                    accrued: schedule.conversion_accrual + schedule.make_whole_cash,
+                }
+                .call(q.price, q.notice)
+                .ceiling
+            }),
+        StoppingAction::HolderPut => schedule
+            .put_event
+            .filter(|q| q.notice.days > 0)
+            .map_or_else(Jet::default, |q| {
+                effective_put_floor_with_notice(q.price, q.notice.days, rate, hazard)
+            }),
+        _ => Jet::default(),
     }
 }
 
-pub(super) fn trigger_states_for_kind(
+pub(super) fn trigger_states(
     contract: &ResolvedConvertibleBond,
-    kind: usize,
-) -> Result<Vec<FutureTriggerPathState>, crate::errors::CbDataError> {
-    let calls = contract
-        .spec
-        .spec
-        .issuer_calls
-        .iter()
-        .filter_map(|call| call.trigger)
-        .collect::<Vec<_>>();
-    let resets = contract
-        .spec
-        .spec
-        .resets
-        .iter()
-        .filter_map(|reset| reset.trigger)
-        .collect::<Vec<_>>();
-    let puts = contract
-        .spec
-        .spec
-        .holder_puts
-        .iter()
-        .filter_map(|put| put.trigger)
-        .collect::<Vec<_>>();
-    let (rules, offset) = match kind {
-        0 => (&calls, 0),
-        1 => (&resets, calls.len()),
-        _ => (&puts, calls.len() + resets.len()),
+) -> Result<[Vec<FutureTriggerPathState>; 3], crate::errors::CbDataError> {
+    let spec = &contract.spec.spec;
+    let mut counters = contract.state.trigger_counters.iter();
+    let mut seed = |rule: TriggerRule| {
+        let mut state = FutureTriggerPathState::new(rule)?;
+        if let Some(counter) = counters.next() {
+            state.seed_from_counter(counter);
+        }
+        Ok::<_, crate::errors::CbDataError>(state)
     };
-    rules
-        .iter()
-        .enumerate()
-        .map(|(index, rule)| {
-            let mut state = FutureTriggerPathState::new(*rule)?;
-            if let Some(counter) = contract.state.trigger_counters.get(offset + index) {
-                state.seed_from_counter(counter);
-            }
-            Ok(state)
-        })
-        .collect()
+    Ok([
+        spec.issuer_calls
+            .iter()
+            .filter_map(|x| x.trigger)
+            .map(&mut seed)
+            .collect::<Result<_, _>>()?,
+        spec.resets
+            .iter()
+            .filter_map(|x| x.trigger)
+            .map(&mut seed)
+            .collect::<Result<_, _>>()?,
+        spec.holder_puts
+            .iter()
+            .filter_map(|x| x.trigger)
+            .map(seed)
+            .collect::<Result<_, _>>()?,
+    ])
 }
 
 pub(super) fn reset_event_active(
@@ -661,46 +562,60 @@ pub(super) fn reset_event_active(
         .is_some_and(FutureTriggerPathState::active)
 }
 
-pub(super) fn schedule_ex_spot(schedule: &LsmcStepSchedule<'_>, mut spot: f64) -> f64 {
-    for amount in &schedule.dividend_amounts {
-        spot = (spot - amount).max(0.0);
-    }
-    for event in &schedule.crossed_events {
-        match &event.kind {
-            EventKind::Dividend => spot = (spot - event.cash_amount).max(0.0),
-            EventKind::CorporateAction(action) => spot = corporate_action_spot(spot, action),
-            _ => {}
-        }
-    }
-    spot
-}
-
-pub(super) fn event_spot_derivative(event: &crate::events::ResolvedEvent, spot: f64) -> f64 {
-    match &event.kind {
-        EventKind::Dividend => f64::from(spot > event.cash_amount),
-        EventKind::CorporateAction(action) => match action {
-            CorporateAction::BonusOrSplit { factor, .. }
-            | CorporateAction::CapitalReduction { factor, .. } => 1.0 / factor,
-            CorporateAction::RightsIssue { rights_ratio, .. } => 1.0 / (1.0 + rights_ratio),
-            CorporateAction::AdditionalIssue {
-                additional_ratio, ..
-            } => 1.0 / (1.0 + additional_ratio),
-            CorporateAction::EquityDistribution {
-                cash_dividend_per_share,
-                bonus_share_rate,
-                new_share_rate,
-                new_share_price,
-                ..
-            } => {
-                if spot + new_share_rate * new_share_price > *cash_dividend_per_share {
-                    1.0 / (1.0 + bonus_share_rate + new_share_rate)
-                } else {
-                    0.0
-                }
+impl LsmcStepSchedule<'_> {
+    pub(super) fn observe_calls(
+        &self,
+        contract: &ResolvedConvertibleBond,
+        states: &mut [FutureTriggerPathState],
+        spot: f64,
+        conversion_price: f64,
+        status: ObservationStatus,
+    ) -> Result<(), CbPricingError> {
+        let calls = contract
+            .spec
+            .spec
+            .issuer_calls
+            .iter()
+            .filter(|c| c.trigger.is_some());
+        for (state, call) in states.iter_mut().zip(calls) {
+            let start = call.observation_start(self.date);
+            if self.date < start || self.date > call.end_date {
+                state.reset();
+                continue;
             }
-            _ => 1.0,
-        },
-        _ => 1.0,
+            if start > contract.previous_close_or_valuation(self.date) {
+                state.reset();
+            }
+            state.try_observe(self.date, Some(spot), conversion_price, status)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn ex_spot<T: ql_ad::Real>(&self, spot: T) -> T {
+        self.spot_actions.iter().fold(spot, corporate_action_spot)
+    }
+
+    pub(super) fn apply_pre_close_terms(
+        &self,
+        contract: &ResolvedConvertibleBond,
+        mut cum_spot: f64,
+        conversion_price: &mut f64,
+        principal: &mut f64,
+        default_cash: &mut Option<f64>,
+    ) {
+        // Keep contractual cum-dividend references separate from the
+        // quoted stock path. Triggered resets wait for the observed close.
+        for event in &self.crossed_events {
+            apply_path_event(
+                contract,
+                event,
+                &mut cum_spot,
+                conversion_price,
+                principal,
+                default_cash,
+                false,
+            );
+        }
     }
 }
 
@@ -730,8 +645,6 @@ pub(super) fn apply_path_event(
             }
         },
         EventKind::Dividend => {
-            // Contract dividends are ordered with the other corporate actions;
-            // matching market entries were excluded from the separate cash jumps.
             let cum_dividend_spot = *spot;
             *spot = (*spot - event.cash_amount).max(0.0);
             let mut ratio = contract.spec.spec.face_per_unit / conversion_price.max(1e-12);
@@ -825,56 +738,32 @@ pub(super) fn within_put_defense_horizon(
     })
 }
 
-pub(super) fn active_put_event(
-    contract: &ResolvedConvertibleBond,
-    date: ql_time::Date,
-) -> Option<(f64, Option<TriggerRule>)> {
-    contract
-        .events_on(date)
-        .iter()
-        .find_map(|event| match event.kind {
-            EventKind::HolderPut { price, trigger, .. } => Some((price, trigger)),
-            _ => None,
-        })
-}
-
-pub(super) fn active_call_event(
-    contract: &ResolvedConvertibleBond,
-    date: ql_time::Date,
-) -> Option<(f64, Option<TriggerRule>)> {
-    contract
-        .events_on(date)
-        .iter()
-        .find_map(|event| match event.kind {
-            EventKind::IssuerCall { price, trigger, .. } => Some((price, trigger)),
-            _ => None,
-        })
+pub(super) fn triggered(
+    quote: Option<ScheduledExercise>,
+    states: &[FutureTriggerPathState],
+) -> bool {
+    quote
+        .and_then(|q| q.trigger)
+        .and_then(|i| states.get(i))
+        .is_some_and(FutureTriggerPathState::active)
 }
 
 pub(super) fn terminal_payoff_context(
     contract: &ResolvedConvertibleBond,
     terminal_date: ql_time::Date,
 ) -> TerminalPayoffContext<'_> {
-    let events = contract.events_on(terminal_date);
-    let terminal_cash = events
-        .iter()
-        .filter_map(|event| {
-            matches!(event.kind, EventKind::Coupon | EventKind::Redemption)
-                .then_some(event.cash_amount)
-        })
-        .sum::<f64>();
-    let terminal_coupon = events
-        .iter()
-        .filter_map(|event| matches!(event.kind, EventKind::Coupon).then_some(event.cash_amount))
-        .sum::<f64>();
+    let events = contract.live_events_on(terminal_date);
+    let common = crate::resolve::common_due_cash(contract, events);
+    let redemption = crate::resolve::final_redemption_cash(contract, events);
     let mandatory = events
         .iter()
         .any(|event| matches!(event.kind, EventKind::MandatoryConversion));
     let conversion_allowed = mandatory || contract.conversion_is_available(terminal_date);
     TerminalPayoffContext {
         events,
-        terminal_cash,
-        terminal_coupon,
+        terminal_cash: common + redemption,
+        redemption,
+        common,
         mandatory,
         conversion_allowed,
     }
@@ -891,61 +780,24 @@ pub(super) fn terminal_payoff(
     terminal_schedule: &LsmcStepSchedule<'_>,
     sigma: f64,
 ) -> (f64, StoppingAction) {
-    let partial = context
-        .events
-        .iter()
-        .filter(|e| contract.partial_redemption_fraction(e).is_some())
-        .map(|e| e.cash_amount)
-        .sum::<f64>();
-    let redemption_cash = context.terminal_cash - context.terminal_coupon - partial;
-    let terminal_coupon = context.terminal_coupon;
     let mandatory = context.mandatory;
     let conversion_allowed = context.conversion_allowed;
     let base_ratio = path.conversion_ratio(step);
-    let dilution_multiplier =
-        dilution.map_or(1.0, |terms| terms.effective_ratio_multiplier(base_ratio));
-    let diluted_base_ratio = diluted_conversion_ratio(base_ratio, dilution);
-    let make_whole_bonus = context
-        .events
-        .iter()
-        .find_map(|event| match &event.kind {
-            EventKind::MakeWhole => {
-                let remaining_years =
-                    ((contract.spec.spec.maturity_date - event.date) as f64 / 365.0).max(0.0);
-                let additional_ratio = contract
-                    .spec
-                    .spec
-                    .make_whole
-                    .as_ref()
-                    .and_then(|rule| rule.additional_ratio(remaining_years).ok())
-                    .unwrap_or(0.0);
-                Some(
-                    additional_ratio * dilution_multiplier * path.spots[step]
-                        + event.cash_amount.max(0.0),
-                )
-            }
-            _ => None,
-        })
-        .unwrap_or(0.0);
-    let mandatory_conv = mandatory_terms.map_or(
-        diluted_base_ratio * path.spots[step] + make_whole_bonus,
-        |terms| {
-            terms.mandatory_payoff(
-                path.outstanding_principal[step],
-                base_ratio,
-                path.spots[step],
-                dilution,
-            ) + make_whole_bonus
-        },
-    );
     if mandatory || mandatory_terms.is_some() {
-        return (
-            mandatory_conv + terminal_coupon + partial,
-            StoppingAction::Conversion,
+        let (value, _) = crate::contract::mandatory_settlement(
+            path.outstanding_principal[step],
+            base_ratio,
+            path.spots[step],
+            mandatory_terms,
+            dilution,
         );
+        return (value + context.common, StoppingAction::Conversion);
     }
+    let issued_ratio =
+        diluted_conversion_ratio(base_ratio + terminal_schedule.make_whole_ratio, dilution);
+    let proceeds = issued_ratio * path.spots[step] + terminal_schedule.make_whole_cash;
     let conversion = if conversion_allowed {
-        diluted_base_ratio * path.spots[step] + make_whole_bonus
+        proceeds + terminal_schedule.conversion_accrual
     } else {
         f64::NEG_INFINITY
     };
@@ -956,21 +808,25 @@ pub(super) fn terminal_payoff(
             notice_days,
             ..
         } if trigger.is_none() || path.soft_call[step] => {
-            let effective = effective_call_ceiling_with_notice(
-                *price,
-                *notice_days,
-                conversion_allowed,
-                diluted_base_ratio,
-                path.spots[step],
-                path.model_steps
+            let effective = ExerciseNode {
+                spot: path.spots[step],
+                rate: path
+                    .model_steps
                     .get(step)
                     .map_or(terminal_schedule.rf, |m| m.rate),
-                terminal_schedule.borrow,
-                path.model_steps
+                borrow: terminal_schedule.borrow,
+                hazard: path
+                    .model_steps
                     .get(step)
                     .map_or(terminal_schedule.hazard, |m| m.hazard),
                 sigma,
-            );
+                ratio: conversion_allowed.then_some(issued_ratio),
+                base_ratio,
+                dilution: dilution.copied(),
+                accrued: terminal_schedule.conversion_accrual + terminal_schedule.make_whole_cash,
+            }
+            .call(*price, contract.call_notice(event.date, *notice_days))
+            .ceiling;
             Some(effective)
         }
         _ => None,
@@ -983,7 +839,7 @@ pub(super) fn terminal_payoff(
         }
         _ => None,
     });
-    let mut value = redemption_cash;
+    let mut value = context.redemption;
     let mut action = StoppingAction::Redemption;
     if conversion > value {
         value = conversion;
@@ -1015,27 +871,7 @@ pub(super) fn terminal_payoff(
             _ => {}
         }
     }
-    (value + terminal_coupon + partial, action)
-}
-
-pub(super) fn recovery_value_at(
-    path: &PathState,
-    step: usize,
-    recovery_rate: f64,
-    equity_loss: f64,
-    default_policy: DefaultResolutionPolicy,
-    dilution: Option<&crate::contract::DilutionTerms>,
-) -> f64 {
-    if let Some(cash) = path.default_cash {
-        return cash;
-    }
-    let cash_rec = path.outstanding_principal[step] * recovery_rate;
-    let ratio = diluted_conversion_ratio(path.conversion_ratio(step), dilution);
-    let post_default_equity = ratio * (1.0 - equity_loss) * path.spots[step];
-    match default_policy {
-        DefaultResolutionPolicy::StockSettlement => post_default_equity,
-        _ => cash_rec.max(post_default_equity),
-    }
+    (value + context.common, action)
 }
 
 pub(super) fn recovery_bond_cash_at(

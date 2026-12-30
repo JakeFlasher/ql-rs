@@ -1629,6 +1629,68 @@ fn exact_iyengar_metzler_2d_survival(barriers: [f64; 2], vars: [f64; 2], rho: f6
 }
 
 #[test]
+fn curved_barriers_observe_the_valuation_date_before_later_cells() {
+    let t = origin();
+    let end = t.add_days(360);
+    let path = single_asset_path(&[t, end], vec![(end, 0.04)], None);
+    let mut rows = [0.; 2];
+    let sc = path.scenario(&[0.], &mut rows).unwrap();
+    // The first observation has no Gaussian cell. The barrier still changes
+    // there, and touching either edge knocks out immediately.
+    for (direction, start) in [
+        (EquityBarrierDirection::Up, 0.4),
+        (EquityBarrierDirection::Down, -0.4),
+    ] {
+        let hit = sc
+            .curved_log_barrier_probabilities(0..1, 0, direction, start, &[0.])
+            .unwrap();
+        assert_eq!(hit.hit, 1.);
+    }
+    for lower in [0., -0.8] {
+        let hit = sc
+            .curved_double_log_barrier_probabilities(0..2, 0, -0.4, &[lower, -0.3], 0.8)
+            .unwrap();
+        assert_eq!(hit.hit, 1.);
+    }
+    // After a non-breaching change, the new edge pins the next bridge.
+    let single = sc
+        .curved_log_barrier_probabilities(0..2, 0, EquityBarrierDirection::Up, 0.4, &[0.01, 0.2])
+        .unwrap();
+    let expected = (-2.0_f64 * 0.01 * (0.2 + 0.02) / 0.04).exp();
+    assert!((single.hit - expected).abs() < 1e-14);
+    let double = sc
+        .curved_double_log_barrier_probabilities(0..2, 0, -0.4, &[-0.1, -0.3], 0.8)
+        .unwrap();
+    let future = sc
+        .curved_double_log_barrier_probabilities(1..2, 0, -0.1, &[-0.3], 0.8)
+        .unwrap();
+    assert_eq!(double, future);
+}
+
+#[test]
+fn curved_barriers_use_elapsed_days_when_row_variance_is_zero() {
+    let t = origin();
+    let end = t.add_days(360);
+    // Log growth and the moving upper edge have equal slopes, 0.01 apart.
+    for mid in [36, 180, 324] {
+        let path = single_asset_path(
+            &[end],
+            vec![(t.add_days(mid), 0.), (end, 0.)],
+            Some(vec![(end, 0.1)]),
+        );
+        let mut row = [0.];
+        let sc = path.scenario(&[0., 0.], &mut row).unwrap();
+        let single = sc
+            .curved_log_barrier_probabilities(0..1, 0, EquityBarrierDirection::Up, 0.01, &[0.11])
+            .unwrap();
+        let double = sc
+            .curved_double_log_barrier_probabilities(0..1, 0, -0.19, &[-0.09], 0.2)
+            .unwrap();
+        assert_eq!((single.hit, double.hit), (0., 0.), "day {mid}");
+    }
+}
+
+#[test]
 fn curved_single_and_double_barriers_match_flat_hidden_knots_and_kunitomo_ikeda() {
     let t = origin();
     let mid = t.add_days(144);
@@ -2655,4 +2717,31 @@ fn wedge_bessel_olver_branch_matches_kelvin_sum_at_q18_z100_crossover() {
         (0.5 * (p_below + p_above) - kelvin_exact).abs() < 1e-13,
         "nu1=18 crossover midpoint err: below={p_below:.16} above={p_above:.16} exact={kelvin_exact:.16}"
     );
+}
+
+#[test]
+fn retained_pair_and_scramble_cash_precision_includes_error_estimates() {
+    let end = origin().add_days(365);
+    let path = single_asset_path(&[end], vec![(end, 0.04)], None);
+    let b = 1e16;
+    for plan in [cfg(4).into(), burley_plan(2, &[7, 19])] {
+        for (samples, mean, se) in [
+            ([b, b, b, b + 2.], b, 0.5),
+            ([b + 2., b, b, b], b, 0.5),
+            ([b, b + 2., b, b + 2.], b, 0.),
+            ([1e20, 1., -1e20, 0.], 0.25, 5e19),
+        ] {
+            let mut draws = samples.into_iter();
+            let m = path
+                .estimate::<EquityPathError>(plan, |_| Ok(draws.next().unwrap()))
+                .unwrap();
+            assert_eq!(draws.len(), 0);
+            assert_eq!((m.paths, m.independent_samples), (4, Some(2)));
+            assert_eq!(
+                (m.mean, m.standard_error),
+                (mean, Some(se)),
+                "{samples:?} {plan:?}"
+            );
+        }
+    }
 }

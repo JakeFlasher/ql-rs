@@ -1,5 +1,25 @@
 # Third-Party Notices
 
+## Local Cargo dependencies
+
+The [dependency manifest](scripts/local_dependencies.toml) pins the two source
+checkouts used by Cargo. The upstream files contain the license text and
+additional notices for [implied-vol 2.1.0](https://github.com/nakashima-hikaru/implied-vol/blob/c0ecb7c45d144ccebf5b411fef6568030cebd04a/LICENSE)
+and [volsurf 4.0.1](https://github.com/volsurf-rs/volsurf/blob/d085ab7ab58f90bbf2c8923e36ee1924b2ee0bee/LICENSE).
+
+## Error function coefficients
+
+The SIMD error functions in [ql-ad](crates/ql-ad/src/scalar.rs) use the
+piecewise rational approximations from [fdlibm](https://netlib.org/fdlibm/s_erf.c).
+The following notice appears in `libm` 0.2.16, `src/math/erf.rs`.
+
+    Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+    Developed at SunPro, a Sun Microsystems, Inc. business.
+    Permission to use, copy, modify, and distribute this
+    software is freely granted, provided that this notice
+    is preserved.
+
 ## Joe and Kuo Sobol Direction Numbers
 
 Copyright (c) 2008, Frances Y. Kuo and Stephen Joe
@@ -68,7 +88,8 @@ from `ql/math/randomnumbers/sobolrsg.cpp`; see Peter Jäckel, *Monte Carlo Metho
 in Finance*, §8.3, P. Bratley & B. L. Fox, *ACM TOMS* 14 (1988), C. Lemieux,
 M. Cieslak & K. Luttmer (2004), and S. Joe & F. Y. Kuo, *ACM TOMS* 29 (2003) and
 *SIAM J. Sci. Comput.* 30 (2008)) and market calendar holiday rules adapted from
-`QuantLib` (`ql/time/calendars/`):
+[QuantLib](https://github.com/lballabio/QuantLib/blob/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b/LICENSE.TXT)
+(`ql/time/calendars/`) are covered by the following notice.
 
 Copyright (C) 2000–2026 The QuantLib Contributors (including RiskMap srl,
 StatPro Italia srl, Ferdinando Ametrano, Luigi Ballabio, Klaus Spanderen,

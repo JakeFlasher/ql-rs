@@ -5,12 +5,12 @@ use crate::cashflows::{
 };
 use crate::contract::{
     ConversionEligibility, ConvertibleBondSpec, CorporateAction, DilutionTerms, InstrumentClass,
-    IssuerCallWindow, ValidatedContractSpec,
+    IssuerCallWindow, MandatoryConversionTerms, ValidatedContractSpec,
 };
 use crate::errors::{CbContractError, CbPricingError};
 use crate::events::{
-    EventKind, EventPhase, EventPriority, ExerciseConflictPolicy, ExerciseConflictPriority,
-    ExerciseSchedule, ExerciseScheduleKind, ResolvedEvent, ResolvedEventBook,
+    EventKind, EventLedgerVersion, EventPhase, EventPriority, ExerciseConflictPolicy,
+    ExerciseSchedule, ExerciseScheduleKind, ResolvedEvent, ResolvedEventBook, StoppingAction,
 };
 use crate::state::{
     CbHistoricalState, ConvertibleState, FutureTriggerMode, TriggerAuditEntry, TriggerStateSpace,
@@ -60,12 +60,530 @@ pub struct ResolvedConvertibleBond {
 }
 
 impl ResolvedConvertibleBond {
+    pub(crate) fn validate_market_identity(
+        &self,
+        market: &crate::market::ConvertibleMarketSnapshot,
+    ) -> Result<(), CbPricingError> {
+        if market.valuation_date != self.valuation_date
+            || market.venue != self.spec.spec.venue
+            || market.currency != self.spec.spec.currency
+        {
+            return Err(CbPricingError::InvalidRequest(
+                "market identity must match the resolved contract".into(),
+            ));
+        }
+        self.validate_settled_state()
+    }
+
     pub fn mandatory_dates(&self) -> &[Date] {
         &self.event_grid.dates
     }
 
     pub fn events_on(&self, date: Date) -> &[ResolvedEvent] {
         self.event_book.events_on(date)
+    }
+
+    pub(crate) fn accrued_cash(&self) -> f64 {
+        exercise_accrued_amount(
+            &self.coupons,
+            self.valuation_date,
+            self.spec.spec.face_per_unit,
+        )
+    }
+
+    pub(crate) fn pays_conversion_accrual(&self, date: Date) -> bool {
+        let terms = &self.spec.spec;
+        (terms.conversion.accrued_interest
+            || terms.conversion_settlement.accrued_interest_on_conversion)
+            && !self.mandatory_conversion_on(date)
+    }
+
+    fn mandatory_conversion_on(&self, date: Date) -> bool {
+        self.events_on(date)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::MandatoryConversion))
+    }
+
+    /// The PERCS and DECS schedules supply a forced payoff only. A
+    /// make-whole increment requires an otherwise eligible election.
+    pub(crate) fn elective_conversion_on(
+        &self,
+        date: Date,
+        terms: Option<MandatoryConversionTerms>,
+    ) -> bool {
+        terms.is_none() && self.conversion_is_available(date) && !self.mandatory_conversion_on(date)
+    }
+
+    /// Cash received with a voluntary conversion, per bond after same-day payments.
+    pub(crate) fn conversion_accrual(&self, date: Date) -> f64 {
+        if !self.pays_conversion_accrual(date) {
+            return 0.;
+        }
+        self.accrued_on_principal(date, principal_after(&self.state, date))
+    }
+
+    pub(crate) fn accrued_on_principal(&self, date: Date, principal: f64) -> f64 {
+        use crate::cashflows::{accrued_interest, accruing_coupons, coupon_cash};
+        let face = self.spec.spec.face_per_unit;
+        accruing_coupons(&self.coupons, date)
+            .map(|coupon| {
+                let accrued = accrued_interest(coupon, date, face);
+                // Scheduled payments already use the principal just before payment.
+                // Reprice only when a later amortization changes that principal.
+                if principal != principal_after(&self.state, coupon.payment_date.add_days(-1))
+                    && let Some(rate) = coupon.rate
+                {
+                    coupon_cash(principal, rate, coupon.accrual_fraction) * accrued.fraction
+                } else {
+                    accrued.amount
+                }
+            })
+            .sum()
+    }
+
+    pub(crate) fn make_whole_ratio(&self, date: Date) -> Result<f64, CbPricingError> {
+        let Some(rule) = &self.spec.spec.make_whole else {
+            return Ok(0.);
+        };
+        let years = (self.spec.spec.maturity_date - date).max(0) as f64 / 365.;
+        Ok(rule.additional_ratio(years)?)
+    }
+
+    fn make_whole_award(&self, date: Date) -> Result<(f64, f64), CbPricingError> {
+        if self.spec.spec.make_whole.is_some()
+            && let Some(event) = self
+                .events_on(date)
+                .iter()
+                .find(|e| matches!(e.kind, EventKind::MakeWhole))
+        {
+            return Ok((self.make_whole_ratio(date)?, event.cash_amount.max(0.)));
+        }
+        Ok((0., 0.))
+    }
+
+    // A positive roll removes the opening close from the live grid but
+    // retains the historical ledger for replay of an actual election.
+    pub(crate) fn live_event_date(&self, date: Date) -> bool {
+        date > self.valuation_date
+            || (date == self.valuation_date && self.event_grid.dates.first() == Some(&date))
+    }
+
+    // At an eligible close the award belongs to the same election as the
+    // ordinary shares. Only the combined share count is subject to dilution.
+    pub(crate) fn conversion_adjustments(
+        &self,
+        date: Date,
+        start_time: f64,
+    ) -> Result<(f64, f64), CbPricingError> {
+        let accrued = self.conversion_accrual(date);
+        if self.live_event_date(date) && (start_time == 0. || date > self.valuation_date) {
+            let (extra, cash) = self.make_whole_award(date)?;
+            return Ok((extra, accrued + cash));
+        }
+        Ok((0., accrued))
+    }
+
+    pub(crate) fn elective_make_whole_ratio(&self, date: Date) -> Result<f64, CbPricingError> {
+        if self.spec.spec.make_whole.is_some() && self.elective_conversion_on(date, None) {
+            return Ok(self.make_whole_award(date)?.0);
+        }
+        Ok(0.)
+    }
+
+    pub(crate) fn previous_close_or_valuation(&self, date: Date) -> Date {
+        let i = self.future_exchange_dates.partition_point(|d| *d < date);
+        self.future_exchange_dates[..i]
+            .last()
+            .copied()
+            .unwrap_or(self.valuation_date)
+    }
+
+    /// True once both principal and all scheduled claims have been settled.
+    /// Historical events remain available for replay.
+    pub fn closed_lifecycle(&self) -> bool {
+        self.state.has_no_principal()
+            && self.event_grid.dates.is_empty()
+            && self.payment_dates.is_empty()
+    }
+
+    /// Do not silently drop residual claims on a partially cleared public record.
+    pub(crate) fn validate_settled_state(&self) -> Result<(), CbPricingError> {
+        if !self.closed_lifecycle() {
+            return Ok(());
+        }
+        if !self.event_grid.times.is_empty()
+            || !self.event_grid.indices.is_empty()
+            || !self.event_indices.is_empty()
+            || !self.future_exchange_dates.is_empty()
+            || !self.payment_times.is_empty()
+            || !self.coupon_amounts.is_empty()
+            || !self.outstanding_principal.is_empty()
+            || !self.conversion_available.is_empty()
+            || !self.state.principal_schedule.is_empty()
+            || self
+                .event_book
+                .events
+                .iter()
+                .any(|e| e.date > self.valuation_date)
+            || self
+                .coupons
+                .iter()
+                .any(|c| c.payment_date > self.valuation_date)
+            || self
+                .exercise_schedules
+                .iter()
+                .any(|s| s.settlement_date > self.valuation_date)
+        {
+            return Err(CbPricingError::InvalidRequest(
+                "settled bond retains a live claim or grid".into(),
+            ));
+        }
+        if !self.spec.spec.face_per_unit.is_finite()
+            || self.spec.spec.face_per_unit <= 0.
+            || !self.state.conversion_price.is_finite()
+            || self.state.conversion_price <= 0.
+        {
+            return Err(CbPricingError::InvalidRequest(
+                "face amount and conversion price must be finite and positive".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Include adjusted redemption and other non-coupon events in the horizon.
+    pub(crate) fn pricing_horizon(&self) -> f64 {
+        if self.closed_lifecycle() {
+            return 0.;
+        }
+        self.event_grid
+            .times
+            .last()
+            .copied()
+            .or_else(|| self.payment_times.last().copied())
+            .unwrap_or_else(|| (self.spec.spec.maturity_date - self.valuation_date) as f64 / 365.)
+    }
+
+    /// Keep consumed closes in the ledger for historical replay only.
+    pub(crate) fn live_events(&self) -> &[ResolvedEvent] {
+        if self.closed_lifecycle() {
+            return &[];
+        }
+        let all = &self.event_book.events;
+        &all[all.partition_point(|e| !self.live_event_date(e.date))..]
+    }
+
+    pub(crate) fn live_events_on(&self, date: Date) -> &[ResolvedEvent] {
+        if self.closed_lifecycle() || !self.live_event_date(date) {
+            &[]
+        } else {
+            self.events_on(date)
+        }
+    }
+
+    /// Preserve the ledger's other event slots. Each pricing backend checks
+    /// path-specific eligibility when applying the two optional obstacles.
+    pub(crate) fn rollback_events<'a>(
+        &self,
+        events: &'a [ResolvedEvent],
+    ) -> impl Iterator<Item = &'a ResolvedEvent> + Clone + use<'a> {
+        self.rollback_with_mandatory_payoff(events, false)
+    }
+
+    pub(crate) fn rollback_with_mandatory_payoff<'a>(
+        &self,
+        events: &'a [ResolvedEvent],
+        mut forced: bool,
+    ) -> impl Iterator<Item = &'a ResolvedEvent> + Clone + use<'a> {
+        let mut call = None;
+        let mut put = None;
+        for (i, event) in events.iter().enumerate() {
+            match event.kind {
+                EventKind::IssuerCall { .. } => call = Some(i),
+                EventKind::HolderPut { .. } => put = Some(i),
+                EventKind::MandatoryConversion | EventKind::Default => forced = true,
+                _ => {}
+            }
+        }
+        let swap = call
+            .zip(put)
+            .filter(|(c, p)| (c < p) != self.event_book.conflict_policy.put_precedes_call());
+        events.iter().enumerate().filter_map(move |(i, event)| {
+            if forced
+                && matches!(
+                    event.kind,
+                    EventKind::IssuerCall { .. } | EventKind::HolderPut { .. }
+                )
+            {
+                return None;
+            }
+            Some(match swap {
+                Some((c, p)) if i == c => &events[p],
+                Some((c, p)) if i == p => &events[c],
+                _ => event,
+            })
+        })
+    }
+
+    pub(crate) fn exercise_settlement_date(&self, event: &ResolvedEvent) -> Date {
+        self.exercise_schedules
+            .iter()
+            .find(|schedule| {
+                schedule.decision_date == event.date && schedule.source_id == event.source_id
+            })
+            .map_or(event.date, |schedule| schedule.settlement_date)
+    }
+
+    // The cash claim retains its full notice. Its exchange option can
+    // expire earlier, including at the decision close.
+    pub(crate) fn call_notice(&self, date: Date, days: u32) -> ExerciseNotice {
+        let conversion = if days == 0 || date >= self.spec.spec.conversion.window_end {
+            0
+        } else {
+            let first = self.future_exchange_dates.partition_point(|&d| d <= date);
+            let future = &self.future_exchange_dates[first..];
+            let end = future.len().min(days as usize);
+            future[..end]
+                .iter()
+                .rposition(|&d| self.conversion_is_available(d))
+                .map_or(0, |i| i as u32 + 1)
+        };
+        ExerciseNotice {
+            days,
+            conversion,
+            extra: 0.,
+            exchange_cash: 0.,
+            live_recovery: None,
+        }
+    }
+
+    /// A deferred put fixes cash at election. A call replaces the bond
+    /// with a cash claim only after the last permitted exchange close.
+    pub(crate) fn fixed_notice(
+        &self,
+        event: &ResolvedEvent,
+        price: f64,
+        convertible: bool,
+    ) -> Result<(f64, ExerciseNotice), CbPricingError> {
+        let (price, mut notice) = self.cash_notice(event, price)?;
+        // The last eligible exchange can precede both payment and default.
+        // Its coupon accrues on the principal fixed at announcement.
+        if convertible && notice.conversion > 0 {
+            let first = self
+                .future_exchange_dates
+                .partition_point(|&d| d <= event.date);
+            let last = self.future_exchange_dates[first + notice.conversion as usize - 1];
+            if self.pays_conversion_accrual(last) {
+                notice.exchange_cash =
+                    self.accrued_on_principal(last, principal_after(&self.state, event.date));
+            }
+            if self.spec.spec.make_whole.is_some()
+                && let Some(award) = self.event_book.events.iter().find(|e| {
+                    event.date < e.date && e.date <= last && matches!(e.kind, EventKind::MakeWhole)
+                })
+            {
+                notice.extra = self.elective_make_whole_ratio(award.date)?;
+                if award.date < last && notice.extra > 0. {
+                    return Err(CbPricingError::UnsupportedClause(
+                        "an intermediate make-whole election requires another exercise during call notice".into(),
+                    ));
+                }
+            }
+        }
+        Ok((price, notice))
+    }
+
+    fn cash_notice(
+        &self,
+        event: &ResolvedEvent,
+        price: f64,
+    ) -> Result<(f64, ExerciseNotice), CbPricingError> {
+        let price = self.frozen_notice_price(event, price);
+        let mut notice = match event.kind {
+            EventKind::IssuerCall { notice_days, .. } => self.call_notice(event.date, notice_days),
+            _ => ExerciseNotice {
+                days: self.put_notice_days(event)?,
+                conversion: 0,
+                extra: 0.,
+                exchange_cash: 0.,
+                live_recovery: None,
+            },
+        };
+        let terms = &self.spec.spec.default_terms;
+        if notice.days == 0 || terms.default_date.is_none() {
+            return Ok((price, notice));
+        }
+        let Some(default) = self
+            .event_book
+            .events
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::Default) && e.date >= self.valuation_date)
+        else {
+            return Ok((price, notice));
+        };
+        if default.date <= event.date {
+            // Later grid layers and precomputed simulation schedules may
+            // visit the announcement before rolling back through default.
+            notice.conversion = 0;
+            return Ok((price, notice));
+        }
+        let first = self
+            .future_exchange_dates
+            .partition_point(|&d| d <= event.date);
+        let future = &self.future_exchange_dates[first..];
+        let end = future.len().min(notice.days as usize);
+        let Ok(index) = future[..end].binary_search(&default.date) else {
+            return Ok((price, notice));
+        };
+        notice.days = index as u32 + 1;
+        if notice.days <= notice.conversion {
+            // Default preempts election at its close, including on the deadline.
+            let principal = principal_after(&self.state, event.date);
+            notice.live_recovery = Some(default_recovery_with_coupon(
+                self,
+                default.date,
+                principal * terms.recovery_rate,
+            ));
+            notice.conversion = self.call_notice(event.date, notice.days - 1).conversion;
+        }
+        Ok((price * terms.recovery_rate, notice))
+    }
+
+    pub(crate) fn exercise_quotes(
+        &self,
+        date: Date,
+        convertible: bool,
+    ) -> Result<[Option<ScheduledExercise>; 2], CbPricingError> {
+        let mut call = None;
+        let mut put = None;
+        for event in self.live_events_on(date) {
+            let (quote, price, rule) = match event.kind {
+                EventKind::IssuerCall { price, trigger, .. } => (&mut call, price, trigger),
+                EventKind::HolderPut { price, trigger, .. } => (&mut put, price, trigger),
+                _ => continue,
+            };
+            let eligible = convertible
+                && (self.spec.spec.make_whole.is_none() || self.notice_call_possible(event)?);
+            let (price, notice) = self.fixed_notice(event, price, eligible)?;
+            let trigger = if rule.is_some() {
+                let owner = clause_owner(self, event)?;
+                Some(trigger_index(self, owner)?)
+            } else {
+                None
+            };
+            quote.get_or_insert(ScheduledExercise {
+                price,
+                notice,
+                trigger,
+            });
+        }
+        Ok([call, put])
+    }
+
+    // Admission must not depend on simulated paths. Assume every remaining
+    // close qualifies, after aging out the oldest historical observations.
+    fn notice_call_possible(&self, event: &ResolvedEvent) -> Result<bool, CbPricingError> {
+        let EventKind::IssuerCall {
+            trigger: Some(rule),
+            ..
+        } = event.kind
+        else {
+            return Ok(true);
+        };
+        if event.date == self.valuation_date {
+            return frozen_clause_active(self, event);
+        }
+        let owner = clause_owner(self, event)?;
+        let (future, reset) = trigger_observation_progress(self, owner, &rule, event.date)?;
+        if future >= rule.required_days {
+            return Ok(true);
+        }
+        let Some(counter) = owning_counter(self, clause_counter_slot(self, owner)?)? else {
+            return Ok(false);
+        };
+        if reset {
+            return Ok(false);
+        }
+        let retained = counter
+            .observations(rule)
+            .rev()
+            .take(rule.window_days.saturating_sub(future))
+            .filter(|&hit| hit)
+            .count();
+        Ok(retained + future >= rule.required_days)
+    }
+
+    // A window can cover the date but have no legal decision if its
+    // notice would end after full repayment. Use the actual event owner.
+    pub(crate) fn put_notice_days(&self, event: &ResolvedEvent) -> Result<u32, CbPricingError> {
+        let invalid = || CbPricingError::InvalidRequest("invalid put owner".into());
+        let ClauseOwner::Put(i) = clause_owner(self, event)? else {
+            return Err(invalid());
+        };
+        self.spec
+            .spec
+            .holder_puts
+            .get(i)
+            .map(|p| p.notice_days)
+            .ok_or_else(invalid)
+    }
+
+    /// A fixed claim receives decision-day cash first and no later installments.
+    pub(crate) fn frozen_notice_price(&self, event: &ResolvedEvent, price: f64) -> f64 {
+        self.notice_price_at(event, price, event.date)
+    }
+
+    /// Preserve contractual clean accrual and apply the quote to the balance
+    /// remaining when the claim is fixed, including any deadline override.
+    pub(crate) fn notice_price_at(&self, event: &ResolvedEvent, price: f64, date: Date) -> f64 {
+        if self.state.principal_schedule.is_empty() {
+            return price;
+        }
+        let settlement = self.exercise_settlement_date(event);
+        let balance = principal_after(&self.state, date);
+        let at_exercise = principal_after(&self.state, settlement);
+        if balance == at_exercise || at_exercise == 0.0 {
+            price
+        } else {
+            (ql_ad::ScaledJetCoeff::from_f64(price) * balance / at_exercise).to_f64()
+        }
+    }
+
+    /// Principal exposed to recovery, excluding any final redemption premium.
+    pub(crate) fn redemption_principal(&self, event: &ResolvedEvent, time: f64) -> f64 {
+        debug_assert!(matches!(event.kind, EventKind::Redemption));
+        if self.partial_redemption_fraction(event).is_some() {
+            event.cash_amount
+        } else {
+            self.outstanding_principal_after_events_at(time)
+        }
+    }
+
+    /// Mandatory conversion follows any same-day principal payment. The
+    /// amortization itself is paid separately as common cash.
+    pub(crate) fn mandatory_value_and_delta(
+        &self,
+        date: Option<Date>,
+        base_ratio: f64,
+        spot: f64,
+        terms: Option<&MandatoryConversionTerms>,
+        dilution: Option<&DilutionTerms>,
+    ) -> (f64, ql_ad::ScaledJetCoeff) {
+        let balance = date.map_or(self.state.outstanding_principal, |d| {
+            principal_after(&self.state, d)
+        });
+        crate::contract::mandatory_settlement(balance, base_ratio, spot, terms, dilution)
+    }
+
+    pub(crate) fn mandatory_conversion_value(
+        &self,
+        date: Option<Date>,
+        base_ratio: f64,
+        spot: f64,
+        terms: Option<&MandatoryConversionTerms>,
+        dilution: Option<&DilutionTerms>,
+    ) -> f64 {
+        self.mandatory_value_and_delta(date, base_ratio, spot, terms, dilution)
+            .0
     }
 
     /// Sources may recur across dates and may share the final redemption's label.
@@ -166,7 +684,13 @@ impl ResolvedConvertibleBond {
         {
             return ConversionEligibility::OutsideWindow;
         }
-        conversion_eligibility_on(&self.spec.spec, &self.state, self.valuation_date, date)
+        conversion_eligibility_on(
+            &self.spec.spec,
+            &self.state,
+            &self.event_book,
+            self.valuation_date,
+            date,
+        )
     }
 
     /// Return the conversion price in force on a requested contract date.
@@ -222,13 +746,44 @@ impl ResolvedConvertibleBond {
     }
 
     pub fn event_state_key(&self, calendar: &ChinaExchangeCalendar) -> crate::state::EventStateKey {
-        self.state
-            .key(
-                self.valuation_date,
-                calendar.version.id.clone(),
-                self.spec.spec.venue.code(),
-            )
-            .with_conversion_context(&self.spec.spec)
+        let mut key = self.state.key(
+            self.valuation_date,
+            calendar.version.id.clone(),
+            self.spec.spec.venue.code(),
+        );
+        key.event_version = self.current_event_version();
+        key.with_conversion_context(&self.spec.spec)
+    }
+
+    pub(crate) fn current_event_version(&self) -> EventLedgerVersion {
+        use std::fmt::Write as _;
+
+        let mut version = self.event_book.current_version();
+        // A put event records the decision date. Its later cash date and
+        // timing terms live only in the resolved schedule.
+        for schedule in &self.exercise_schedules {
+            if schedule.notice_days != 0
+                || schedule.decision_date != schedule.announcement_date
+                || schedule.decision_date != schedule.exercise_date
+                || schedule.decision_date != schedule.settlement_date
+            {
+                let kind = match schedule.kind {
+                    ExerciseScheduleKind::IssuerCall => 'I',
+                    ExerciseScheduleKind::HolderPut => 'P',
+                };
+                let _ = write!(
+                    version.0,
+                    "|n{kind}:{}:{}:{}:{}:{}:{:?}",
+                    schedule.decision_date.days(),
+                    schedule.announcement_date.days(),
+                    schedule.exercise_date.days(),
+                    schedule.settlement_date.days(),
+                    schedule.notice_days,
+                    schedule.source_id
+                );
+            }
+        }
+        version
     }
 
     /// Effective continuous-default recovery rate in `[0, 1]`, unifying
@@ -343,6 +898,7 @@ fn principal_after(state: &ConvertibleState, date: Date) -> f64 {
 fn conversion_eligibility_on(
     spec: &ConvertibleBondSpec,
     state: &ConvertibleState,
+    book: &ResolvedEventBook,
     valuation_date: Date,
     date: Date,
 ) -> ConversionEligibility {
@@ -350,6 +906,13 @@ fn conversion_eligibility_on(
     if date < spec.conversion.window_start
         || date > spec.conversion.window_end
         || (date >= valuation_date && principal_after(state, date) == 0.0)
+        || (spec
+            .conversion
+            .mandatory_conversion_date
+            .is_some_and(|d| d < date)
+            && book.events.iter().take_while(|e| e.date < date).any(|e| {
+                e.date >= valuation_date && matches!(e.kind, EventKind::MandatoryConversion)
+            }))
     {
         return ConversionEligibility::OutsideWindow;
     }
@@ -461,7 +1024,9 @@ fn resolve_contract_inner(
     allow_legacy_past_spot_clamp: bool,
     record_audit: bool,
 ) -> Result<ResolvedConvertibleBond, CbPricingError> {
-    if valuation_date < spec.spec.issue_date || valuation_date > spec.spec.maturity_date {
+    let maturity_date =
+        calendar.adjust(spec.spec.maturity_date, BusinessDayConvention::Following)?;
+    if valuation_date < spec.spec.issue_date || valuation_date > maturity_date {
         return Err(CbContractError::InvalidChronology {
             field: "valuation date".into(),
         }
@@ -515,26 +1080,28 @@ fn resolve_contract_inner(
         let start_date = call.hard_protection_until.map_or(call.start_date, |date| {
             date.add_days(1).max(call.start_date)
         });
-        for date in window_business_dates(calendar, start_date, call.end_date)? {
+        let dates = window_business_dates(calendar, start_date, call.end_date)?;
+        // A triggered window quoted through maturity can only announce
+        // while enough later sessions remain to complete notice.
+        let decisions = if call.trigger.is_some() && call.end_date == spec.spec.maturity_date {
+            dates.len().saturating_sub(call.notice_days as usize)
+        } else {
+            dates.len()
+        };
+        for &date in &dates[..decisions] {
             if call_date_is_waived_or_in_cooldown(calendar, call, date)? {
                 continue;
             }
             let exercise_date = calendar.advance_business_days(date, call.notice_days)?;
             if exercise_date > spec.spec.maturity_date {
-                // Triggered public-offering call windows are commonly quoted
-                // through maturity even though the final notice dates cannot
-                // settle after the bond expires.  Keep those terminal
-                // announcements out of the event book; an untriggered call
-                // retains the strict chronology error used by legacy specs.
-                if call.trigger.is_some() && call.end_date == spec.spec.maturity_date {
-                    continue;
-                }
                 return Err(CbContractError::InvalidChronology {
                     field: "issuer call notice settlement".into(),
                 }
                 .into());
             }
-            let Some(exercise_price) = exercise_price_on(date, call.price, call.clean_price) else {
+            let Some(exercise_price) =
+                exercise_price_on(exercise_date, call.price, call.clean_price)
+            else {
                 continue;
             };
             let source_id = format!("issuer-call-{index}-{}", date.days());
@@ -571,7 +1138,8 @@ fn resolve_contract_inner(
                 }
                 .into());
             }
-            let Some(exercise_price) = exercise_price_on(date, put.price, put.clean_price) else {
+            let Some(exercise_price) = exercise_price_on(exercise_date, put.price, put.clean_price)
+            else {
                 continue;
             };
             let source_id = format!("holder-put-{index}-{}", date.days());
@@ -602,7 +1170,7 @@ fn resolve_contract_inner(
     for coupon in &mut coupons {
         if let Some(amount) = coupon.amount {
             let principal = principal_before(coupon.payment_date);
-            coupon.amount = Some(amount * principal / spec.spec.face_per_unit);
+            coupon.amount = Some(amount * (principal / spec.spec.face_per_unit));
         }
     }
     for (index, coupon) in coupons.iter().enumerate() {
@@ -617,8 +1185,6 @@ fn resolve_contract_inner(
             });
         }
     }
-    let maturity_date =
-        calendar.adjust(spec.spec.maturity_date, BusinessDayConvention::Following)?;
     // Same-day amortization pays separately. Only the residual receives the redemption quote.
     let redemption_cash = maturity_redemption_cash(
         &spec.spec,
@@ -758,13 +1324,7 @@ fn resolve_contract_inner(
             source_id: action.source_id().to_owned(),
         });
     }
-    events.sort_by(|left, right| {
-        left.date
-            .cmp(&right.date)
-            .then(left.phase.cmp(&right.phase))
-            .then(left.priority.cmp(&right.priority))
-            .then(left.source_id.cmp(&right.source_id))
-    });
+    ResolvedEvent::sort(&mut events);
     let mut prevailing_price = state.conversion_price;
     let mut prevailing_ratio = state.conversion_ratio;
     for event in events
@@ -804,7 +1364,7 @@ fn resolve_contract_inner(
             _ => {}
         }
     }
-    let event_book = ResolvedEventBook::new(events, ExerciseConflictPolicy::default())?;
+    let event_book = ResolvedEventBook::from_ordered(events, ExerciseConflictPolicy::default())?;
     state.event_version = event_book.version.clone();
     let event_dates = event_book.mandatory_times(valuation_date);
     let day_counter = DayCounter::Act365Fixed;
@@ -860,7 +1420,7 @@ fn resolve_contract_inner(
         .iter()
         .map(|date| {
             matches!(
-                conversion_eligibility_on(&spec.spec, &state, valuation_date, *date),
+                conversion_eligibility_on(&spec.spec, &state, &event_book, valuation_date, *date),
                 ConversionEligibility::Available
             )
         })
@@ -997,19 +1557,16 @@ fn call_date_is_waived_or_in_cooldown(
         let Some(trigger) = call.trigger.as_ref() else {
             continue;
         };
-        if trigger.required_days <= 1 || date < waiver.start_date || date <= waiver.end_date {
+        if trigger.required_days <= 1 || date <= waiver.end_date {
             continue;
         }
-        // The counter is reset on the waiver's final date.  It therefore
-        // needs `required_days` subsequent trading observations before a new
-        // call can be lowered into an exercise event.
+        // Today's session is eligible. Count prior sessions since the waiver
+        // without looking ahead past the calendar or narrowing required_days.
         let first_after = waiver.end_date.add_days(1);
-        let Ok(adjusted) = calendar.adjust(first_after, BusinessDayConvention::Following) else {
+        if first_after < calendar.version.valid_from {
             continue;
-        };
-        let resume = calendar
-            .advance_business_days(adjusted, (trigger.required_days.saturating_sub(1)) as u32)?;
-        if date < resume {
+        }
+        if calendar.business_days_between(first_after, date)? < trigger.required_days - 1 {
             return Ok(true);
         }
     }
@@ -1037,7 +1594,13 @@ pub(crate) fn maturity_redemption_cash(
     } else {
         0.0
     };
-    (principal * spec.maturity_redemption_pct / 100.0 - included_coupon).max(0.0)
+    let gross = principal * spec.maturity_redemption_pct;
+    let redemption = if gross.is_finite() {
+        gross / 100.0
+    } else {
+        principal * (spec.maturity_redemption_pct / 100.0)
+    };
+    (redemption - included_coupon).max(0.0)
 }
 
 fn future_principal_schedule(
@@ -1092,6 +1655,27 @@ pub(crate) fn adjusted_equity_terms(
     (corporate_action_spot(spot, action), adjusted_ratio)
 }
 
+// (S + k A - D)/(1 + n + k), shared by the ex-rights spot and strike.
+pub(crate) fn ex_rights_level<T: Real>(
+    spot: T,
+    bonus: f64,
+    issued: f64,
+    price: f64,
+    dividend: f64,
+) -> T {
+    let denominator = 1.0 + bonus + issued;
+    let numerator = spot + issued * price - dividend;
+    if numerator.val().is_finite() && denominator.is_finite() {
+        return numerator / denominator;
+    }
+    let wide = ql_ad::ScaledJetCoeff::from_f64;
+    let units = wide(1.0) + wide(bonus) + wide(issued);
+    T::sum_products(&[
+        (wide(1.0) / units, [spot]),
+        ((wide(issued) * price - wide(dividend)) / units, [T::one()]),
+    ])
+}
+
 pub(crate) fn corporate_action_spot<T: Real>(spot: T, action: &CorporateAction) -> T {
     match action {
         CorporateAction::Dividend {
@@ -1104,23 +1688,24 @@ pub(crate) fn corporate_action_spot<T: Real>(spot: T, action: &CorporateAction) 
             new_share_price,
             ..
         } if *bonus_share_rate >= 0.0 && *new_share_rate >= 0.0 => {
-            T::zero().max_val(spot + new_share_price * new_share_rate - *cash_dividend_per_share)
-                / (1.0 + bonus_share_rate + new_share_rate)
+            T::zero().max_val(ex_rights_level(
+                spot,
+                *bonus_share_rate,
+                *new_share_rate,
+                *new_share_price,
+                *cash_dividend_per_share,
+            ))
         }
         CorporateAction::RightsIssue {
-            subscription_price,
-            rights_ratio,
+            subscription_price: price,
+            rights_ratio: issued,
             ..
-        } if *rights_ratio >= 0.0 => {
-            (spot + rights_ratio * subscription_price) / (1.0 + rights_ratio)
         }
-        CorporateAction::AdditionalIssue {
-            issue_price,
-            additional_ratio,
+        | CorporateAction::AdditionalIssue {
+            issue_price: price,
+            additional_ratio: issued,
             ..
-        } if *additional_ratio >= 0.0 => {
-            (spot + additional_ratio * issue_price) / (1.0 + additional_ratio)
-        }
+        } if *issued >= 0.0 => ex_rights_level(spot, 0.0, *issued, *price, 0.0),
         CorporateAction::BonusOrSplit { factor, .. }
         | CorporateAction::CapitalReduction { factor, .. }
             if *factor > 0.0 =>
@@ -1156,28 +1741,7 @@ pub fn try_conversion_terms_at(
     date: Option<Date>,
     inclusive: bool,
 ) -> Result<(f64, f64), CbResolveError> {
-    if let Some(date) = date {
-        for event in &contract.event_book.events {
-            if event.date <= contract.valuation_date
-                || event.date > date
-                || (!inclusive && event.date == date)
-            {
-                continue;
-            }
-            if let Some(action) = resolved_action(event) {
-                let mut price = contract.state.conversion_price;
-                let mut ratio = contract.state.conversion_ratio;
-                crate::state::try_apply_corporate_action_to_terms(
-                    &contract.spec,
-                    &mut price,
-                    &mut ratio,
-                    &action,
-                    None,
-                )?;
-            }
-        }
-    }
-    Ok(conversion_terms_at(contract, date, inclusive))
+    project_conversion_terms(contract, date, inclusive, true)
 }
 
 pub(crate) fn conversion_terms_at(
@@ -1185,11 +1749,21 @@ pub(crate) fn conversion_terms_at(
     date: Option<ql_time::Date>,
     inclusive: bool,
 ) -> (f64, f64) {
+    project_conversion_terms(contract, date, inclusive, false)
+        .expect("legacy conversion projection is infallible")
+}
+
+fn project_conversion_terms(
+    contract: &ResolvedConvertibleBond,
+    date: Option<Date>,
+    inclusive: bool,
+    checked: bool,
+) -> Result<(f64, f64), CbResolveError> {
     let Some(date) = date.filter(|_| !contract.state.has_no_principal()) else {
-        return (
+        return Ok((
             contract.state.conversion_price,
             contract.state.conversion_ratio,
-        );
+        ));
     };
     let mut conversion_price = contract.state.conversion_price;
     let face = contract.spec.spec.face_per_unit;
@@ -1204,6 +1778,16 @@ pub(crate) fn conversion_terms_at(
         let included = event.date > contract.valuation_date
             && (event.date < date || (inclusive && event.date == date));
         if !included {
+            continue;
+        }
+        if checked && let Some(action) = resolved_action(event) {
+            crate::state::try_apply_corporate_action_to_terms(
+                &contract.spec,
+                &mut conversion_price,
+                &mut ratio,
+                &action,
+                None,
+            )?;
             continue;
         }
         match &event.kind {
@@ -1239,7 +1823,11 @@ pub(crate) fn conversion_terms_at(
             _ => {}
         }
     }
-    (conversion_price, ratio * principal_fraction)
+    let terms = (conversion_price, ratio * principal_fraction);
+    if checked && (!terms.0.is_finite() || !terms.1.is_finite() || terms.0 <= 0. || terms.1 < 0.) {
+        return Err(crate::state::CbStateError::InvalidTerms { date }.into());
+    }
+    Ok(terms)
 }
 
 /// Preserve nominal quotient provenance; a separately quoted ratio remains a
@@ -1250,97 +1838,61 @@ pub(crate) fn conversion_entitlement(
     units: f64,
     strike: f64,
 ) -> Result<(f64, f64), CbPricingError> {
-    use crate::state::{decimal_ratio, rational_product_floor, whole_share_entitlement};
+    use crate::state::{decimal_ratio, fractional_entitlement, whole_share_entitlement};
     let error = || CbPricingError::ResourceLimit("exact conversion entitlement arithmetic".into());
     let spec = &c.spec.spec;
-    let nominal = spec.conversion.initial_ratio
-        == spec.face_per_unit / spec.conversion.initial_price
-        || (|| {
-            let (rn, rd) = decimal_ratio(spec.conversion.initial_ratio)?;
-            let (kn, kd) = decimal_ratio(spec.conversion.initial_price)?;
-            let (fn_, fd) = decimal_ratio(spec.face_per_unit)?;
-            Some(rn.checked_mul(kn)?.checked_mul(fd)? == fn_.checked_mul(rd)?.checked_mul(kd)?)
-        })()
-        .unwrap_or(false);
-    let mut ns = Vec::new();
-    let mut ds = Vec::new();
-    let mut factor = |x: f64, inverse: bool| -> Result<(), CbPricingError> {
-        let (n, d) = decimal_ratio(x).ok_or_else(error)?;
-        ns.push(if inverse { d } else { n });
-        ds.push(if inverse { n } else { d });
-        Ok(())
-    };
+    let nominal =
+        spec.conversion.initial_ratio == spec.face_per_unit / spec.conversion.initial_price;
     let history = c.principal_history();
-    factor(units, false)?;
-    factor(
-        if history.is_empty() {
-            c.state.outstanding_principal
+    let principal = if history.is_empty() {
+        c.state.outstanding_principal
+    } else {
+        spec.face_per_unit
+    };
+    // Replay contractual decimals before the single downward rounding.
+    let future = c
+        .event_book
+        .events
+        .iter()
+        .take_while(|e| e.date <= date)
+        .filter(|e| e.date > c.valuation_date && matches!(e.kind, EventKind::Redemption))
+        .filter_map(|e| c.partial_redemption_fraction(e));
+    let mut redemptions = history.into_iter().map(|(_, f)| f).chain(future).peekable();
+    let extra = c.elective_make_whole_ratio(date)?;
+    let (shares, cash) = if nominal && redemptions.peek().is_none() && extra == 0. {
+        whole_share_entitlement(units, principal, strike)
+    } else {
+        let mut ns = Vec::new();
+        let mut ds = Vec::new();
+        let mut factor = |x: f64, inverse: bool| -> Result<(), CbPricingError> {
+            let (n, d) = decimal_ratio(x).ok_or_else(error)?;
+            ns.push(if inverse { d } else { n });
+            ds.push(if inverse { n } else { d });
+            Ok(())
+        };
+        factor(units, false)?;
+        if nominal {
+            factor(principal, false)?;
         } else {
-            spec.face_per_unit
-        },
-        false,
-    )?;
-    factor(strike, true)?;
-    if !nominal {
-        factor(spec.conversion.initial_ratio, false)?;
-        factor(spec.conversion.initial_price, false)?;
-        factor(spec.face_per_unit, true)?;
-    }
-    for (_, fraction) in history {
-        let (n, d) = decimal_ratio(fraction).ok_or_else(error)?;
-        ns.push(d.checked_sub(n).ok_or_else(error)?);
-        ds.push(d);
-    }
-    // Partial redemption fractions are contractual decimals, not rounded
-    // products of the outstanding principal. Strike already includes all
-    // split/distribution/reset price projections in the selected term layer.
-    for e in &c.event_book.events {
-        if e.date <= c.valuation_date || e.date > date || !matches!(e.kind, EventKind::Redemption) {
-            continue;
+            factor(spec.conversion.initial_ratio, false)?;
+            factor(spec.conversion.initial_price, false)?;
+            if principal != spec.face_per_unit {
+                factor(principal, false)?;
+                factor(spec.face_per_unit, true)?;
+            }
         }
-        if let Some(fraction) = c.partial_redemption_fraction(e) {
-            let (n, d) = decimal_ratio(fraction).ok_or_else(error)?;
+        for f in redemptions {
+            let (n, d) = decimal_ratio(f).ok_or_else(error)?;
             ns.push(d.checked_sub(n).ok_or_else(error)?);
             ds.push(d);
         }
+        fractional_entitlement(&ns, &ds, strike, (extra > 0.).then_some((units, extra)))
     }
-    fn gcd(mut a: u128, mut b: u128) -> u128 {
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        a
-    }
-    for n in &mut ns {
-        for d in &mut ds {
-            let g = gcd(*n, *d);
-            if let (Some(qn), Some(qd)) = (n.checked_div(g), d.checked_div(g)) {
-                *n = qn;
-                *d = qd;
-            }
-        }
-    }
-    let n = ns
-        .iter()
-        .try_fold(1u128, |a, b| a.checked_mul(*b))
-        .ok_or_else(error)?;
-    let d = ds
-        .iter()
-        .try_fold(1u128, |a, b| a.checked_mul(*b))
-        .filter(|d| *d > 0)
-        .ok_or_else(error)?;
-    let whole = rational_product_floor(&ns, &ds).ok_or_else(error)?;
-    if whole >= 1u128 << 53 {
+    .ok_or_else(error)?;
+    if shares >= 1u64 << 53 {
         return Err(error());
     }
-    // Fast ordinary nominal path also shares the institutional entitlement helper.
-    if nominal
-        && ns.len() == 3
-        && let Some((shares, cash)) =
-            whole_share_entitlement(units, c.state.outstanding_principal, strike)
-    {
-        return Ok((shares as f64, cash));
-    }
-    Ok((whole as f64, (n % d) as f64 / d as f64 * strike))
+    Ok((shares as f64, cash))
 }
 
 pub(crate) fn is_common_due_cash(
@@ -1373,22 +1925,22 @@ pub(crate) fn final_redemption_cash(
         .sum()
 }
 
-pub(crate) fn terminal_cash(contract: &ResolvedConvertibleBond, date: Option<Date>) -> f64 {
+// Compare conversion against the residual redemption itself. Subtracting
+// a common coupon or amortization from total cash can break an exact tie.
+pub(crate) fn terminal_redemption(contract: &ResolvedConvertibleBond, date: Option<Date>) -> f64 {
     let Some(date) = date else {
         return contract.state.outstanding_principal;
     };
-    // A scheduled zero redemption means all principal was already paid.
-    contract
-        .events_on(date)
+    let events = contract.live_events_on(date);
+    if events
         .iter()
-        .filter(|e| matches!(e.kind, EventKind::Coupon | EventKind::Redemption))
-        .map(|e| e.cash_amount)
-        .reduce(|a, b| a + b)
-        .unwrap_or_else(|| {
-            contract.outstanding_principal_after_events_at(
-                (date - contract.valuation_date) as f64 / 365.0,
-            )
-        })
+        .any(|e| matches!(e.kind, EventKind::Coupon | EventKind::Redemption))
+    {
+        final_redemption_cash(contract, events)
+    } else {
+        contract
+            .outstanding_principal_after_events_at((date - contract.valuation_date) as f64 / 365.0)
+    }
 }
 
 pub(crate) fn default_cash_recovery_fraction(contract: &ResolvedConvertibleBond) -> f64 {
@@ -1433,55 +1985,6 @@ pub(crate) fn default_recovery_with_coupon(
         0.0
     };
     (recovery_cash + accrued_coupon).max(0.0)
-}
-
-pub(crate) fn exercise_priority(kind: &EventKind) -> Option<ExerciseConflictPriority> {
-    match kind {
-        EventKind::IssuerCall { .. } => Some(ExerciseConflictPriority::IssuerCall),
-        EventKind::HolderPut { .. } => Some(ExerciseConflictPriority::HolderPut),
-        EventKind::MandatoryConversion => Some(ExerciseConflictPriority::MandatoryConversion),
-        EventKind::Default => Some(ExerciseConflictPriority::Redemption),
-        _ => None,
-    }
-}
-
-pub(crate) fn exercise_winner(
-    contract: &ResolvedConvertibleBond,
-    date: ql_time::Date,
-    spot: f64,
-    current_conversion_price: f64,
-    mode: FutureTriggerMode,
-) -> Option<ExerciseConflictPriority> {
-    let events = contract.events_on(date);
-    contract
-        .event_book
-        .conflict_policy
-        .priority
-        .iter()
-        .find(|priority| {
-            events.iter().any(|event| {
-                if exercise_priority(&event.kind).as_ref() != Some(priority) {
-                    return false;
-                }
-                match &event.kind {
-                    EventKind::IssuerCall { trigger, .. }
-                    | EventKind::HolderPut { trigger, .. } => {
-                        mode == FutureTriggerMode::ExactDiscreteState
-                            || trigger_is_active(
-                                trigger.as_ref(),
-                                event,
-                                contract,
-                                spot,
-                                current_conversion_price,
-                                mode,
-                            )
-                            .unwrap_or(false)
-                    }
-                    _ => true,
-                }
-            })
-        })
-        .copied()
 }
 
 pub(crate) fn trigger_is_active(
@@ -1551,17 +2054,11 @@ pub(crate) fn clause_owner(
     owner.ok_or_else(|| CbPricingError::InvalidRequest("missing stable clause owner".into()))
 }
 
-pub(crate) fn clause_counter_slot(
+fn trigger_index(
     contract: &ResolvedConvertibleBond,
     owner: ClauseOwner,
 ) -> Result<usize, CbPricingError> {
     let s = &contract.spec.spec;
-    let calls = s
-        .issuer_calls
-        .iter()
-        .filter(|x| x.trigger.is_some())
-        .count();
-    let resets = s.resets.iter().filter(|x| x.trigger.is_some()).count();
     let slot = match owner {
         ClauseOwner::Call(i) if s.issuer_calls.get(i).is_some_and(|x| x.trigger.is_some()) => Some(
             s.issuer_calls[..i]
@@ -1570,19 +2067,39 @@ pub(crate) fn clause_counter_slot(
                 .count(),
         ),
         ClauseOwner::Reset(i) if s.resets.get(i).is_some_and(|x| x.trigger.is_some()) => {
-            Some(calls + s.resets[..i].iter().filter(|x| x.trigger.is_some()).count())
+            Some(s.resets[..i].iter().filter(|x| x.trigger.is_some()).count())
         }
         ClauseOwner::Put(i) if s.holder_puts.get(i).is_some_and(|x| x.trigger.is_some()) => Some(
-            calls
-                + resets
-                + s.holder_puts[..i]
-                    .iter()
-                    .filter(|x| x.trigger.is_some())
-                    .count(),
+            s.holder_puts[..i]
+                .iter()
+                .filter(|x| x.trigger.is_some())
+                .count(),
         ),
         _ => None,
     };
     slot.ok_or_else(|| CbPricingError::InvalidRequest("invalid triggered clause owner".into()))
+}
+
+pub(crate) fn clause_counter_slot(
+    contract: &ResolvedConvertibleBond,
+    owner: ClauseOwner,
+) -> Result<usize, CbPricingError> {
+    let index = trigger_index(contract, owner)?;
+    if matches!(owner, ClauseOwner::Call(_)) {
+        return Ok(index);
+    }
+    let spec = &contract.spec.spec;
+    let calls = spec
+        .issuer_calls
+        .iter()
+        .filter(|x| x.trigger.is_some())
+        .count();
+    let resets = if matches!(owner, ClauseOwner::Put(_)) {
+        spec.resets.iter().filter(|x| x.trigger.is_some()).count()
+    } else {
+        0
+    };
+    Ok(calls + resets + index)
 }
 
 /// Stable coordinate order used by rolling calibration: triggered calls first,
@@ -1713,29 +2230,32 @@ pub(crate) fn trigger_observation_progress(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn trigger_event_probability_for_event(
+pub(crate) fn trigger_event_probability_for_event<T: Real>(
     trigger: Option<&crate::contract::TriggerRule>,
     event: &ResolvedEvent,
     contract: &ResolvedConvertibleBond,
-    date: ql_time::Date,
-    spot: f64,
+    date: Date,
+    spot: T,
     current_conversion_price: f64,
-    carry_rate: f64,
-    sigma: f64,
+    carry_rate: T,
+    sigma: T,
     mode: FutureTriggerMode,
     max_trigger_states: usize,
-) -> Result<f64, CbPricingError> {
-    let Some(rule) = trigger else { return Ok(1.0) };
+) -> Result<T, CbPricingError> {
+    let Some(rule) = trigger else {
+        return Ok(T::one());
+    };
+    let flag = |active| if active { T::one() } else { T::zero() };
     if mode != FutureTriggerMode::ExactDiscreteState {
         return trigger_is_active(
             trigger,
             event,
             contract,
-            spot,
+            spot.val(),
             current_conversion_price,
             mode,
         )
-        .map(f64::from);
+        .map(flag);
     }
     let owner = clause_owner(contract, event)?;
     let counter = owning_counter(contract, clause_counter_slot(contract, owner)?)?;
@@ -1748,46 +2268,43 @@ pub(crate) fn trigger_event_probability_for_event(
         space.seed_state(counter)
     };
     if elapsed == 0 {
-        return Ok(f64::from(space.active(state)));
+        return Ok(flag(space.active(state)));
     }
-    let daily_prob = if sigma <= 1e-12 {
-        f64::from(rule.qualifies(spot, current_conversion_price))
-    } else {
-        to_rolling_window_trigger(rule)
-            .step_qualifying_probability(
-                spot,
-                current_conversion_price,
-                sigma,
-                carry_rate,
-                0.0,
-                1.0 / 252.0,
-            )
-            .clamp(0.0, 1.0)
-    };
-    let kept_mask = if elapsed >= rule.window_days {
-        0usize
-    } else {
-        (state << elapsed) & (space.state_count - 1)
-    };
-    let kept_ones = kept_mask.count_ones() as usize;
-    let mut dp = vec![0.0_f64; elapsed + 1];
-    dp[0] = 1.0;
+    let kept = ((state << elapsed) & (space.state_count - 1)).count_ones() as usize;
+    let needed = rule.required_days.saturating_sub(kept);
+    if needed > elapsed {
+        return Ok(T::zero());
+    }
+    if needed == 0 {
+        return Ok(T::one());
+    }
+    // A deterministic observed close follows the legal strict/inclusive tie.
+    // Every positive diffusion uses the continuous daily hit law.
+    if sigma.val() <= 0.0 {
+        return Ok(flag(rule.qualifies(spot.val(), current_conversion_price)));
+    }
+    let probability = to_rolling_window_trigger(rule).step_qualifying_probability(
+        spot,
+        T::from_f64(current_conversion_price),
+        sigma,
+        carry_rate,
+        T::zero(),
+        1.0 / 252.0,
+    );
+    // The checked bit-mask space bounds elapsed, including in the AD kernel.
+    let mut dp = [T::zero(); TriggerStateSpace::MAX_WINDOW_DAYS + 1];
+    dp[0] = T::one();
     for step in 0..elapsed {
         for k in (0..=step).rev() {
             let mass = dp[k];
-            dp[k + 1] += mass * daily_prob;
-            dp[k] = mass * (1.0 - daily_prob);
+            dp[k + 1] += mass * probability;
+            dp[k] = mass * (T::one() - probability);
         }
     }
-    let min_new_ones = rule.required_days.saturating_sub(kept_ones);
-    Ok(if min_new_ones > elapsed {
-        0.0
-    } else {
-        dp[min_new_ones..=elapsed]
-            .iter()
-            .sum::<f64>()
-            .clamp(0.0, 1.0)
-    })
+    let active = dp[needed..=elapsed]
+        .iter()
+        .fold(T::zero(), |sum, &p| sum + p);
+    Ok(if active.val() > 1.0 { T::one() } else { active })
 }
 
 /// Apply dilution only at payoff boundaries; contractual prices and trigger
@@ -1795,33 +2312,248 @@ pub(crate) fn trigger_event_probability_for_event(
 #[inline]
 pub(crate) fn diluted_conversion_ratio(ratio: f64, dilution: Option<&DilutionTerms>) -> f64 {
     match dilution {
-        Some(terms) => ratio * terms.effective_ratio_multiplier(ratio),
+        Some(terms) => terms.retained(ratio, ratio),
         None => ratio,
     }
 }
 
-// A notice option premium is not immediate equity settlement. Preserve the
-// continuation cash component unless the issuer actually exercises the cap.
-pub(crate) fn call_cash_component<T: ql_ad::Real>(
-    value: T,
-    bond: T,
-    available: bool,
-    conversion: T,
-    call_price: f64,
-    notice_days: u32,
-    ceiling: T,
-) -> T {
-    if value.val() < ceiling.val() {
-        bond
-    } else if available
-        && conversion.val() > call_price
-        && conversion.val() >= ceiling.val() - 1e-12
-    {
-        T::zero()
-    } else if notice_days == 0 {
-        ceiling
-    } else {
-        bond.min_val(ceiling)
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExerciseNotice {
+    pub days: u32,
+    conversion: u32,
+    extra: f64,
+    exchange_cash: f64,
+    live_recovery: Option<f64>,
+}
+
+/// A resolved right with the index of its same-kind trigger history.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScheduledExercise {
+    pub price: f64,
+    pub notice: ExerciseNotice,
+    pub trigger: Option<usize>,
+}
+
+/// Market state and the voluntary conversion package at an exercise close.
+/// The ratio already includes dilution. An absent ratio means no conversion.
+#[derive(Clone, Copy)]
+pub(crate) struct ExerciseNode<T> {
+    pub spot: T,
+    pub rate: T,
+    pub borrow: T,
+    pub hazard: T,
+    pub sigma: T,
+    pub ratio: Option<f64>,
+    /// Shares before any award or dilution at the later exchange.
+    pub base_ratio: f64,
+    pub dilution: Option<DilutionTerms>,
+    pub accrued: f64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CallSettlement<T> {
+    pub ceiling: T,
+    pub action: StoppingAction,
+    cash: Option<T>,
+}
+
+impl<T: Real> CallSettlement<T> {
+    /// Cash-bearing exchanges split the two possible payments at the
+    /// election. Plain notices retain the existing capped-debt convention.
+    pub fn cash_component(self, value: T, bond: T) -> T {
+        if value.val() < self.ceiling.val() {
+            bond
+        } else {
+            self.cash.unwrap_or_else(|| bond.min_val(self.ceiling))
+        }
+    }
+}
+
+pub(crate) struct ExerciseResult<T> {
+    pub value: T,
+    pub debt: T,
+    pub stop: Option<(StoppingAction, f64)>,
+    pub residual: f64,
+}
+
+impl<T: Real> ExerciseNode<T> {
+    // At the last election the holder can exchange the residual cash claim.
+    // The two clocks can differ when conversion closes before payment.
+    fn notice_value(self, price: f64, notice: ExerciseNotice, pv: T) -> (T, Option<T>) {
+        let shares =
+            diluted_conversion_ratio(self.base_ratio + notice.extra, self.dilution.as_ref());
+        if notice.conversion == 0 || shares <= 0. {
+            return (pv, None);
+        }
+        let t = T::from_f64(f64::from(notice.conversion) / 252.);
+        let sigma = self.sigma.max_val(T::zero());
+        if notice.exchange_cash == 0. {
+            let strike = effective_put_floor_with_notice(
+                price,
+                notice.days - notice.conversion,
+                self.rate,
+                self.hazard,
+            );
+            let option = ql_vol::black_scholes_price(
+                self.spot,
+                strike / shares,
+                sigma,
+                t,
+                self.rate,
+                self.borrow,
+                true,
+            );
+            return (pv + option * shares, None);
+        }
+        // Value the two defaultable cash alternatives in the same units.
+        // On election only the excess of redemption over interest is lost.
+        let accrued = effective_put_floor_with_notice(
+            notice.exchange_cash,
+            notice.conversion,
+            self.rate,
+            self.hazard,
+        );
+        let stock = self.spot * shares * (-self.borrow * t).exp();
+        let strike = pv - accrued;
+        if strike.val() <= 0. {
+            return (accrued + stock, Some(accrued));
+        }
+        let option = ql_vol::black76_undiscounted(stock, strike, sigma, t, true);
+        let residual = ql_vol::black76_digital_with_difference(
+            stock,
+            strike,
+            stock - strike,
+            sigma * t.sqrt(),
+            strike,
+            false,
+        );
+        (pv + option, Some(accrued + residual))
+    }
+
+    pub fn call(self, call_price: f64, notice: ExerciseNotice) -> CallSettlement<T> {
+        let call_price = if self.ratio.is_some() {
+            notice.live_recovery.unwrap_or(call_price)
+        } else {
+            call_price
+        };
+        let price = T::from_f64(call_price);
+        let ratio = self.ratio.filter(|&r| r > 0. && self.spot.val() > 0.);
+        let parity = ratio.map(|r| self.spot * r + self.accrued);
+        let immediate = notice.days == 0;
+        let (ceiling, deferred_cash) = if immediate {
+            (parity.map_or(price, |value| price.max_val(value)), None)
+        } else if call_price <= 0. && notice.extra == 0. && notice.exchange_cash == 0. {
+            (price, None)
+        } else {
+            let pv =
+                effective_put_floor_with_notice(call_price, notice.days, self.rate, self.hazard);
+            if let Some(value) = parity {
+                let (later, cash) = self.notice_value(call_price, notice, pv);
+                if cash.is_some() && value.val() > later.val() {
+                    (value, Some(T::from_f64(self.accrued)))
+                } else {
+                    (later.max_val(value), cash)
+                }
+            } else {
+                (pv, None)
+            }
+        };
+        let converts =
+            parity.is_some_and(|p| p.val() > call_price && p.val() >= ceiling.val() - 1e-12);
+        CallSettlement {
+            ceiling,
+            action: if immediate && converts {
+                StoppingAction::Conversion
+            } else {
+                StoppingAction::IssuerCall
+            },
+            cash: if deferred_cash.is_some() {
+                deferred_cash
+            } else if converts {
+                Some(T::from_f64(self.accrued))
+            } else {
+                immediate.then_some(ceiling)
+            },
+        }
+    }
+
+    // The trigger probability weights the exercise branch and its bound.
+    // A later senior right may override this branch.
+    pub fn exercise(
+        self,
+        contract: &ResolvedConvertibleBond,
+        event: &ResolvedEvent,
+        conversion_price: f64,
+        (mode, max_states): (FutureTriggerMode, usize),
+        (value, bond): (T, T),
+        maximum: impl FnOnce(T, T) -> T,
+    ) -> Result<ExerciseResult<T>, CbPricingError> {
+        let unchanged = ExerciseResult {
+            value,
+            debt: bond,
+            stop: None,
+            residual: 0.,
+        };
+        let (price, trigger, is_call) = match &event.kind {
+            EventKind::IssuerCall { price, trigger, .. } => (*price, trigger, true),
+            EventKind::HolderPut { price, trigger, .. } => (*price, trigger, false),
+            _ => return Ok(unchanged),
+        };
+        let p = trigger_event_probability_for_event(
+            trigger.as_ref(),
+            event,
+            contract,
+            event.date,
+            self.spot,
+            conversion_price,
+            self.rate - self.borrow,
+            self.sigma,
+            mode,
+            max_states,
+        )?;
+        if p.val() == 0. && !p.has_nonzero_derivative_lanes() {
+            return Ok(unchanged);
+        }
+        let (price, notice) = contract.fixed_notice(event, price, self.ratio.is_some())?;
+        let (limit, exercised, cash, stop) = if is_call {
+            let call = self.call(price, notice);
+            (
+                call.ceiling,
+                -maximum(-value, -call.ceiling),
+                call.cash_component(value, bond),
+                (value.val() > call.ceiling.val()).then_some(call.action),
+            )
+        } else {
+            let floor = effective_put_floor_with_notice(price, notice.days, self.rate, self.hazard);
+            (
+                floor,
+                maximum(value, floor),
+                put_cash_component(value, bond, floor),
+                (value.val() < floor.val()).then_some(StoppingAction::HolderPut),
+            )
+        };
+        let (projected, debt, bound) =
+            if mode == FutureTriggerMode::ExactDiscreteState && trigger.is_some() {
+                let remainder = T::one() - p;
+                (
+                    p * exercised + remainder * value,
+                    p * cash + remainder * bond,
+                    p.val() * limit.val() + remainder.val() * value.val(),
+                )
+            } else {
+                (exercised, cash, limit.val())
+            };
+        let violation = if is_call {
+            projected.val() - bound
+        } else {
+            bound - projected.val()
+        };
+        Ok(ExerciseResult {
+            value: projected,
+            debt,
+            stop: stop.map(|action| (action, p.val())),
+            residual: violation.max(0.),
+        })
     }
 }
 
@@ -1831,47 +2563,6 @@ pub(crate) fn put_cash_component<T: ql_ad::Real>(value: T, bond: T, floor: T) ->
     } else {
         bond
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn effective_call_ceiling_with_notice<T: Real>(
-    call_price: f64,
-    notice_days: u32,
-    conversion_available: bool,
-    conversion_ratio: f64,
-    spot: T,
-    rf: T,
-    borrow: T,
-    hazard: T,
-    sigma: T,
-) -> T {
-    let price = T::from_f64(call_price);
-    let available = conversion_available && conversion_ratio > 0.0 && spot.val() > 0.0;
-    if notice_days == 0 {
-        return if available {
-            price.max_val(spot * conversion_ratio)
-        } else {
-            price
-        };
-    }
-    if call_price <= 0.0 {
-        return price;
-    }
-    let tau = f64::from(notice_days) / 252.0;
-    let pv_call = effective_put_floor_with_notice(call_price, notice_days, rf, hazard);
-    if !available {
-        return pv_call;
-    }
-    let notice_call_option = ql_vol::black_scholes_price(
-        spot,
-        T::from_f64(call_price / conversion_ratio),
-        sigma.max_val(T::zero()),
-        T::from_f64(tau),
-        rf,
-        borrow,
-        true,
-    ) * conversion_ratio;
-    (pv_call + notice_call_option).max_val(spot * conversion_ratio)
 }
 
 pub(crate) fn effective_put_floor_with_notice<T: Real>(
@@ -1886,16 +2577,6 @@ pub(crate) fn effective_put_floor_with_notice<T: Real>(
         let tau = f64::from(notice_days) / 252.0;
         (-(rf + hazard.max_val(T::zero())) * tau).exp() * put_price
     }
-}
-
-pub(crate) fn put_notice_days_on(contract: &ResolvedConvertibleBond, date: ql_time::Date) -> u32 {
-    contract
-        .spec
-        .spec
-        .holder_puts
-        .iter()
-        .find(|put| date >= put.start_date && date <= put.end_date)
-        .map_or(0, |put| put.notice_days)
 }
 
 pub(crate) fn recovery_conservation_error(contract: &ResolvedConvertibleBond) -> f64 {
@@ -2034,6 +2715,9 @@ pub(crate) fn passive_event_key(
         )
 }
 
+/// Stock jumps only. A market total replaces plain dividend cash but can
+/// never remove cash embedded in an equity distribution. Conversion terms
+/// continue to use the contractual events and their original cash amounts.
 pub(crate) fn passive_actions_on(
     contract: &ResolvedConvertibleBond,
     market: &crate::market::ConvertibleMarketSnapshot,
@@ -2044,13 +2728,27 @@ pub(crate) fn passive_actions_on(
         .iter()
         .filter_map(passive_action)
         .collect();
-    if market.dividends.iter().any(|d| d.date == date) {
-        let total: f64 = market
-            .dividends
-            .iter()
-            .filter(|d| d.date == date)
-            .map(|d| d.amount)
-            .sum();
+    reconcile_passive_actions(contract, market, date, &mut actions);
+    actions
+}
+
+/// Return whether the quoted total covers the embedded distribution.
+/// Pending delivery rejects a shortfall even though ordinary ex-date
+/// pricing retains the full contractual distribution in that case.
+pub(crate) fn reconcile_passive_actions(
+    contract: &ResolvedConvertibleBond,
+    market: &crate::market::ConvertibleMarketSnapshot,
+    date: Date,
+    actions: &mut Vec<CorporateAction>,
+) -> bool {
+    let mut covers_embedded = true;
+    let mut quotes = market
+        .dividends
+        .iter()
+        .filter(|d| d.date == date)
+        .peekable();
+    if quotes.peek().is_some() {
+        let total: f64 = quotes.map(|d| d.amount).sum();
         let embedded: f64 = actions
             .iter()
             .filter_map(|a| match a {
@@ -2069,10 +2767,11 @@ pub(crate) fn passive_actions_on(
                 amount_per_share: total - embedded,
             });
         }
-        actions.sort_by(|a, b| {
-            (passive_event_key(contract, date, a), a.source_id())
-                .cmp(&(passive_event_key(contract, date, b), b.source_id()))
-        });
+        covers_embedded = total >= embedded;
     }
-    actions
+    actions.sort_by(|a, b| {
+        (passive_event_key(contract, date, a), a.source_id())
+            .cmp(&(passive_event_key(contract, date, b), b.source_id()))
+    });
+    covers_embedded
 }

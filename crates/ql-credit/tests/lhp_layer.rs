@@ -1,4 +1,4 @@
-use ql_ad::Dual2;
+use ql_ad::{Dual2, Jet1, Real};
 use ql_credit::{
     TrancheError, gaussian_lhp_expected_tranche_loss as legacy,
     gaussian_lhp_expected_tranche_loss_fraction as fraction,
@@ -65,6 +65,71 @@ fn layers_partition_the_mean_and_scale_with_pool_severity() {
             relative(sum, p * 0.75, 3e-13);
         }
     }
+}
+
+#[test]
+fn nested_equity_and_senior_risk_match_the_gaussian_quadrant_law() {
+    type J = Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    // At very small rho, sqrt(1 - rho) rounds to one.
+    for r in [1e-120_f64, 1e-32, 1e-5, 0.2, 0.75, 0.99] {
+        let rho = J::variable(Dual2::variable(r, 0));
+        let equity = layer(c(0.5), c(0.4), rho, c(0.), c(0.3)).unwrap();
+        let senior = layer(c(0.5), c(0.4), rho, c(0.3), c(1.)).unwrap();
+        // E[min(L,0.3)] = 0.6 (1/4 + asin(sqrt(1-rho)) / (2π)).
+        let v = r * (1. - r);
+        let first = -0.6 / (4. * std::f64::consts::PI * v.sqrt());
+        let second = -first * (1. - 2. * r) / (2. * v);
+        let third = first * (1. + 0.75 * (1. - 2. * r).powi(2) / v) / v;
+        for value in [equity, -senior] {
+            relative(value.dv.val, first, 1e-12);
+            relative(value.dv.d1[0], second, 1e-12);
+            relative(value.dv.d2[0][0], third, 1e-11);
+        }
+    }
+}
+
+#[test]
+fn adjacent_strikes_retain_the_risk_of_the_limiting_tail_probability() {
+    type J = Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let p = J::variable(Dual2::variable(0.1, 0));
+    let a = 0.03_f64;
+    let value = share(p, c(0.4), c(0.15), c(a), c(a.next_up())).unwrap();
+    let b = ql_math::inv_norm_cdf(a / 0.6);
+    let tail = ((ql_math::inv_norm_cdf(p) - 0.85_f64.sqrt() * b) / 0.15_f64.sqrt()).norm_cdf();
+    relative(value.dv.val, tail.dv.val, 1e-12);
+    relative(value.dv.d1[0], tail.dv.d1[0], 1e-11);
+    relative(value.dv.d2[0][0], tail.dv.d2[0][0], 1e-10);
+
+    // At PD = rho = 1/2, L is uniform on [0, LGD].
+    let recovery = J::variable(Dual2::variable(0.4, 0));
+    let flat = share(c(0.5), recovery, c(0.5), c(a), c(a.next_up())).unwrap();
+    relative(flat.dv.d2[0][0], -6. * a / 0.6_f64.powi(4), 1e-11);
+}
+
+#[test]
+fn one_payment_base_correlation_inverts_the_quadrant_quote() {
+    use ql_credit::{BaseCorrelationTrancheQuote, try_bootstrap_base_correlation_curve};
+    use std::f64::consts::{LN_2, PI};
+    type J = Jet1<Dual2<1>>;
+    let c = J::from_f64;
+    let upfront = J::variable(Dual2::variable(0.8, 0));
+    let quote = BaseCorrelationTrancheQuote {
+        attachment: 0.,
+        detachment: 0.3,
+        running_spread: c(0.),
+        upfront,
+    };
+    let fit =
+        try_bootstrap_base_correlation_curve(&[quote], c(LN_2), c(0.4), c(0.), &[1.]).unwrap();
+    let rho = fit.base_correlations[0];
+    // With no premium and no discounting, upfront = 1/2 + asin(sqrt(1-rho))/π.
+    let theta = 0.3 * PI;
+    relative(rho.v.val, theta.cos().powi(2), 1e-12);
+    relative(rho.dv.val, -PI * (2. * theta).sin(), 1e-11);
+    relative(rho.dv.d1[0], -2. * PI.powi(2) * (2. * theta).cos(), 1e-10);
+    relative(rho.dv.d2[0][0], 4. * PI.powi(3) * (2. * theta).sin(), 1e-9);
 }
 
 #[test]
@@ -235,5 +300,80 @@ fn independent_base_correlation_quotes_reprice() {
         .zip([0.13, 0.27, 0.54, 0.956])
     {
         assert!((rho - expected).abs() < 2e-9);
+    }
+}
+
+#[test]
+fn zero_correlation_fraction_does_not_round_through_the_pool_loss() {
+    type J = Dual2<1>;
+    let c = J::from_value;
+    for width in [f64::from_bits(1), f64::from_bits(3), 1e-300, 0.1] {
+        let v = share(c(width), J::variable(0.5, 0), c(0.), c(0.), c(width)).unwrap();
+        relative(v.val, 0.5, 1e-14);
+        relative(v.d1[0], -1., 1e-14);
+        assert_eq!(v.d2[0][0], 0.);
+    }
+    let tiny = f64::from_bits(1);
+    let v = share(
+        c(3. * tiny),
+        J::variable(0.5, 0),
+        c(0.),
+        c(tiny),
+        c(3. * tiny),
+    )
+    .unwrap();
+    assert_eq!((v.val, v.d1[0]), (0.25, -1.5));
+    let p = J {
+        val: tiny,
+        d1: [1e200],
+        d2: [[0.]],
+    };
+    let v = share(p, c(0.5), c(0.), c(0.), c(0.25)).unwrap();
+    assert_eq!((v.val, v.d1[0]), (2. * tiny, 2e200));
+}
+
+#[test]
+fn failed_lhp_risk_rewinds_the_tape() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    let _guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(0.));
+    let c = TapeVar::from_f64;
+    TapeScope::set_mark();
+    let state = || TapeScope::with_active(|t| (t.len(), t.mark()));
+    let before = state();
+    assert!(matches!(
+        layer(c(0.02), c(0.4), c(0.2), x, c(0.1)),
+        Err(TrancheError::UndefinedRisk)
+    ));
+    assert_eq!(state(), before);
+    assert!(matches!(
+        share(c(0.02), c(0.4), c(0.2), x, c(0.1)),
+        Err(TrancheError::UndefinedRisk)
+    ));
+    assert_eq!(state(), before);
+    assert_eq!(share(c(0.02), c(0.4), c(0.2), x, x).unwrap().val, 0.);
+    assert_eq!(state(), before);
+    // Neither a shared strike nor a rejected quote needs an active LGD.
+    assert_eq!(share(c(0.02), x, c(0.2), x, x).unwrap().val, 0.);
+    assert_eq!(state(), before);
+    let bad = ql_credit::vasicek_lhp_closed_form_base_tranche_loss(c(-0.02), x, c(0.03), c(0.2));
+    assert!(bad.val.is_nan());
+    assert_eq!(state(), before);
+    let v = layer(x + 0.02, c(0.4), c(0.), c(0.), c(1.)).unwrap();
+    assert_eq!(TapeScope::gradient_from(v).gradient(x), 0.6);
+}
+
+#[test]
+fn positive_share_on_first_two_subnormal_loss_units() {
+    // Independent high-precision integration of P(loss > strike) over [p,2p].
+    let p = f64::from_bits(1);
+    for (rho, expected) in [
+        (0.1, 1.7849290277513188e-10),
+        (0.5, 1.5795262013095026e-57),
+        (0.75, 1.233647736475153e-109),
+        (0.99, 1.3939367283049902e-265),
+    ] {
+        relative(share(p, 0., rho, p, 2. * p).unwrap(), expected, 3e-12);
+        assert_eq!(layer(p, 0., rho, p, 2. * p).unwrap(), 0.);
     }
 }

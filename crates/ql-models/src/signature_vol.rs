@@ -12,11 +12,11 @@
 //! control-variate renormalization, and joint SPX+VIX calibration lifts exact 1st- and
 //! 2nd-order `<T: Real>` IFT sensitivities through damped Levenberg–Marquardt.
 
-use crate::short_rate::decay_integral_ratio;
+use crate::{cross_asset_model::apply_log_growth, short_rate::decay_integral_ratio};
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Real, TapeScope};
+use ql_ad::{Dual, Real, ScaledJetCoeff, TapeScope, sum_products};
 use ql_math::{GaussianQuadratureRule, PhiloxRng, expm_real, levenberg_marquardt};
-use std::sync::OnceLock;
+use std::{borrow::Cow, sync::OnceLock};
 use thiserror::Error;
 
 /// Maximum truncation level $N$ for full 2D time-augmented `(t, X_t)` signature models.
@@ -95,9 +95,14 @@ fn check_rho<T: Real>(rho: T) -> SigResult<T> {
 
 /// Total number of words of length `<= level` over the binary alphabet `{1, 2}`:
 /// $D(N) = 2^{N + 1} - 1$ (`1, 3, 7, 15, 31, 63, 127` for `level = 0..=6`).
+/// Saturates at `usize::MAX` for unrepresentable counts.
 #[inline]
 pub const fn signature_word_count(level: usize) -> usize {
-    (1usize << (level + 1)) - 1
+    if level >= usize::BITS as usize - 1 {
+        usize::MAX
+    } else {
+        (1usize << (level + 1)) - 1
+    }
 }
 
 #[inline]
@@ -150,6 +155,25 @@ pub fn index_to_word(index: usize) -> Vec<u8> {
     out
 }
 
+fn checked_signature<T: Real>(data: Vec<T>) -> SigResult<Vec<T>> {
+    if data.iter().all(Real::all_lanes_finite) {
+        Ok(data)
+    } else {
+        Err(SignatureVolError::NonFinite("non-finite signature output"))
+    }
+}
+
+// One coefficient of exp_tensor(t e₁ + x e_w), with w = 2 or 22.
+// Form the whole product before rounding when the letters have very
+// different units. Equivalent words then agree even for tiny prefixes.
+fn tensor_term<T: Real>(t: T, a: usize, x: T, b: usize) -> T {
+    const FACT: [f64; 7] = [1., 1., 2., 6., 24., 120., 720.];
+    let mut factors = [T::one(); MAX_SIG_WORD_DEGREE];
+    factors[..a].fill(t);
+    factors[a..a + b].fill(x);
+    sum_products(&[(ScaledJetCoeff::from_f64(1. / FACT[a + b]), factors)])
+}
+
 /// Exact Chen step tensor exponential $\exp_{\otimes}(\Delta t\,e_1 + \Delta X\,e_2)$
 /// truncated at `level` (`<= 6`) for a linear segment $(\Delta t, \Delta X)$.
 pub fn step_signature<T: Real>(dt: T, dx: T, level: usize) -> SigResult<Vec<T>> {
@@ -161,7 +185,7 @@ pub fn step_signature<T: Real>(dt: T, dx: T, level: usize) -> SigResult<Vec<T>> 
         }
         check_finite(dt, "dt must be finite")?;
         check_finite(dx, "dx must be finite")?;
-        Ok(step_signature_unchecked(dt, dx, level))
+        checked_signature(step_signature_unchecked(dt, dx, level))
     })
 }
 
@@ -169,6 +193,15 @@ fn step_signature_unchecked<T: Real>(dt: T, dx: T, level: usize) -> Vec<T> {
     let dim = signature_word_count(level);
     let mut out = vec![T::zero(); dim];
     out[0] = T::one();
+    let (a, b) = (dt.val().abs(), dx.val().abs());
+    if level > 1 && a.min(b) < 1e-50 && a.max(b) > 1. {
+        for (i, slot) in out.iter_mut().enumerate().skip(1) {
+            let (len, bits) = word_index_to_len_bits(i);
+            let nx = bits.count_ones() as usize;
+            *slot = tensor_term(dt, len - nx, dx, nx);
+        }
+        return out;
+    }
     for k in 1..=level {
         let inv_k = 1.0 / (k as f64);
         let prev_base = (1usize << (k - 1)) - 1;
@@ -200,7 +233,7 @@ pub fn chen_multiply<T: Real>(a: &[T], b: &[T], level: usize) -> SigResult<Vec<T
                 "chen_multiply inputs must be finite",
             ));
         }
-        Ok(chen_multiply_unchecked(a, b, level))
+        checked_signature(chen_multiply_unchecked(a, b, level))
     })
 }
 
@@ -300,42 +333,30 @@ pub fn expected_brownian_signature<T: Real>(t: T, eta: T, max_degree: usize) -> 
         check_pos(eta, "eta must be > 0")?;
 
         let dim = signature_word_count(max_degree);
-        let mut t_pow_over_fact = vec![T::one(); max_degree + 1];
-        for k in 1..=max_degree {
-            t_pow_over_fact[k] = t_pow_over_fact[k - 1] * t / (k as f64);
-        }
-        let half_eta2 = eta * eta * 0.5;
-        let max_n2 = max_degree / 2;
-        let mut half_eta2_pow = vec![T::one(); max_n2 + 1];
-        for k in 1..=max_n2 {
-            half_eta2_pow[k] = half_eta2_pow[k - 1] * half_eta2;
-        }
-
+        let half_var = if max_degree >= 2 {
+            sum_products(&[(ScaledJetCoeff::from_f64(0.5), [t, eta, eta])])
+        } else {
+            T::zero()
+        };
         let mut out = vec![T::zero(); dim];
-        for (idx, slot) in out.iter_mut().enumerate().take(dim) {
-            let (len, bits) = word_index_to_len_bits(idx);
-            let mut pos = 0usize;
-            let mut n1 = 0usize;
-            let mut n2 = 0usize;
-            let mut valid = true;
-            while pos < len {
-                let bit = (bits >> (len - 1 - pos)) & 1;
-                if bit == 0 {
-                    n1 += 1;
-                    pos += 1;
-                } else if pos + 1 < len && ((bits >> (len - 2 - pos)) & 1) == 1 {
-                    n2 += 1;
-                    pos += 2;
+        for (idx, slot) in out.iter_mut().enumerate() {
+            let (len, mut bits) = word_index_to_len_bits(idx);
+            let mut pairs = 0;
+            while bits != 0 {
+                if bits & 1 == 0 {
+                    bits >>= 1;
+                } else if bits & 3 == 3 {
+                    pairs += 1;
+                    bits >>= 2;
                 } else {
-                    valid = false;
                     break;
                 }
             }
-            if valid {
-                *slot = t_pow_over_fact[n1 + n2] * half_eta2_pow[n2];
+            if bits == 0 {
+                *slot = tensor_term(t, len - 2 * pairs, half_var, pairs);
             }
         }
-        Ok(out)
+        checked_signature(out)
     })
 }
 
@@ -358,9 +379,14 @@ pub struct PolySigBasisElement {
 
 /// Dimension $K(M) = 2^{M+2} - M - 3$ of the closed polynomial-signature basis
 /// $\{X^m S_w : m + |w| \le M\}$ (`1, 11, 57, 247` for $M = 0, 2, 4, 6$).
+/// Saturates at `usize::MAX` for unrepresentable counts.
 #[inline]
 pub const fn poly_sig_basis_dim(max_degree: usize) -> usize {
-    (1usize << (max_degree + 2)) - max_degree - 3
+    if max_degree > usize::BITS as usize - 2 {
+        usize::MAX
+    } else {
+        signature_word_count(max_degree + 1) - max_degree - 2
+    }
 }
 
 /// O(1) index of $B(m, w)$ under `(m + |w|, |w|, bits(w))` ordering.
@@ -429,14 +455,18 @@ impl<T: Real> SparseLowerRow<T> {
     }
 }
 
+// Form ΔA directly. η² can overflow before multiplication by a
+// short observation clock, while η²Δ and the propagator stay finite.
 fn build_ou_poly_sig_sparse_rows<T: Real>(
     lambda: T,
     eta: T,
+    delta: T,
     max_degree: usize,
 ) -> Vec<SparseLowerRow<T>> {
     let k_dim = poly_sig_basis_dim(max_degree);
     let mut rows = vec![SparseLowerRow::empty(); k_dim];
-    let eta2 = eta * eta;
+    let lambda = lambda * delta;
+    let eta2 = sum_products(&[(ScaledJetCoeff::from_f64(1.), [eta, eta, delta])]);
     let half_eta2 = eta2 * 0.5;
 
     for d in 0..=max_degree {
@@ -457,7 +487,7 @@ fn build_ou_poly_sig_sparse_rows<T: Real>(
                     let last_bit = bits & 1;
                     let pref_bits = bits >> 1;
                     if last_bit == 0 {
-                        row.add_entry(poly_sig_index(m, k - 1, pref_bits), T::one());
+                        row.add_entry(poly_sig_index(m, k - 1, pref_bits), delta);
                     } else {
                         row.add_entry(poly_sig_index(m + 1, k - 1, pref_bits), -lambda);
                         if k >= 2 && (bits & 3) == 3 {
@@ -479,14 +509,19 @@ fn build_ou_poly_sig_sparse_rows<T: Real>(
 
 fn build_pure_x_ou_sparse_rows<T: Real>(
     lambda: T,
-    eta: T,
+    variance: T,
+    center: T,
     max_power: usize,
 ) -> Vec<SparseLowerRow<T>> {
     let mut rows = vec![SparseLowerRow::empty(); max_power + 1];
-    let half_eta2 = eta * eta * 0.5;
+    let half_eta2 = variance * 0.5;
     for (m, row) in rows.iter_mut().enumerate().take(max_power + 1) {
         if m >= 1 {
             row.add_entry(m, -lambda * (m as f64));
+            if !crate::cos::passive_zero(center) {
+                // Y = X - center has drift -λ(Y + center).
+                row.add_entry(m - 1, -lambda * center * (m as f64));
+            }
         }
         if m >= 2 {
             let c = (m * (m - 1)) as f64;
@@ -504,21 +539,18 @@ const fn lt_idx(i: usize, j: usize) -> usize {
 /// Exact scaling-and-squaring computation of $E(\Delta) = e^{\Delta A}$ and
 /// $\Phi_1(\Delta) = \frac{1}{\Delta} \int_0^\Delta e^{s A}\,ds$ for a sparse
 /// lower-triangular generator $A$. Smooth at $\lambda = 0$ and fully `<T: Real>` AD-safe.
-fn lower_tri_expm_and_phi1<T: Real>(
-    rows: &[SparseLowerRow<T>],
-    delta: T,
-) -> SigResult<(Vec<T>, Vec<T>)> {
+fn lower_tri_expm_and_phi1<T: Real>(rows: &[SparseLowerRow<T>]) -> SigResult<(Vec<T>, Vec<T>)> {
     let n = rows.len();
     let packed_len = (n * (n + 1)) / 2;
 
-    let mut a_inf_norm = 0.0_f64;
+    let mut norm_inf = 0.0_f64;
     for row in rows {
         let row_sum: f64 = row.vals.iter().take(row.len).map(|v| v.val().abs()).sum();
-        if row_sum > a_inf_norm {
-            a_inf_norm = row_sum;
+        if row_sum > norm_inf {
+            norm_inf = row_sum;
         }
     }
-    let norm_inf = delta.val().abs() * a_inf_norm;
+
     if !norm_inf.is_finite() {
         return Err(SignatureVolError::NonFinite(
             "generator norm overflow in scaling-and-squaring",
@@ -535,7 +567,7 @@ fn lower_tri_expm_and_phi1<T: Real>(
         }
         raw as u32
     };
-    let h = delta / ((1u64 << s) as f64);
+    let h = 1. / ((1u64 << s) as f64);
 
     let mut e = vec![T::zero(); packed_len];
     let mut phi1 = vec![T::zero(); packed_len];
@@ -627,16 +659,26 @@ pub fn build_ou_poly_sig_generator<T: Real + 'static>(
         check_nonneg(lambda, "lambda must be >= 0")?;
         check_pos(eta, "eta must be > 0")?;
 
-        let rows = build_ou_poly_sig_sparse_rows(lambda, eta, max_degree);
-        let n = rows.len();
-        let mut mat = DMatrix::from_element(n, n, T::zero());
-        for (i, row) in rows.iter().enumerate() {
-            for entry in 0..row.len {
-                mat[(i, row.cols[entry])] = row.vals[entry];
-            }
-        }
-        Ok(mat)
+        dense_ou_generator(lambda, eta, T::one(), max_degree)
     })
+}
+
+fn dense_ou_generator<T: Real + 'static>(
+    lambda: T,
+    eta: T,
+    delta: T,
+    max_degree: usize,
+) -> SigResult<DMatrix<T>> {
+    let rows = build_ou_poly_sig_sparse_rows(lambda, eta, delta, max_degree);
+    let n = rows.len();
+    let mut mat = DMatrix::from_element(n, n, T::zero());
+    for (i, row) in rows.iter().enumerate() {
+        for entry in 0..row.len {
+            mat[(i, row.cols[entry])] =
+                check_finite(row.vals[entry], "non-finite OU generator entry")?;
+        }
+    }
+    Ok(mat)
 }
 
 /// Exact propagator $\exp(\Delta A)$ via `ql_math::expm_real` for `max_degree <= 4`
@@ -657,10 +699,7 @@ pub fn ou_signature_propagator_expm<T: Real + 'static>(
         check_pos(eta, "eta must be > 0")?;
         check_pos(delta, "delta must be > 0")?;
 
-        let mut a = build_ou_poly_sig_generator(lambda, eta, max_degree)?;
-        for entry in a.iter_mut() {
-            *entry *= delta;
-        }
+        let a = dense_ou_generator(lambda, eta, delta, max_degree)?;
         expm_real(&a)
             .map_err(|_| SignatureVolError::NonFinite("expm_real failed on OU signature generator"))
     })
@@ -686,9 +725,9 @@ pub fn ou_signature_time_averaged_propagator<T: Real + 'static>(
         check_pos(eta, "eta must be > 0")?;
         check_pos(delta, "delta must be > 0")?;
 
-        let rows = build_ou_poly_sig_sparse_rows(lambda, eta, max_degree);
+        let rows = build_ou_poly_sig_sparse_rows(lambda, eta, delta, max_degree);
         let n = rows.len();
-        let (e_packed, phi1_packed) = lower_tri_expm_and_phi1(&rows, delta)?;
+        let (e_packed, phi1_packed) = lower_tri_expm_and_phi1(&rows)?;
         Ok((
             unpack_lower_tri(&e_packed, n),
             unpack_lower_tri(&phi1_packed, n),
@@ -727,138 +766,73 @@ pub fn vix2_quadratic_form_matrix<T: Real + 'static>(
             ));
         }
 
-        let mut x_pows = vec![T::one(); max_deg + 1];
-        for m in 1..=max_deg {
-            x_pows[m] = x_pows[m - 1] * x_at_t;
-        }
-        let mut init_cols = [0usize; MAX_SIG_WORD_DEGREE + 1];
-        for (m, slot) in init_cols.iter_mut().enumerate().take(max_deg + 1) {
-            *slot = poly_sig_index(m, 0, 0);
-        }
-
-        let mut psi_bar = vec![T::zero(); d_2n];
-        for (w_idx, slot) in psi_bar.iter_mut().enumerate().take(d_2n) {
-            let (w_len, w_bits) = word_index_to_len_bits(w_idx);
-            let row = poly_sig_index(0, w_len, w_bits);
-            let mut acc = T::zero();
-            for m in 0..=max_deg {
-                let col = init_cols[m];
-                if col <= row {
-                    acc += phi1_avg[(row, col)] * x_pows[m];
-                }
-            }
-            *slot = acc;
-        }
-
-        let e_sig = chen_multiply_unchecked(sig_2n_at_t, &psi_bar, max_deg);
-        let shuffles = cached_shuffle_table();
-        let mut q = DMatrix::from_element(d_n, d_n, T::zero());
-        for a in 0..d_n {
-            for b in a..d_n {
-                let mut acc = T::zero();
-                for &(w, coeff) in &shuffles[a][b] {
-                    acc += e_sig[w] * coeff;
-                }
-                q[(a, b)] = acc;
-                q[(b, a)] = acc;
-            }
-        }
-        Ok(q)
+        let avg = average_signature(sig_2n_at_t, x_at_t, level, |i, j| phi1_avg[(i, j)]);
+        let entries = checked_signature(symmetric_vix_matrix(&avg, level))?;
+        Ok(DMatrix::from_vec(d_n, d_n, entries))
     })
 }
 
-/// Computes expected time-averaged total signature $\bar{S} = \operatorname{Sig}_{0,T} \otimes
-/// \bar{\psi}(X_T; \Delta)$ from packed lower-triangular `phi1_packed`.
-fn expected_avg_sig_from_packed<T: Real>(
-    sig_2n_at_t: &[f64],
-    x_at_t: f64,
-    phi1_packed: &[T],
+// Chen's identity joins the realized signature to the conditional average
+// over the VIX window. Full and packed matrices use the same basis.
+fn average_signature<T: Real>(
+    sig: &[T],
+    x: T,
     level: usize,
+    phi: impl Fn(usize, usize) -> T,
 ) -> Vec<T> {
-    let max_deg = 2 * level;
-    let d_2n = signature_word_count(max_deg);
-
-    let mut x_pows = [1.0_f64; MAX_SIG_WORD_DEGREE + 1];
-    for m in 1..=max_deg {
-        x_pows[m] = x_pows[m - 1] * x_at_t;
+    let degree = 2 * level;
+    let mut x_pows = [T::one(); MAX_SIG_WORD_DEGREE + 1];
+    for m in 1..=degree {
+        x_pows[m] = x_pows[m - 1] * x;
     }
-    let mut init_cols = [0usize; MAX_SIG_WORD_DEGREE + 1];
-    for (m, slot) in init_cols.iter_mut().enumerate().take(max_deg + 1) {
-        *slot = poly_sig_index(m, 0, 0);
-    }
-
-    let mut psi_bar = vec![T::zero(); d_2n];
-    for (w_idx, slot) in psi_bar.iter_mut().enumerate().take(d_2n) {
-        let (w_len, w_bits) = word_index_to_len_bits(w_idx);
-        let row = poly_sig_index(0, w_len, w_bits);
-        let row_off = (row * (row + 1)) / 2;
-        let mut acc = T::zero();
-        for m in 0..=max_deg {
-            let col = init_cols[m];
-            if col <= row {
-                acc += phi1_packed[row_off + col] * x_pows[m];
-            }
+    let mut psi_bar = vec![T::zero(); signature_word_count(degree)];
+    for (word, slot) in psi_bar.iter_mut().enumerate() {
+        let (len, bits) = word_index_to_len_bits(word);
+        let row = poly_sig_index(0, len, bits);
+        for (m, &power) in x_pows.iter().enumerate().take(len + 1) {
+            *slot += phi(row, poly_sig_index(m, 0, 0)) * power;
         }
-        *slot = acc;
     }
-
-    let sig_t: Vec<T> = sig_2n_at_t.iter().copied().map(T::from_f64).collect();
-    chen_multiply_unchecked(&sig_t, &psi_bar, max_deg)
+    chen_multiply_unchecked(sig, &psi_bar, degree)
 }
 
-/// Evaluates $\ell^\top Q(\omega; T, \Delta)\,\ell$ using packed lower-triangular `phi1_packed`.
-fn vix2_from_packed_phi1<T: Real>(
-    sig_2n_at_t: &[f64],
-    x_at_t: f64,
-    phi1_packed: &[T],
-    level: usize,
-    ell: &[T],
-) -> T {
-    let d_n = signature_word_count(level);
-    let e_sig = expected_avg_sig_from_packed(sig_2n_at_t, x_at_t, phi1_packed, level);
-    let shuffles = cached_shuffle_table();
-    let mut vix2 = T::zero();
-    for a in 0..d_n {
-        let la = ell[a];
-        let mut diag_acc = T::zero();
-        for &(w, coeff) in &shuffles[a][a] {
-            diag_acc += e_sig[w] * coeff;
-        }
-        vix2 += la * la * diag_acc;
-        for b in (a + 1)..d_n {
-            let mut off_acc = T::zero();
-            for &(w, coeff) in &shuffles[a][b] {
-                off_acc += e_sig[w] * coeff;
-            }
-            vix2 += la * ell[b] * off_acc * 2.0;
-        }
-    }
-    vix2
+fn packed_average<T: Real>(sig: &[f64], x: f64, phi: &[T], level: usize) -> Vec<T> {
+    let sig = sig.iter().copied().map(T::from_f64).collect::<Vec<_>>();
+    average_signature(&sig, T::from_f64(x), level, |i, j| phi[lt_idx(i, j)])
 }
 
-/// Computes symmetric $D(N) \times D(N)$ `f64` quadratic form matrix $Q(\omega; T, \Delta)$
-/// directly from packed `f64` $\Phi_1(\Delta)$ for fast cached calibration.
-fn vix2_q_matrix_f64_from_packed(
-    sig_2n_at_t: &[f64],
-    x_at_t: f64,
-    phi1_packed: &[f64],
-    level: usize,
-) -> Vec<f64> {
-    let d_n = signature_word_count(level);
-    let e_sig = expected_avg_sig_from_packed(sig_2n_at_t, x_at_t, phi1_packed, level);
+fn for_each_vix_entry<T: Real>(avg: &[T], level: usize, mut visit: impl FnMut(usize, usize, T)) {
+    let d = signature_word_count(level);
     let shuffles = cached_shuffle_table();
-    let mut q = vec![0.0_f64; d_n * d_n];
-    for a in 0..d_n {
-        for b in a..d_n {
-            let mut acc = 0.0_f64;
-            for &(w, coeff) in &shuffles[a][b] {
-                acc += e_sig[w] * coeff;
+    for (a, row) in shuffles.iter().enumerate().take(d) {
+        for (b, terms) in row.iter().enumerate().take(d).skip(a) {
+            let mut entry = T::zero();
+            for &(word, coeff) in terms {
+                entry += avg[word] * coeff;
             }
-            q[a * d_n + b] = acc;
-            q[b * d_n + a] = acc;
+            visit(a, b, entry);
         }
     }
+}
+
+fn symmetric_vix_matrix<T: Real>(avg: &[T], level: usize) -> Vec<T> {
+    let d = signature_word_count(level);
+    let mut q = vec![T::zero(); d * d];
+    for_each_vix_entry(avg, level, |i, j, v| {
+        q[i * d + j] = v;
+        q[j * d + i] = v;
+    });
     q
+}
+
+fn vix2_from_packed_phi1<T: Real>(sig: &[f64], x: f64, phi: &[T], level: usize, ell: &[T]) -> T {
+    let avg = packed_average(sig, x, phi, level);
+    let mut value = T::zero();
+    for_each_vix_entry(&avg, level, |i, j, v| {
+        let term = ell[i] * ell[j] * v;
+        value += if i == j { term } else { term * 2. };
+    });
+    value
 }
 
 // ============================================================================
@@ -879,40 +853,24 @@ fn cached_gh64() -> &'static GaussianQuadratureRule {
 fn smooth_vix_call_put<T: Real>(vix: T, strike: T, eps: f64) -> (T, T) {
     let diff = vix - strike;
     if eps == 0.0 {
-        let call = diff.max_val(T::zero());
-        let put = (-diff).max_val(T::zero());
-        (call, put)
+        return (diff.max_val(T::zero()), (-diff).max_val(T::zero()));
+    }
+    // Compute the smaller payoff, then add intrinsic value on the other side.
+    let small = ql_ad::smooth_positive_part(-diff.abs(), eps).0;
+    if diff.val() >= 0. {
+        (diff + small, small)
     } else {
-        let mag = (diff * diff + eps * eps).sqrt();
-        let call = (diff + mag) * 0.5;
-        let put = (mag - diff) * 0.5;
-        (call, put)
+        (small, small - diff)
     }
 }
 
-/// Derivative of [`smooth_vix_call_put`] with respect to `vix`, exact in `<T: Real>`.
+/// Derivative of [`smooth_vix_call_put`] with respect to `vix`.
 #[inline]
 fn smooth_vix_payoff_dv<T: Real>(vix: T, strike: T, is_call: bool, eps: f64) -> T {
-    let diff = vix - strike;
-    if eps == 0.0 {
-        if is_call {
-            if diff.val() > 0.0 {
-                T::one()
-            } else {
-                T::zero()
-            }
-        } else if diff.val() < 0.0 {
-            -T::one()
-        } else {
-            T::zero()
-        }
+    if is_call {
+        ql_ad::smooth_positive_part(vix - strike, eps).1
     } else {
-        let mag = (diff * diff + eps * eps).sqrt();
-        if is_call {
-            (T::one() + diff / mag) * 0.5
-        } else {
-            (diff / mag - T::one()) * 0.5
-        }
+        -ql_ad::smooth_positive_part(strike - vix, eps).1
     }
 }
 
@@ -970,7 +928,7 @@ impl<T: Real> PureOuPolynomialVolModel<T> {
                 }
                 let word_bits = (1usize << k) - 1; // all 2s
                 let idx = len_bits_to_word_index(k, word_bits);
-                ell[idx] = c_k * fact;
+                ell[idx] = check_finite(c_k * fact, "non-finite signature coefficient")?;
             }
             Ok(ell)
         })
@@ -984,39 +942,96 @@ impl<T: Real> PureOuPolynomialVolModel<T> {
             self.validate()?;
             check_pos(vix_window, "vix_window must be > 0")?;
 
-            let deg = self.coeffs.len() - 1;
-            let max_pow = 2 * deg;
-            let mut sq = vec![T::zero(); max_pow + 1];
-            for (i, &ci) in self.coeffs.iter().enumerate() {
-                for (j, &cj) in self.coeffs.iter().enumerate() {
-                    sq[i + j] += ci * cj;
+            let scale = self.state_scale(vix_window).max(1.);
+            let mut out = self.conditional_polynomial(vix_window, scale, T::zero())?;
+            if scale != 1. {
+                for (j, slot) in out.iter_mut().enumerate() {
+                    for _ in 0..j {
+                        *slot /= T::from_f64(scale);
+                    }
+                    check_finite(*slot, "non-finite VIX² polynomial coefficient")?;
                 }
-            }
-            let rows = build_pure_x_ou_sparse_rows(self.lambda, self.eta, max_pow);
-            let (_, phi1) = lower_tri_expm_and_phi1(&rows, vix_window)?;
-
-            let mut out = vec![T::zero(); max_pow + 1];
-            for (j, slot) in out.iter_mut().enumerate().take(max_pow + 1) {
-                let mut acc = T::zero();
-                for (m, &bm) in sq.iter().enumerate().take(max_pow + 1).skip(j) {
-                    acc += bm * phi1[lt_idx(m, j)];
-                }
-                *slot = acc;
             }
             Ok(out)
         })
+    }
+
+    fn state_scale(&self, t: T) -> f64 {
+        (self.eta.val() * t.val().sqrt()).clamp(f64::MIN_POSITIVE, f64::MAX)
+    }
+
+    fn scaled_variance(&self, t: T, scale: f64) -> T {
+        let w = ScaledJetCoeff::from_f64(scale);
+        sum_products(&[(
+            ScaledJetCoeff::from_f64(1.) / w / w,
+            [self.eta, self.eta, t],
+        )])
+    }
+
+    // Work in unit time and Y = X/scale − center. Transform the
+    // volatility polynomial before squaring it to preserve the units.
+    fn conditional_polynomial(&self, vix_window: T, scale: f64, center: T) -> SigResult<Vec<T>> {
+        let mut coeffs = self.coeffs.clone();
+        let scale_t = T::from_f64(scale);
+        for (i, a) in coeffs.iter_mut().enumerate() {
+            for _ in 0..i {
+                *a *= scale_t;
+            }
+        }
+        if !crate::cos::passive_zero(center) {
+            for start in (0..coeffs.len() - 1).rev() {
+                for j in start..coeffs.len() - 1 {
+                    coeffs[j] = coeffs[j + 1].mul_add(center, coeffs[j]);
+                }
+            }
+        }
+        let max_pow = 2 * (coeffs.len() - 1);
+        let mut sq = vec![T::zero(); max_pow + 1];
+        for (i, &ci) in coeffs.iter().enumerate() {
+            for (j, &cj) in coeffs.iter().enumerate() {
+                sq[i + j] += ci * cj;
+            }
+        }
+        let rows = build_pure_x_ou_sparse_rows(
+            self.lambda * vix_window,
+            self.scaled_variance(vix_window, scale),
+            center,
+            max_pow,
+        );
+        let (_, phi1) = lower_tri_expm_and_phi1(&rows)?;
+
+        let mut out = vec![T::zero(); max_pow + 1];
+        for (j, slot) in out.iter_mut().enumerate().take(max_pow + 1) {
+            let mut acc = T::zero();
+            for (m, &bm) in sq.iter().enumerate().take(max_pow + 1).skip(j) {
+                acc += bm * phi1[lt_idx(m, j)];
+            }
+            *slot = check_finite(acc, "non-finite VIX² polynomial coefficient")?;
+        }
+        Ok(out)
     }
 
     /// Exact pointwise conditional $\operatorname{VIX}_T^2(x)$ at state $X_T = x$.
     pub fn vix2_at_state(&self, x_t: T, vix_window: T) -> SigResult<T> {
         TapeScope::rollback_on_err(|| {
             check_finite(x_t, "x_t must be finite")?;
-            let coeffs = self.vix2_polynomial_coeffs(vix_window)?;
-            let mut acc = T::zero();
-            for &a in coeffs.iter().rev() {
-                acc = acc * x_t + a;
-            }
-            Ok(acc)
+            self.validate()?;
+            check_pos(vix_window, "vix_window must be > 0")?;
+            // Near a root in a short window, translate to the current
+            // state to keep the small innovation term.
+            let scale = self.state_scale(vix_window).max(x_t.val().abs());
+            let x = x_t / scale;
+            let center = if self.lambda.val() * vix_window.val() < 0.25 {
+                x
+            } else {
+                T::zero()
+            };
+            let coeffs = self.conditional_polynomial(vix_window, scale, center)?;
+            let acc = coeffs
+                .iter()
+                .rev()
+                .fold(T::zero(), |a, &b| a * (x - center) + b);
+            check_finite(acc, "non-finite VIX² at state")
         })
     }
 
@@ -1045,55 +1060,25 @@ impl<T: Real> PureOuPolynomialVolModel<T> {
                 check_pos(k, "VIX strike must be > 0")?;
             }
 
-            let poly = self.vix2_polynomial_coeffs(vix_window)?;
-            let var_x_t =
-                self.eta * self.eta * expiry * decay_integral_ratio(self.lambda * expiry * 2.0);
-            let std_x_t = var_x_t.max_val(T::from_f64(1e-30)).sqrt();
-
+            let scale = self.state_scale(expiry).max(self.state_scale(vix_window));
+            let poly = self.conditional_polynomial(vix_window, scale, T::zero())?;
+            let std_x_t = (self.scaled_variance(expiry, scale)
+                * decay_integral_ratio(self.lambda * expiry * 2.0))
+            .sqrt();
+            check_finite(std_x_t, "non-finite OU standard deviation")?;
             let gh = cached_gh64();
-            let mut vix_fut = T::zero();
-            let mut vix2_mean = T::zero();
-            let mut call_prices = vec![T::zero(); strikes.len()];
-            let mut put_prices = vec![T::zero(); strikes.len()];
-            let mut min_vix2 = f64::INFINITY;
-
-            for (&z_node, &w_node) in gh.nodes().iter().zip(gh.weights().iter()) {
-                let x = std_x_t * z_node;
-                let mut vix2 = T::zero();
-                for &a in poly.iter().rev() {
-                    vix2 = vix2 * x + a;
-                }
-                let raw = vix2.val();
-                if raw < min_vix2 {
-                    min_vix2 = raw;
-                }
-                let vix_t = (vix2.max_val(T::zero()) + T::from_f64(1e-30)).sqrt() * vix_scale;
-                vix_fut += vix_t * w_node;
-                vix2_mean += vix2 * w_node;
-                for (j, &k) in strikes.iter().enumerate() {
-                    let (c, p) = smooth_vix_call_put(vix_t, k, payoff_smoothing_eps);
-                    call_prices[j] += c * w_node;
-                    put_prices[j] += p * w_node;
-                }
-            }
-
-            for c in &mut call_prices {
-                *c *= discount_factor;
-            }
-            for p in &mut put_prices {
-                *p *= discount_factor;
-            }
-            let vix_variance_swap_strike =
-                (vix2_mean.max_val(T::zero()) + T::from_f64(1e-30)).sqrt() * vix_scale;
-
-            Ok(VixStripResult {
-                vix_future: vix_fut,
-                vix_variance_swap_strike,
+            let nodes = gh.nodes().iter().zip(gh.weights()).map(|(&z, &weight)| {
+                let x = std_x_t * z;
+                let vix2 = poly.iter().rev().fold(T::zero(), |acc, &a| acc * x + a);
+                Ok((vix2, weight))
+            });
+            vix_strip_from_nodes(
+                nodes,
+                strikes,
                 discount_factor,
-                call_prices,
-                put_prices,
-                min_vix2,
-            })
+                vix_scale,
+                payoff_smoothing_eps,
+            )
         })
     }
 }
@@ -1205,11 +1190,20 @@ impl OuStep {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct FrozenOuInputs {
+    lambda: f64,
+    eta: f64,
+    seed: u64,
+    time_grid: Box<[f64]>,
+}
+
 /// Deterministic `PhiloxRng` antithetic Monte Carlo path bank storing precomputed
 /// `(X_t, dW_t, Sig^{<= N}(t, X)_{0, t})` trajectories at frozen `(lambda, eta)` on a
 /// fixed `f64` time grid for fast pricing and calibration.
 /// Off-grid expiries reuse the cell's normal draws for a shorter final step.
 /// For jointly sampled observations, include each observation time in the grid.
+/// Checked queries reject edits to the simulation inputs after paths are drawn.
 ///
 /// # AD Contract
 /// Because the underlying OU trajectories are frozen at `(bank.lambda, bank.eta)` on a
@@ -1227,6 +1221,7 @@ pub struct SignaturePathBank {
     pub time_grid: Vec<f64>,
     pub n_paths: usize,
     pub seed: u64,
+    frozen: FrozenOuInputs,
     x_paths: Vec<f64>,
     dw_paths: Vec<f64>,
     sig_n_paths: Vec<f64>,
@@ -1343,6 +1338,12 @@ impl SignaturePathBank {
         }
 
         Ok(Self {
+            frozen: FrozenOuInputs {
+                lambda,
+                eta,
+                seed,
+                time_grid: time_grid.as_slice().into(),
+            },
             lambda,
             eta,
             level,
@@ -1388,7 +1389,15 @@ impl SignaturePathBank {
         check_pos(expiry, "expiry must be > 0")?;
         check_nonneg(self.lambda, "lambda must be >= 0")?;
         check_pos(self.eta, "eta must be > 0")?;
-        Self::check_grid(&self.time_grid)?;
+        if self.lambda != self.frozen.lambda
+            || self.eta != self.frozen.eta
+            || self.seed != self.frozen.seed
+            || self.time_grid.as_slice() != self.frozen.time_grid.as_ref()
+        {
+            return Err(SignatureVolError::InvalidInput(
+                "SignaturePathBank inputs have changed since simulation",
+            ));
+        }
         let dim = Self::check_dimensions(self.n_steps(), self.n_paths, self.level)?;
         let states = self.n_paths * self.time_grid.len();
         if self.x_paths.len() != states
@@ -1470,6 +1479,52 @@ impl SignaturePathBank {
         Ok((x_t, sig))
     }
 
+    // A degree-N variance uses products up to η^(2N), while the generator
+    // norm grows as η². For extreme units work in X/η on the same frozen
+    // states and Brownian increments. No Philox addresses are changed.
+    fn pricing_bank(&self) -> SigResult<(Cow<'_, Self>, f64)> {
+        if self.level == 0 || (1e-40..=1e3).contains(&self.eta) {
+            return Ok((Cow::Borrowed(self), 1.));
+        }
+        self.locate_time(self.t_max())?;
+        let mut unit = self.clone();
+        unit.eta = 1.;
+        unit.frozen.eta = 1.;
+        for x in &mut unit.x_paths {
+            *x /= self.eta;
+        }
+        let dim = signature_word_count(self.level);
+        if self.eta.powi(self.level as i32).is_normal() {
+            for sig in unit.sig_n_paths.chunks_exact_mut(dim) {
+                for (i, x) in sig.iter_mut().enumerate() {
+                    for _ in 0..word_index_to_len_bits(i).1.count_ones() {
+                        *x /= self.eta;
+                    }
+                }
+            }
+        } else {
+            // An underflowed higher word needs its original path increments.
+            let nodes = unit.time_grid.len();
+            for p in 0..unit.n_paths {
+                for k in 1..nodes {
+                    let i = p * nodes + k;
+                    let inc = step_signature_unchecked(
+                        unit.time_grid[k] - unit.time_grid[k - 1],
+                        unit.x_paths[i] - unit.x_paths[i - 1],
+                        unit.level,
+                    );
+                    let sig = chen_multiply_unchecked(
+                        &unit.sig_n_paths[(i - 1) * dim..i * dim],
+                        &inc,
+                        unit.level,
+                    );
+                    unit.sig_n_paths[i * dim..(i + 1) * dim].copy_from_slice(&sig);
+                }
+            }
+        }
+        Ok((Cow::Owned(unit), self.eta))
+    }
+
     /// Precomputes per-path linear Itô weights $\alpha^{(p)}$ ($J_T^{(p)} = \ell^\top \alpha^{(p)}$)
     /// and symmetric PSD trapezoidal variance matrices $M^{(p)}$ ($I_T^{(p)} = \ell^\top M^{(p)} \ell$)
     /// for a given `expiry`.
@@ -1535,13 +1590,125 @@ struct SpxPathSummaryCache {
     m_mats: Vec<f64>,
 }
 
-fn spx_residual_volatility<T: Real>(ell: &[T], one_m_rho2: T, expiry: T) -> impl Fn(T) -> T {
-    // Keep a constant coefficient unsquared. Taking sqrt(ell²) loses its Hessian
-    // through cancellation and can erase the coefficient entirely by underflow.
-    let constant = ell[1..]
+struct SpxWeights<T> {
+    variances: Vec<T>,
+    weights: Vec<T>,
+    relative: Vec<T>,
+    sum: T,
+    max_log_weight: f64,
+}
+
+impl SpxPathSummaryCache {
+    // All pricing and calibration paths use the same Itô integral, variance
+    // and martingale weights. The optimality gradient also needs M * ell.
+    fn conditional_weights<T: Real>(
+        &self,
+        ell: &[T],
+        rho: T,
+        mut record: impl FnMut(&[f64], &[T], T, T),
+    ) -> SpxWeights<T> {
+        let d = self.d_n;
+        let half_rho2 = rho * rho * 0.5;
+        let mut variances = Vec::with_capacity(self.n_paths);
+        let mut weights = Vec::with_capacity(self.n_paths);
+        let mut max_log_weight = f64::NEG_INFINITY;
+        let mut product = [T::zero(); 16];
+        for p in 0..self.n_paths {
+            let alpha = &self.alpha[p * d..(p + 1) * d];
+            let matrix = &self.m_mats[p * d * d..(p + 1) * d * d];
+            let mut j = T::zero();
+            let mut variance = T::zero();
+            for a in 0..d {
+                j += ell[a] * alpha[a];
+                let mut row = T::zero();
+                for b in 0..d {
+                    row += ell[b] * matrix[a * d + b];
+                }
+                product[a] = row;
+                variance += ell[a] * row;
+            }
+            record(alpha, &product[..d], j, variance);
+            let log_weight = rho * j - half_rho2 * variance;
+            max_log_weight = max_log_weight.max(log_weight.val());
+            variances.push(variance);
+            weights.push(log_weight);
+        }
+        // A path's normalized weight can round to one even though its
+        // displacement determines moneyness at the option's volatility scale.
+        let mut relative = Vec::new();
+        if weights.iter().all(|w| max_log_weight - w.val() < 1e-5) {
+            let mut sum = T::zero();
+            for &w in &weights {
+                let d = (w - max_log_weight).exp_m1();
+                relative.push(d);
+                sum += d;
+            }
+            let mean = sum / self.n_paths as f64;
+            for d in &mut relative {
+                *d = (*d - mean) / (T::one() + mean);
+            }
+        }
+        let mut sum = T::zero();
+        for w in &mut weights {
+            *w = (*w - max_log_weight).exp();
+            sum += *w;
+        }
+        SpxWeights {
+            variances,
+            weights,
+            relative,
+            sum,
+            max_log_weight,
+        }
+    }
+}
+
+fn conditional_gap<T: Real>(
+    spot: T,
+    strike: T,
+    carry: T,
+    forward: T,
+    effective: T,
+    relative: Option<&T>,
+) -> T {
+    match relative {
+        Some(&x) => x.mul_add(
+            forward,
+            ql_math::scaled_math::forward_gap(spot, strike, carry, forward),
+        ),
+        None => effective - strike,
+    }
+}
+
+// A word with j factor letters receives η^j. The same diagonal map
+// pulls the pricing gradient back to the original coefficient units.
+fn scale_factor_words<T: Real>(v: &mut [T], scale: f64) {
+    if scale != 1. {
+        for (i, x) in v.iter_mut().enumerate() {
+            for _ in 0..word_index_to_len_bits(i).1.count_ones() {
+                *x *= T::from_f64(scale);
+            }
+        }
+    }
+}
+
+fn pricing_ell<T: Real>(ell: &[T], scale: f64) -> Cow<'_, [T]> {
+    let mut result = Cow::Borrowed(ell);
+    if scale != 1. {
+        scale_factor_words(result.to_mut(), scale);
+    }
+    result
+}
+
+fn constant_vol<T: Real>(ell: &[T]) -> bool {
+    ell[1..]
         .iter()
-        .all(|v| v.val() == 0.0 && !v.has_nonzero_derivative_lanes())
-        .then(|| ell[0].abs() * one_m_rho2.sqrt());
+        .all(|v| v.val() == 0. && !v.has_nonzero_derivative_lanes())
+}
+
+fn spx_residual_volatility<T: Real>(ell: &[T], one_m_rho2: T, expiry: T) -> impl Fn(T) -> T {
+    // Keep a constant coefficient unsquared to preserve its Hessian and scale.
+    let constant = constant_vol(ell).then(|| ell[0].abs() * one_m_rho2.sqrt());
     move |integrated| {
         if let Some(vol) = constant {
             vol
@@ -1592,6 +1759,54 @@ pub struct VixStripResult<T: Real = f64> {
     pub min_vix2: f64,
 }
 
+// Use normalized weights for quadrature and paths alike. Summing VIX²
+// before dividing by the path count can overflow even with a finite mean.
+fn vix_strip_from_nodes<T: Real>(
+    nodes: impl Iterator<Item = SigResult<(T, f64)>>,
+    strikes: &[T],
+    discount_factor: T,
+    vix_scale: f64,
+    smoothing: f64,
+) -> SigResult<VixStripResult<T>> {
+    let vix = |x: T| (x.max_val(T::zero()) + T::from_f64(1e-30)).sqrt() * vix_scale;
+    let mut vix_future = T::zero();
+    let mut vix2_mean = T::zero();
+    let mut min_vix2 = f64::INFINITY;
+    let mut call_prices = vec![T::zero(); strikes.len()];
+    let mut put_prices = vec![T::zero(); strikes.len()];
+    for node in nodes {
+        let (vix2, weight) = node?;
+        check_finite(vix2, "non-finite VIX²")?;
+        min_vix2 = min_vix2.min(vix2.val());
+        let vix_t = vix(vix2);
+        vix_future += vix_t * weight;
+        vix2_mean += vix2 * weight;
+        for (j, &k) in strikes.iter().enumerate() {
+            let (call, put) = smooth_vix_call_put(vix_t, k, smoothing);
+            call_prices[j] += call * weight;
+            put_prices[j] += put * weight;
+        }
+    }
+    for c in &mut call_prices {
+        *c = check_finite(*c * discount_factor, "non-finite VIX call price")?;
+    }
+    for p in &mut put_prices {
+        *p = check_finite(*p * discount_factor, "non-finite VIX put price")?;
+    }
+    check_finite(vix_future, "non-finite VIX future")?;
+    check_finite(vix2_mean, "non-finite mean VIX²")?;
+    let vix_variance_swap_strike =
+        check_finite(vix(vix2_mean), "non-finite VIX variance swap strike")?;
+    Ok(VixStripResult {
+        vix_future,
+        vix_variance_swap_strike,
+        discount_factor,
+        call_prices,
+        put_prices,
+        min_vix2,
+    })
+}
+
 fn validate_model_matches_bank<T: Real>(
     model: &SignatureVolModel<T>,
     bank: &SignaturePathBank,
@@ -1605,9 +1820,9 @@ fn validate_model_matches_bank<T: Real>(
             "SignaturePathBank has frozen (lambda, eta); pass constant lambda/eta or use PureOuPolynomialVolModel for OU-parameter AD",
         ));
     }
-    if (model.lambda.val() - bank.lambda).abs() > 1e-10
-        || (model.eta.val() - bank.eta).abs() > 1e-10
-    {
+    // A fixed absolute tolerance can admit orders of magnitude of factor mismatch.
+    let mismatched = |x: f64, frozen: f64| (x - frozen).abs() > 1e-10 * frozen.min(1.);
+    if mismatched(model.lambda.val(), bank.lambda) || mismatched(model.eta.val(), bank.eta) {
         return Err(SignatureVolError::InvalidInput(
             "model (lambda, eta) must match SignaturePathBank (lambda, eta)",
         ));
@@ -1650,74 +1865,75 @@ pub fn try_price_spx_strip<T: Real>(
             check_pos(k, "SPX strike must be > 0")?;
         }
 
-        let summary = bank.precompute_spx_path_summaries(expiry.val())?;
-        let df_r = (-rate * expiry).exp();
-        let forward = spot * ((rate - div) * expiry).exp();
-        let n_paths = summary.n_paths;
-        let d_n = summary.d_n;
+        let df_r = check_finite((-rate * expiry).exp(), "non-finite SPX discount")?;
+        let carry = (rate - div) * expiry;
+        let forward = check_finite(apply_log_growth(spot, carry), "non-finite SPX forward")?;
         let rho = model.rho;
-        let half_rho2 = rho * rho * 0.5;
-        let residual_vol = spx_residual_volatility(&model.ell, T::one() - rho * rho, expiry);
-
-        let mut i_t_vec = Vec::with_capacity(n_paths);
-        let mut eta_vec = Vec::with_capacity(n_paths);
-        let mut max_eta = f64::NEG_INFINITY;
-
-        for p in 0..n_paths {
-            let a_slice = &summary.alpha[p * d_n..(p + 1) * d_n];
-            let m_slice = &summary.m_mats[p * d_n * d_n..(p + 1) * d_n * d_n];
-            let mut j_t = T::zero();
-            let mut i_t = T::zero();
-            for a in 0..d_n {
-                let la = model.ell[a];
-                j_t += la * a_slice[a];
-                let mut m_la = T::zero();
-                let row_off = a * d_n;
-                for b in 0..d_n {
-                    m_la += model.ell[b] * m_slice[row_off + b];
-                }
-                i_t += la * m_la;
-            }
-            check_finite(i_t, "non-finite path integrated variance")?;
-            let eta_p = rho * j_t - half_rho2 * i_t;
-            check_finite(eta_p, "non-finite conditional martingale exponent")?;
-            max_eta = max_eta.max(eta_p.val());
-            i_t_vec.push(i_t);
-            eta_vec.push(eta_p);
-        }
-
-        let max_eta_t = T::from_f64(max_eta);
-        let mut w_vec = Vec::with_capacity(n_paths);
-        let mut w_sum = T::zero();
-        for &eta_p in &eta_vec {
-            let shifted = eta_p - max_eta_t;
-            let w_p = if shifted.val() > -700.0 {
-                shifted.exp()
-            } else {
-                T::zero()
+        if rho.val() == 0. && !rho.has_nonzero_derivative_lanes() && constant_vol(&model.ell) {
+            // Every conditional path has unit weight and the same volatility.
+            // Retain the original spot and carry even when F rounds to K.
+            bank.locate_time(expiry.val())?;
+            let sigma = model.ell[0].abs();
+            let prices = |call| {
+                strikes
+                    .iter()
+                    .map(|&k| {
+                        check_finite(
+                            ql_vol::black_scholes_price(spot, k, sigma, expiry, rate, div, call),
+                            "non-finite SPX option price",
+                        )
+                    })
+                    .collect::<SigResult<Vec<_>>>()
             };
-            w_sum += w_p;
-            w_vec.push(w_p);
+            return Ok(SpxStripResult {
+                forward,
+                discount_factor: df_r,
+                raw_effective_forward_mean: forward,
+                call_prices: prices(true)?,
+                put_prices: prices(false)?,
+                call_standard_errors: vec![0.; strikes.len()],
+                put_standard_errors: vec![0.; strikes.len()],
+            });
         }
-        if !w_sum.all_lanes_finite() || w_sum.val() <= 0.0 {
+        let (bank, scale) = bank.pricing_bank()?;
+        let ell = pricing_ell(&model.ell, scale);
+        let summary = bank.precompute_spx_path_summaries(expiry.val())?;
+        let n_paths = summary.n_paths;
+        let residual_vol = spx_residual_volatility(&ell, T::one() - rho * rho, expiry);
+        let SpxWeights {
+            variances: i_t_vec,
+            weights: w_vec,
+            relative,
+            sum: w_sum,
+            max_log_weight,
+        } = summary.conditional_weights(&ell, rho, |_, _, _, _| {});
+        if i_t_vec.iter().any(|v| !v.all_lanes_finite()) {
             return Err(SignatureVolError::NonFinite(
-                "non-finite or non-positive conditional forward normalization",
+                "non-finite path integrated variance",
             ));
         }
-
+        check_pos(w_sum, "non-positive conditional forward normalization")?;
         let inv_n = 1.0 / (n_paths as f64);
         let w_mean = mean_path_weight(w_sum, n_paths);
-        let log_mean_w = max_eta_t + w_mean.ln();
-        let raw_effective_forward_mean =
-            if log_mean_w.val() < 700.0 && log_mean_w.val() + forward.val().ln() < 709.0 {
-                forward * log_mean_w.exp()
-            } else {
-                T::from_f64(f64::MAX)
-            };
+        let log_mean_w = T::from_f64(max_log_weight) + w_mean.ln();
+        let raw_effective_forward_mean = check_finite(
+            apply_log_growth(forward, log_mean_w),
+            "non-finite raw SPX forward",
+        )?;
         let fwd_scale = forward / w_mean;
 
         let n_k = strikes.len();
         let n_pairs = n_paths / 2;
+        // Move the normalization inside the reduction only for large
+        // cash levels where even a bounded mean can overflow its sum.
+        let limit = f64::MAX * inv_n;
+        let (weight, finish) = if forward.val().max(raw_effective_forward_mean.val()) > limit
+            || strikes.iter().any(|k| k.val() > limit)
+        {
+            (inv_n, 1.)
+        } else {
+            (1., inv_n)
+        };
         let w_mean_v = w_mean.val();
         let df_r_v = df_r.val();
         let exp_v = expiry.val();
@@ -1738,59 +1954,49 @@ pub fn try_price_spx_strip<T: Real>(
             let s_eff_1 = fwd_scale * w_vec[p1];
             let sigma_res_0 = residual_vol(i_t_vec[p0]);
             let sigma_res_1 = residual_vol(i_t_vec[p1]);
-            w_pair_rel.push(0.5 * (w_vec[p0].val() + w_vec[p1].val()) / w_mean_v - 1.0);
+            w_pair_rel.push(if relative.is_empty() {
+                0.5 * (w_vec[p0].val() + w_vec[p1].val()) / w_mean_v - 1.0
+            } else {
+                relative[p0].val().midpoint(relative[p1].val())
+            });
             let s0_v = s_eff_0.val();
             let s1_v = s_eff_1.val();
             let sig0_v = sigma_res_0.val();
             let sig1_v = sigma_res_1.val();
             let pair_off = m * n_k;
             for (j, &k) in strikes.iter().enumerate() {
-                let c0 = ql_vol::black_scholes_price(
-                    s_eff_0,
-                    k,
-                    sigma_res_0,
-                    expiry,
-                    T::zero(),
-                    T::zero(),
-                    true,
-                ) * df_r;
-                let put0 = ql_vol::black_scholes_price(
-                    s_eff_0,
-                    k,
-                    sigma_res_0,
-                    expiry,
-                    T::zero(),
-                    T::zero(),
-                    false,
-                ) * df_r;
-                let c1 = ql_vol::black_scholes_price(
-                    s_eff_1,
-                    k,
-                    sigma_res_1,
-                    expiry,
-                    T::zero(),
-                    T::zero(),
-                    true,
-                ) * df_r;
-                let put1 = ql_vol::black_scholes_price(
-                    s_eff_1,
-                    k,
-                    sigma_res_1,
-                    expiry,
-                    T::zero(),
-                    T::zero(),
-                    false,
-                ) * df_r;
-                call_sum[j] += c0;
-                call_sum[j] += c1;
-                put_sum[j] += put0;
-                put_sum[j] += put1;
+                let gap0 = conditional_gap(spot, k, carry, forward, s_eff_0, relative.get(p0));
+                let gap1 = conditional_gap(spot, k, carry, forward, s_eff_1, relative.get(p1));
+                let price = |s, gap, vol, call| {
+                    ql_vol::black76_price_with_difference(s, k, gap, vol, expiry, df_r, call)
+                };
+                let c0 = price(s_eff_0, gap0, sigma_res_0, true);
+                let put0 = price(s_eff_0, gap0, sigma_res_0, false);
+                let c1 = price(s_eff_1, gap1, sigma_res_1, true);
+                let put1 = price(s_eff_1, gap1, sigma_res_1, false);
+                call_sum[j] += c0 * weight;
+                call_sum[j] += c1 * weight;
+                put_sum[j] += put0 * weight;
+                put_sum[j] += put1 * weight;
 
-                let k_v = k.val();
-                let dc0 = ql_vol::black_scholes_delta(s0_v, k_v, sig0_v, exp_v, 0.0, 0.0, true);
-                let dc1 = ql_vol::black_scholes_delta(s1_v, k_v, sig1_v, exp_v, 0.0, 0.0, true);
-                d_call_sum[j] += df_r_v * (dc0 * s0_v + dc1 * s1_v);
-                d_put_sum[j] += df_r_v * ((dc0 - 1.0) * s0_v + (dc1 - 1.0) * s1_v);
+                // Swapping forward and strike turns d₂ into −d₁.
+                let delta = |f, gap: f64, vol: f64, call: bool| {
+                    ql_vol::black76_digital_with_difference(
+                        k.val(),
+                        f,
+                        -gap,
+                        vol * exp_v.sqrt(),
+                        1.,
+                        !call,
+                    )
+                };
+                let sensitivity = |call| {
+                    df_r_v
+                        * (delta(s0_v, gap0.val(), sig0_v, call) * (s0_v * weight)
+                            + delta(s1_v, gap1.val(), sig1_v, call) * (s1_v * weight))
+                };
+                d_call_sum[j] += sensitivity(true);
+                d_put_sum[j] -= sensitivity(false);
 
                 let c0v = c0.val();
                 let c1v = c1.val();
@@ -1800,8 +2006,8 @@ pub fn try_price_spx_strip<T: Real>(
                     single_pair_call_diff[j] = 0.5 * (c0v - c1v);
                     single_pair_put_diff[j] = 0.5 * (p0v - p1v);
                 } else {
-                    call_pair_bars[pair_off + j] = 0.5 * (c0v + c1v);
-                    put_pair_bars[pair_off + j] = 0.5 * (p0v + p1v);
+                    call_pair_bars[pair_off + j] = c0v.midpoint(c1v);
+                    put_pair_bars[pair_off + j] = p0v.midpoint(p1v);
                 }
             }
         }
@@ -1810,46 +2016,46 @@ pub fn try_price_spx_strip<T: Real>(
         let mut put_prices = Vec::with_capacity(n_k);
         let mut call_standard_errors = Vec::with_capacity(n_k);
         let mut put_standard_errors = Vec::with_capacity(n_k);
-        let pair_denom = if n_pairs >= 2 {
-            ((n_pairs - 1) as f64) * (n_pairs as f64)
-        } else {
-            1.0
+        // Pair influence functions include the estimated normalizer. The
+        // moment accumulator rescales before squaring cash-sized samples.
+        let error = |j: usize, bars: &[f64], mean: f64, sensitivity: f64| {
+            let mut stats = ql_math::sample_moments::MonteCarloMoments::default();
+            let invalid = |_| SignatureVolError::NonFinite("non-finite SPX sampling error");
+            for (m, &relative) in w_pair_rel.iter().enumerate() {
+                let influence = (bars[m * n_k + j] - mean) - sensitivity * relative;
+                stats.push(influence).map_err(invalid)?;
+            }
+            stats.estimate().map(|(_, se)| se).map_err(invalid)
         };
         let dw0_single = if n_pairs == 1 {
-            w_vec[0].val() / w_mean_v - 1.0
+            relative
+                .first()
+                .map_or_else(|| w_vec[0].val() / w_mean_v - 1., |x| x.val())
         } else {
             0.0
         };
 
         for j in 0..n_k {
-            let cm = call_sum[j] * inv_n;
-            let pm = put_sum[j] * inv_n;
+            let cm = call_sum[j] * finish;
+            let pm = put_sum[j] * finish;
             check_finite(cm, "non-finite SPX call price")?;
             check_finite(pm, "non-finite SPX put price")?;
             call_prices.push(cm);
             put_prices.push(pm);
-            // Exact 1st-order delta-method influence function over antithetic pair means,
-            // accounting for the shared martingale normalizer w_sum / N (ensures unbiased
-            // SE and exact call/put SE parity).
-            let d_call = d_call_sum[j] * inv_n;
-            let d_put = d_put_sum[j] * inv_n;
+            let d_call = d_call_sum[j] * finish;
+            let d_put = d_put_sum[j] * finish;
             if n_pairs >= 2 {
-                let cm_v = cm.val();
-                let pm_v = pm.val();
-                let mut c_if_sq = 0.0_f64;
-                let mut p_if_sq = 0.0_f64;
-                for m in 0..n_pairs {
-                    let rel_w = w_pair_rel[m];
-                    let psi_c = (call_pair_bars[m * n_k + j] - cm_v) - d_call * rel_w;
-                    let psi_p = (put_pair_bars[m * n_k + j] - pm_v) - d_put * rel_w;
-                    c_if_sq += psi_c * psi_c;
-                    p_if_sq += psi_p * psi_p;
-                }
-                call_standard_errors.push((c_if_sq / pair_denom).sqrt());
-                put_standard_errors.push((p_if_sq / pair_denom).sqrt());
+                call_standard_errors.push(error(j, &call_pair_bars, cm.val(), d_call)?);
+                put_standard_errors.push(error(j, &put_pair_bars, pm.val(), d_put)?);
             } else {
-                call_standard_errors.push((single_pair_call_diff[j] - d_call * dw0_single).abs());
-                put_standard_errors.push((single_pair_put_diff[j] - d_put * dw0_single).abs());
+                let single = |diff: f64, d: f64| {
+                    check_finite(
+                        (diff - d * dw0_single).abs(),
+                        "non-finite SPX sampling error",
+                    )
+                };
+                call_standard_errors.push(single(single_pair_call_diff[j], d_call)?);
+                put_standard_errors.push(single(single_pair_put_diff[j], d_put)?);
             }
         }
 
@@ -1901,59 +2107,44 @@ pub fn try_price_vix_strip<T: Real>(
             check_pos(k, "VIX strike must be > 0")?;
         }
         // Validate expiry within path bank horizon before computing propagator.
+        let (bank, scale) = bank.pricing_bank()?;
+        let ell = pricing_ell(&model.ell, scale);
         let (step, partial) = bank.locate_time(expiry.val())?;
 
         let max_deg = 2 * model.level;
-        let rows = build_ou_poly_sig_sparse_rows(model.lambda, model.eta, max_deg);
-        let (_, phi1_packed) = lower_tri_expm_and_phi1(&rows, vix_window)?;
+        // λ and η are frozen by the bank. Compute the large triangular
+        // propagator in scalar arithmetic unless the window itself is seeded.
+        let phi1_packed = if vix_window.has_nonzero_derivative_lanes() {
+            let rows =
+                build_ou_poly_sig_sparse_rows(model.lambda, model.eta / scale, vix_window, max_deg);
+            lower_tri_expm_and_phi1(&rows)?.1
+        } else {
+            let rows = build_ou_poly_sig_sparse_rows(
+                model.lambda.val(),
+                model.eta.val() / scale,
+                vix_window.val(),
+                max_deg,
+            );
+            lower_tri_expm_and_phi1(&rows)?
+                .1
+                .into_iter()
+                .map(T::from_f64)
+                .collect()
+        };
 
-        let n_paths = bank.n_paths;
-        let inv_n = 1.0 / (n_paths as f64);
-        let mut vix_fut_sum = T::zero();
-        let mut vix2_sum = T::zero();
-        let mut call_prices = vec![T::zero(); strikes.len()];
-        let mut put_prices = vec![T::zero(); strikes.len()];
-        let mut min_vix2 = f64::INFINITY;
-
-        for p in 0..n_paths {
+        let inv_n = 1.0 / bank.n_paths as f64;
+        let nodes = (0..bank.n_paths).map(|p| {
             let (x_t, sig_2n) = bank.path_signature(p, step, partial)?;
-            let vix2 = vix2_from_packed_phi1(&sig_2n, x_t, &phi1_packed, model.level, &model.ell);
-            let raw = vix2.val();
-            if raw < min_vix2 {
-                min_vix2 = raw;
-            }
-            let vix_t = (vix2.max_val(T::zero()) + T::from_f64(1e-30)).sqrt() * vix_scale;
-            vix_fut_sum += vix_t;
-            vix2_sum += vix2;
-            for (j, &k) in strikes.iter().enumerate() {
-                let (c, put) = smooth_vix_call_put(vix_t, k, payoff_smoothing_eps);
-                call_prices[j] += c;
-                put_prices[j] += put;
-            }
-        }
-
-        let vix_future = vix_fut_sum * inv_n;
-        let vix2_mean = vix2_sum * inv_n;
-        let vix_variance_swap_strike =
-            (vix2_mean.max_val(T::zero()) + T::from_f64(1e-30)).sqrt() * vix_scale;
-        for c in &mut call_prices {
-            *c = *c * inv_n * discount_factor;
-            check_finite(*c, "non-finite VIX call price")?;
-        }
-        for put in &mut put_prices {
-            *put = *put * inv_n * discount_factor;
-            check_finite(*put, "non-finite VIX put price")?;
-        }
-        check_finite(vix_future, "non-finite VIX future")?;
-
-        Ok(VixStripResult {
-            vix_future,
-            vix_variance_swap_strike,
+            let vix2 = vix2_from_packed_phi1(&sig_2n, x_t, &phi1_packed, model.level, &ell);
+            Ok((vix2, inv_n))
+        });
+        vix_strip_from_nodes(
+            nodes,
+            strikes,
             discount_factor,
-            call_prices,
-            put_prices,
-            min_vix2,
-        })
+            vix_scale,
+            payoff_smoothing_eps,
+        )
     })
 }
 
@@ -2060,6 +2251,7 @@ struct VixGroupCache {
 }
 
 struct JointCalibrationCache {
+    factor_scale: f64,
     d_n: usize,
     spx_groups: Vec<SpxGroupCache>,
     vix_groups: Vec<VixGroupCache>,
@@ -2072,9 +2264,9 @@ impl JointCalibrationCache {
         vix_future_quotes: &[VixFutureQuote<T>],
         vix_option_quotes: &[VixOptionQuote<T>],
     ) -> SigResult<Self> {
+        let (bank, factor_scale) = bank.pricing_bank()?;
         let d_n = signature_word_count(bank.level);
         let max_deg = 2 * bank.level;
-        let rows_f64 = build_ou_poly_sig_sparse_rows(bank.lambda, bank.eta, max_deg);
 
         let mut spx_groups: Vec<SpxGroupCache> = Vec::new();
         for (idx, q) in spx_quotes.iter().enumerate() {
@@ -2100,12 +2292,14 @@ impl JointCalibrationCache {
                     return Ok(pos);
                 }
                 let (step, partial) = bank.locate_time(expiry)?;
-                let (_, phi1_packed) = lower_tri_expm_and_phi1(&rows_f64, vix_window)?;
+                let rows =
+                    build_ou_poly_sig_sparse_rows(bank.lambda, bank.eta, vix_window, max_deg);
+                let (_, phi1_packed) = lower_tri_expm_and_phi1(&rows)?;
                 let mut q_mats = Vec::with_capacity(bank.n_paths * d_n * d_n);
                 for p in 0..bank.n_paths {
                     let (x_t, sig_2n) = bank.path_signature(p, step, partial)?;
-                    let q_p = vix2_q_matrix_f64_from_packed(&sig_2n, x_t, &phi1_packed, bank.level);
-                    q_mats.extend_from_slice(&q_p);
+                    let avg = packed_average(&sig_2n, x_t, &phi1_packed, bank.level);
+                    q_mats.extend(symmetric_vix_matrix(&avg, bank.level));
                 }
                 let pos = groups.len();
                 groups.push(VixGroupCache {
@@ -2129,6 +2323,7 @@ impl JointCalibrationCache {
         }
 
         Ok(Self {
+            factor_scale,
             d_n,
             spx_groups,
             vix_groups,
@@ -2152,54 +2347,27 @@ fn eval_joint_prices_from_cache<T: Real>(
     vix_scale: f64,
     payoff_eps: f64,
 ) -> (Vec<T>, Vec<T>, Vec<T>, f64) {
+    let scaled = pricing_ell(ell, cache.factor_scale);
+    let ell = scaled.as_ref();
     let d_n = cache.d_n;
-    let half_rho2 = rho * rho * 0.5;
     let one_m_rho2 = T::one() - rho * rho;
 
     let mut spx_out = vec![T::zero(); spx_quotes.len()];
     for g in &cache.spx_groups {
         let t_exp = T::from_f64(g.expiry);
         let df_r = (-rate * t_exp).exp();
-        let forward = spot * ((rate - div) * t_exp).exp();
+        let carry = (rate - div) * t_exp;
+        let forward = apply_log_growth(spot, carry);
         let n_paths = g.summary.n_paths;
         let inv_n = 1.0 / (n_paths as f64);
 
-        let mut i_t_vec = Vec::with_capacity(n_paths);
-        let mut eta_vec = Vec::with_capacity(n_paths);
-        let mut max_eta = f64::NEG_INFINITY;
-        for p in 0..n_paths {
-            let a_slice = &g.summary.alpha[p * d_n..(p + 1) * d_n];
-            let m_slice = &g.summary.m_mats[p * d_n * d_n..(p + 1) * d_n * d_n];
-            let mut j_t = T::zero();
-            let mut i_t = T::zero();
-            for a in 0..d_n {
-                let la = ell[a];
-                j_t += la * a_slice[a];
-                let mut m_la = T::zero();
-                let row_off = a * d_n;
-                for b in 0..d_n {
-                    m_la += ell[b] * m_slice[row_off + b];
-                }
-                i_t += la * m_la;
-            }
-            let eta_p = rho * j_t - half_rho2 * i_t;
-            max_eta = max_eta.max(eta_p.val());
-            i_t_vec.push(i_t);
-            eta_vec.push(eta_p);
-        }
-        let max_eta_t = T::from_f64(max_eta);
-        let mut w_vec = Vec::with_capacity(n_paths);
-        let mut w_sum = T::zero();
-        for &eta_p in &eta_vec {
-            let shifted = eta_p - max_eta_t;
-            let w_p = if shifted.val() > -700.0 {
-                shifted.exp()
-            } else {
-                T::zero()
-            };
-            w_sum += w_p;
-            w_vec.push(w_p);
-        }
+        let SpxWeights {
+            variances: i_t_vec,
+            weights: w_vec,
+            relative,
+            sum: w_sum,
+            ..
+        } = g.summary.conditional_weights(ell, rho, |_, _, _, _| {});
         let fwd_scale = forward / mean_path_weight(w_sum, n_paths);
         let residual_vol = spx_residual_volatility(ell, one_m_rho2, t_exp);
         for p in 0..n_paths {
@@ -2207,15 +2375,11 @@ fn eval_joint_prices_from_cache<T: Real>(
             let sigma_res = residual_vol(i_t_vec[p]);
             for &q_idx in &g.quote_indices {
                 let q = &spx_quotes[q_idx];
-                let price_p = ql_vol::black_scholes_price(
-                    s_eff_adj,
-                    q.strike,
-                    sigma_res,
-                    t_exp,
-                    T::zero(),
-                    T::zero(),
-                    q.is_call,
-                ) * df_r;
+                let gap =
+                    conditional_gap(spot, q.strike, carry, forward, s_eff_adj, relative.get(p));
+                let price_p = ql_vol::black76_price_with_difference(
+                    s_eff_adj, q.strike, gap, sigma_res, t_exp, df_r, q.is_call,
+                );
                 spx_out[q_idx] += price_p * inv_n;
             }
         }
@@ -2289,14 +2453,14 @@ fn eval_optimality_gradient_t<T: Real>(
 ) -> Vec<T> {
     let d_n = cache.d_n;
     let p_dim = theta.len();
-    let ell = &theta[0..d_n];
+    let scaled = pricing_ell(&theta[..d_n], cache.factor_scale);
+    let ell = scaled.as_ref();
     let (rho, drho_du) = if calibrate_rho {
         let th = theta[d_n].tanh();
         (th * SIG_VOL_RHO_MAX, (T::one() - th * th) * SIG_VOL_RHO_MAX)
     } else {
         (fixed_rho, T::zero())
     };
-    let half_rho2 = rho * rho * 0.5;
     let one_m_rho2 = T::one() - rho * rho;
 
     let mut grad = vec![T::zero(); p_dim];
@@ -2305,63 +2469,35 @@ fn eval_optimality_gradient_t<T: Real>(
     for g in &cache.spx_groups {
         let t_exp = T::from_f64(g.expiry);
         let df_r = (-rate * t_exp).exp();
-        let forward = spot * ((rate - div) * t_exp).exp();
+        let carry = (rate - div) * t_exp;
+        let forward = apply_log_growth(spot, carry);
         let n_paths = g.summary.n_paths;
         let inv_n = 1.0 / (n_paths as f64);
 
-        let mut i_t_vec = Vec::with_capacity(n_paths);
         let mut m_ell_vec = Vec::with_capacity(n_paths * d_n);
-        let mut eta_vec = Vec::with_capacity(n_paths);
         let mut deta_vec = Vec::with_capacity(n_paths * p_dim);
-        let mut max_eta = f64::NEG_INFINITY;
-
-        for p in 0..n_paths {
-            let a_slice = &g.summary.alpha[p * d_n..(p + 1) * d_n];
-            let m_slice = &g.summary.m_mats[p * d_n * d_n..(p + 1) * d_n * d_n];
-            let mut j_t = T::zero();
-            let mut i_t = T::zero();
-            let m_ell_start = m_ell_vec.len();
-            for a in 0..d_n {
-                j_t += ell[a] * a_slice[a];
-                let mut m_la = T::zero();
-                let row_off = a * d_n;
-                for b in 0..d_n {
-                    m_la += ell[b] * m_slice[row_off + b];
+        let SpxWeights {
+            variances: i_t_vec,
+            weights: w_vec,
+            relative,
+            sum: w_sum,
+            ..
+        } = g
+            .summary
+            .conditional_weights(ell, rho, |alpha, product, j, variance| {
+                m_ell_vec.extend_from_slice(product);
+                for a in 0..d_n {
+                    deta_vec.push(rho * alpha[a] - rho * rho * product[a]);
                 }
-                m_ell_vec.push(m_la);
-                i_t += ell[a] * m_la;
-            }
-            let eta_p = rho * j_t - half_rho2 * i_t;
-            max_eta = max_eta.max(eta_p.val());
-            for a in 0..d_n {
-                let d_eta = rho * a_slice[a] - rho * rho * m_ell_vec[m_ell_start + a];
-                deta_vec.push(d_eta);
-            }
-            if calibrate_rho {
-                let d_eta_u = (j_t - rho * i_t) * drho_du;
-                deta_vec.push(d_eta_u);
-            }
-            i_t_vec.push(i_t);
-            eta_vec.push(eta_p);
-        }
-
-        let max_eta_t = T::from_f64(max_eta);
-        let mut w_vec = Vec::with_capacity(n_paths);
-        let mut w_sum = T::zero();
+                if calibrate_rho {
+                    deta_vec.push((j - rho * variance) * drho_du);
+                }
+            });
         let mut dw_sum = vec![T::zero(); p_dim];
-        for (p, &eta_p) in eta_vec.iter().enumerate() {
-            let shifted = eta_p - max_eta_t;
-            let w_p = if shifted.val() > -700.0 {
-                shifted.exp()
-            } else {
-                T::zero()
-            };
-            w_sum += w_p;
-            let deta_off = p * p_dim;
+        for (p, &weight) in w_vec.iter().enumerate() {
             for a in 0..p_dim {
-                dw_sum[a] += w_p * deta_vec[deta_off + a];
+                dw_sum[a] += weight * deta_vec[p * p_dim + a];
             }
-            w_vec.push(w_p);
         }
 
         let inv_w_sum = T::one() / w_sum;
@@ -2403,22 +2539,18 @@ fn eval_optimality_gradient_t<T: Real>(
 
             for (loc, &q_idx) in g.quote_indices.iter().enumerate() {
                 let q = &spx_quotes[q_idx];
-                let price_p = ql_vol::black_scholes_price(
-                    s_eff_adj,
-                    q.strike,
-                    sigma_res,
-                    t_exp,
-                    T::zero(),
-                    T::zero(),
-                    q.is_call,
-                ) * df_r;
+                let gap =
+                    conditional_gap(spot, q.strike, carry, forward, s_eff_adj, relative.get(p));
+                let price_p = ql_vol::black76_price_with_difference(
+                    s_eff_adj, q.strike, gap, sigma_res, t_exp, df_r, q.is_call,
+                );
                 model_prices[loc] += price_p * inv_n;
 
                 let (db_df, db_ds) = if has_vol && s_eff_adj.val() > 0.0 {
-                    let log_ratio = if s_eff_adj.val() >= q.strike.val() {
-                        ((s_eff_adj - q.strike) / q.strike).ln_1p()
+                    let log_ratio = if gap.val().abs() <= 0.5 * q.strike.val() {
+                        (gap / q.strike).ln_1p()
                     } else {
-                        -((q.strike - s_eff_adj) / s_eff_adj).ln_1p()
+                        ql_math::scaled_math::log_ratio(s_eff_adj, q.strike)
                     };
                     let d1 = log_ratio / s_p + s_p * 0.5;
                     if d1.val().abs() > 38.0 {
@@ -2426,13 +2558,16 @@ fn eval_optimality_gradient_t<T: Real>(
                         let delta = if q.is_call { cdf } else { cdf - T::one() };
                         (delta, T::zero())
                     } else {
-                        let cdf = d1.norm_cdf();
                         let pdf = d1.norm_pdf();
-                        let delta = if q.is_call { cdf } else { cdf - T::one() };
+                        let delta = if q.is_call {
+                            d1.norm_cdf()
+                        } else {
+                            -(-d1).norm_cdf()
+                        };
                         (delta, s_eff_adj * pdf)
                     }
                 } else {
-                    let itm = s_eff_adj.val() > q.strike.val();
+                    let itm = gap.val() > 0.;
                     let delta = if q.is_call {
                         if itm { T::one() } else { T::zero() }
                     } else if itm {
@@ -2532,10 +2667,11 @@ fn eval_optimality_gradient_t<T: Real>(
         }
     }
 
-    // 3. Tikhonov ridge regularization term.
+    // 3. Tikhonov ridge regularization is in physical units.
+    scale_factor_words(&mut grad[..d_n], cache.factor_scale);
     if ridge_lambda > 0.0 {
         for a in 0..d_n {
-            grad[a] += (ell[a] - ell_prior[a]) * ridge_lambda;
+            grad[a] += (theta[a] - ell_prior[a]) * ridge_lambda;
         }
     }
 
@@ -3068,10 +3204,10 @@ pub fn try_calibrate_signature_vol_joint_ift<T: Real>(
             }
         }
 
-        // Exact 1st- and 2nd-order <T: Real> IFT lift via residual-centering Newton passes
+        // Exact arbitrary-order <T: Real> IFT lift via residual-centering Newton passes
         // on the exact optimality gradient G(theta, q) = 0.
         let mut theta_t: Vec<T> = theta_star.iter().copied().map(T::from_f64).collect();
-        let passes = if T::needs_second_order() { 2 } else { 1 };
+        let passes = T::derivative_order().max(1);
         for _ in 0..passes {
             let g_t = eval_optimality_gradient_t(
                 &cache,
@@ -3089,7 +3225,7 @@ pub fn try_calibrate_signature_vol_joint_ift<T: Real>(
                 config.vix_scale,
                 config.payoff_smoothing_eps,
             );
-            let mut active = T::needs_second_order();
+            let mut active = T::derivative_order() >= 2;
             let mut g_centered = Vec::with_capacity(p_dim);
             for gv in g_t {
                 check_finite(gv, "non-finite optimality gradient during IFT lift")?;

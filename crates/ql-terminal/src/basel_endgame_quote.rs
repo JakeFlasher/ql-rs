@@ -27,52 +27,49 @@ impl fmt::Debug for BaselEndgameWorkstation {
             .finish_non_exhaustive()
     }
 }
-fn name(i: usize) -> &'static str {
-    match i {
-        0 => "rwa_floor",
-        1 => "output_floor_binding",
-        2 => "leverage_ratio",
-        3 => "leverage_deficit",
-        4 => "hqla",
-        5 => "lcr",
-        6 => "nsfr",
-        7 => "nsfr_asset",
-        8 => "nsfr_liability",
-        9 => "capital_requirement",
-        10 => "qccp_capital",
-        11 => "rbc_standard",
-        12 => "rbc_model",
-        13 => "tem",
-        14 => "hqla_level1",
-        15 => "hqla_level2a",
-        16 => "hqla_level2b",
-        17 => "outflows",
-        18 => "inflows",
-        19 => "asf",
-        20 => "rsf",
-        21 => "pfe",
-        22 => "derivative_asset",
-        23 => "derivative_liability",
-        24 => "collateral_vm",
-        _ => "capital_buffer",
-    }
-}
+const CHANNELS: [&str; 26] = [
+    "rwa_floor",
+    "output_floor_binding",
+    "leverage_ratio",
+    "leverage_deficit",
+    "hqla",
+    "lcr",
+    "nsfr",
+    "nsfr_asset",
+    "nsfr_liability",
+    "capital_requirement",
+    "qccp_capital",
+    "rbc_standard",
+    "rbc_model",
+    "tem",
+    "hqla_level1",
+    "hqla_level2a",
+    "hqla_level2b",
+    "outflows",
+    "inflows",
+    "asf",
+    "rsf",
+    "pfe",
+    "derivative_asset",
+    "derivative_liability",
+    "collateral_vm",
+    "capital_buffer",
+];
+
 impl<const Q: usize> BaselEndgameOutputJet<Q> {
     pub fn zero() -> Self {
         Self {
-            channels: core::array::from_fn(|i| (name(i), Dual2::from_value(0.0))),
+            channels: CHANNELS.map(|name| (name, Dual2::from_value(0.))),
             branch: "none",
         }
     }
 }
 impl BaselEndgameQuoteSnapshot {
+    /// Only the winner's four reported metrics are available here. Other
+    /// channels stay zero until the originating specification is provided.
     pub fn from_report<const Q: usize>(r: &BaselEndgameBnbReport<Q>) -> Self {
-        let mut c = [("", 0.0); 26];
-        for (i, x) in c.iter_mut().enumerate() {
-            x.0 = name(i);
-        }
+        let mut c = CHANNELS.map(|name| (name, 0.));
         if let Some(w) = &r.winner {
-            c[0].1 = w.capital_requirement.val / 0.08;
             c[4].1 = w.hqla.val;
             c[5].1 = w.lcr.val;
             c[6].1 = w.nsfr.val;
@@ -90,8 +87,9 @@ impl BaselEndgameQuoteSnapshot {
         }
     }
 
-    /// Build a complete 26-channel snapshot using both the B&B winner report and
-    /// the originating Pillar-1 candidate specification.
+    /// Complete a snapshot from its originating specification. If the selected
+    /// candidate is absent, invalid or disagrees with the reported metrics,
+    /// keep the partial snapshot from [`Self::from_report`].
     pub fn from_report_and_spec<const Q: usize>(
         r: &BaselEndgameBnbReport<Q>,
         spec: &BaselEndgamePillar1Spec,
@@ -100,11 +98,18 @@ impl BaselEndgameQuoteSnapshot {
         if let Some(w) = &r.winner
             && let Some(candidate) = spec.candidates.get(w.candidate_index)
             && let Ok(eval) = ql_xva::try_evaluate_basel_endgame(candidate)
+            && spec.capital_cap.is_finite()
+            && eval.capital_requirement <= spec.capital_cap
+            && eval.capital_requirement == w.capital_requirement.val
+            && eval.branch == w.branch
+            && eval.hqla == w.hqla.val
+            && eval.lcr == w.lcr.val
+            && eval.nsfr == w.nsfr.val
         {
-            let net_deriv = (candidate.derivative_liability - candidate.derivative_asset).max(0.0);
-            let tem = candidate.total_exposure + candidate.pfe + net_deriv;
+            // Separate 2% risk-weight scenario for the designated cleared
+            // exposure. The caller has already resolved any exclusions.
             let qccp_capital = if candidate.ccp_client_cleared {
-                0.02 * 0.08 * (candidate.pfe + net_deriv)
+                0.02 * 0.08 * candidate.derivative_exposure()
             } else {
                 0.0
             };
@@ -113,16 +118,12 @@ impl BaselEndgameQuoteSnapshot {
             c[1].1 = if eval.output_floor_binding { 1.0 } else { 0.0 };
             c[2].1 = eval.leverage_ratio;
             c[3].1 = eval.leverage_deficit;
-            c[4].1 = eval.hqla;
-            c[5].1 = eval.lcr;
-            c[6].1 = eval.nsfr;
             c[7].1 = eval.nsfr_asset;
             c[8].1 = eval.nsfr_liability;
-            c[9].1 = eval.capital_requirement;
             c[10].1 = qccp_capital;
             c[11].1 = candidate.rwa_standard * 0.08;
             c[12].1 = candidate.rwa_model * 0.08;
-            c[13].1 = tem;
+            c[13].1 = candidate.leverage_exposure();
             c[14].1 = candidate.hqla_level1;
             c[15].1 = candidate.hqla_level2a;
             c[16].1 = candidate.hqla_level2b;
@@ -140,6 +141,7 @@ impl BaselEndgameQuoteSnapshot {
     }
 }
 impl DeskWorkstation {
+    /// A valid search with no candidate below or at the cap has no quote.
     pub fn with_basel_endgame_context<const Q: usize>(
         self,
         spec: &BaselEndgamePillar1Spec,
@@ -147,7 +149,10 @@ impl DeskWorkstation {
         let r = solve_basel_endgame_pillar1_bnb::<Q>(spec).map_err(|e| e.to_string())?;
         Ok(BaselEndgameWorkstation {
             desk: self,
-            snapshot: Some(BaselEndgameQuoteSnapshot::from_report_and_spec(&r, spec)),
+            snapshot: r
+                .winner
+                .as_ref()
+                .map(|_| BaselEndgameQuoteSnapshot::from_report_and_spec(&r, spec)),
         })
     }
 }

@@ -41,6 +41,332 @@ use ql_time::{
 };
 use std::sync::Arc;
 
+#[test]
+fn calibration_quotes_preserve_normal_tail_premium_in_cash_units() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let price = |payer: bool| {
+        let strike = c(if payer { 0.4 } else { -0.4 });
+        let vol = D::variable(0.01, 0);
+        let one = ql_rates::SvCheyetteSmileQuote::from_bachelier_vol(
+            &curve,
+            c(1e300),
+            1.,
+            vec![1., 2.],
+            strike,
+            vol,
+            1.,
+            payer,
+        )
+        .unwrap();
+        let two = Qg2fSvCalibrationQuote::swaption_from_bachelier_vol(
+            &curve,
+            &curve,
+            c(1e300),
+            1.,
+            vec![1., 2.],
+            strike,
+            vol,
+            1.,
+            payer,
+        )
+        .unwrap();
+        [one.market_price, two.market_price]
+    };
+    // At 40 standard deviations the unit option underflows. The figures
+    // use the Mills expansion for phi(x) - x Phi(-x) at 85-digit precision.
+    for p in price(true).into_iter().chain(price(false)) {
+        assert!((p.val / 9.128344722912466e-54 - 1.).abs() < 2e-12);
+        assert!((p.d1[0] / 1.463270250838222e-48 - 1.).abs() < 2e-12);
+        assert!((p.d2[0][0] / 2.3412324013411554e-43 - 1.).abs() < 2e-12);
+    }
+    // Both factors are finite but their product is outside f64.
+    let tail = ql_rates::SvCheyetteSmileQuote::from_bachelier_vol(
+        &FlatForwardCurve::new(Date::EPOCH, 0.),
+        10.,
+        1.,
+        vec![1., 1e308],
+        0.4,
+        0.01,
+        1.,
+        true,
+    )
+    .unwrap();
+    assert!((tail.market_price / 9.128344722912466e-45 - 1.).abs() < 2e-12);
+    // At 55 standard deviations either multiplier applied separately
+    // underflows. The joint cash premium and both vol derivatives are finite.
+    let tail = ql_rates::SvCheyetteSmileQuote::from_bachelier_vol(
+        &curve,
+        c(1e300),
+        1.,
+        vec![1., 1e300],
+        c(0.55),
+        D::variable(0.01, 0),
+        1.,
+        true,
+    )
+    .unwrap()
+    .market_price;
+    assert!((tail.val / 1.775622338709993e-63 - 1.).abs() < 2e-12);
+    assert!((tail.d1[0] / 5.376580927841703e-58 - 1.).abs() < 2e-12);
+    assert!((tail.d2[0][0] / 1.6264157306721152e-52 - 1.).abs() < 2e-12);
+}
+
+#[test]
+fn projected_cash_tails_keep_normal_and_cir_smile_risk() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let sigma = D::variable(0.01, 0);
+    let skew = D::variable(-1., 1);
+    // One payment with the bond convexity cancelled. Conditional on the
+    // integrated variance I the rate is normal with width sigma*sqrt(I).
+    // Independent CIR Laplace inversion at 80 digits gives PV, vega and
+    // volga. At alpha=0, dV/dalpha = (K/2) sigma dV/dsigma.
+    let gaussian = [
+        9.128344722912972e-54,
+        1.463270250838303e-48,
+        2.341232401341285e-43,
+    ];
+    let cir = [
+        1.8218064742386715e-51,
+        2.882097106461216e-46,
+        4.5509156435980895e-41,
+    ];
+    for (eps, target) in [(0., gaussian), (1e-12, gaussian), (0.01, cir)] {
+        let sv = SvCheyetteModel::new_constant(c(0.), sigma, skew, c(1.), c(eps), c(0.), 1.);
+        let qg = Qg2fSvModel::new(
+            c(1e-20),
+            c(0.1),
+            c(1.),
+            c(eps),
+            c(0.),
+            c(0.),
+            c(0.),
+            vec![Qg2fSvPillar::diagonal(1., sigma, c(0.), skew, c(0.))],
+        );
+        for (k, is_payer) in [(-0.4, false), (0.4, true), (-0.4, true), (0.4, false)] {
+            let one = ql_rates::SvCheyetteEuropeanSwaptionSpec {
+                notional: c(1e300),
+                expiry: 1.,
+                swap_times: vec![1., 2.],
+                strike: c(k),
+                is_payer,
+            };
+            let a = ql_rates::price_sv_cheyette_european_swaption(&sv, &curve, &one).unwrap();
+            let two = Qg2fSvEuropeanSwaptionSpec {
+                notional: one.notional,
+                expiry: one.expiry,
+                swap_times: one.swap_times,
+                strike: one.strike,
+                is_payer: one.is_payer,
+            };
+            let b = price_qg2f_sv_european_swaption(&qg, &curve, &curve, &two).unwrap();
+            for (p, [pv, vega, volga]) in [
+                (a.price, target),
+                (b.price, target),
+                (a.displaced_black_price, gaussian),
+                (b.displaced_black_price, gaussian),
+            ] {
+                for (value, want) in [
+                    (p.val, if (k > 0.) == is_payer { pv } else { 4e299 }),
+                    (p.d1[0], vega),
+                    (p.d2[0][0], volga),
+                    (p.d1[1], k * 0.005 * vega),
+                    (p.d2[0][1], k * 0.5 * (vega + 0.01 * volga)),
+                ] {
+                    assert!((value / want - 1.).abs() < 3e-12, "{value:e} vs {want:e}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_cms_reports_both_sides_in_coupon_cash_units() {
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let times = [1., 2.];
+    // The CMS payment is at the underlying maturity, with zero drift
+    // in the payment measure. The smaller side is a 10- or 40-sigma tail.
+    for (eps, k, n, accrual, expected) in [
+        (0., 0.1, 1., 1., 7.474560254589328e-27),
+        (0., -0.1, 1., 1., 7.474560254589328e-27),
+        (0., 0.4, 1e308, 2., 1.8256689445825944e-45),
+        (0.01, 0.4, 1e308, 2., 3.643612948477343e-43),
+    ] {
+        let model = Qg2fSvModel::new(
+            1e-20,
+            0.1,
+            1.,
+            eps,
+            0.,
+            0.,
+            0.,
+            vec![Qg2fSvPillar::diagonal(1., 0.01, 0., -1., 0.)],
+        );
+        let price = |side| {
+            price_qg2f_sv_cms_spread_riccati(
+                &model, &curve, &curve, n, 1., 2., accrual, &times, &times, 1., 0., 0., k, side,
+            )
+            .unwrap()
+        };
+        let cap = price(true);
+        let floor = price(false);
+        assert_eq!(cap.option_pv, floor.caplet_pv);
+        assert_eq!(floor.option_pv, cap.floorlet_pv);
+        let otm = cap.option_pv.min(floor.option_pv);
+        assert!(
+            (otm / expected - 1.).abs() < 3e-12,
+            "{otm:e} vs {expected:e}"
+        );
+        let parity = (cap.caplet_pv - cap.floorlet_pv) / n;
+        assert!((parity - accrual * (cap.projection.forward_spread - k)).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn adi_keeps_short_positive_fixings_and_exercises_at_fixed_total_variance() {
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let cfg = SvCheyetteAdiConfig {
+        n_x: 81,
+        n_v: 13,
+        ..Default::default()
+    };
+    let cfg2 = Qg2fSvAdiConfig {
+        n_x1: 81,
+        n_v: 13,
+        min_time_steps: 24,
+        ..Default::default()
+    };
+    // A one-year CMS caplet paid at the underlying maturity has the same
+    // cashflow as the one-coupon swaption. Both equal an ATM bond put.
+    let exact = 2. * 0.005_f64.norm_cdf() - 1.;
+    for t in [1e-10_f64, 9e-13, 1e-16] {
+        let sigma = 0.01 / t.sqrt();
+        let one = SvCheyetteModel::new_constant(0., sigma, 0., 1., 0., 0., 1.);
+        let two = Qg2fSvModel::new(
+            1e-20,
+            0.1,
+            1.,
+            0.,
+            0.,
+            0.,
+            0.,
+            vec![Qg2fSvPillar::gaussian(1., sigma, 0.)],
+        );
+        let times = vec![t, t + 1.];
+        let cms = SvCheyetteCmsSpec::single_rate(1., t, t + 1., 1., times.clone(), 0., true);
+        let cms2 = Qg2fSvCmsSpreadSpec::single_rate(1., t, t + 1., 1., times.clone(), 0., true);
+        let swap2 = Qg2fSvBermudanSwaptionSpec::co_terminal(1., &[t], &times, 0., true).unwrap();
+        let swap = SvCheyetteBermudanSpec {
+            notional: 1.,
+            exercise_times: vec![t],
+            swap_times: times,
+            strike: 0.,
+            is_payer: true,
+        };
+        let a = price_sv_cheyette_cms_and_spread(&one, &curve, &cms, &cfg).unwrap();
+        let b = price_qg2f_sv_cms_spread_adi(&two, &curve, &curve, &cms2, &cfg2).unwrap();
+        let u = price_sv_cheyette_bermudan_adi(&one, &curve, &swap, &cfg).unwrap();
+        let v = price_qg2f_sv_bermudan_swaption_adi(&two, &curve, &curve, &swap2, &cfg2).unwrap();
+        assert_eq!((u.n_time_steps, v.n_time_steps), (24, 24));
+        for (caplet, swaption) in [(a.caplet_pv, u.price), (b.caplet_pv, v.price)] {
+            assert!((caplet / exact - 1.).abs() < 0.002, "{t:e} {caplet}");
+            assert!((caplet - swaption).abs() < 1e-11);
+        }
+    }
+}
+
+#[test]
+fn adi_variance_mesh_includes_stationary_variance_through_the_gaussian_limit() {
+    fn price<T: Real>(v0: T, eps: T, strike: f64, nx: usize, steps: usize, rho: f64) -> [T; 2] {
+        let c = T::from_f64;
+        let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+        let one = SvCheyetteModel::new_constant(c(0.), c(0.01), c(0.), c(1.), eps, c(rho), 1.)
+            .with_initial_variance(v0);
+        let mut two = Qg2fSvModel::new(
+            c(1e-20),
+            c(0.1),
+            c(1.),
+            eps,
+            c(0.),
+            c(rho),
+            c(0.),
+            vec![Qg2fSvPillar::gaussian(1., c(0.01), c(0.))],
+        );
+        two.v0 = v0;
+        let cfg = SvCheyetteAdiConfig {
+            n_x: nx,
+            n_v: 5,
+            x_std_width: 8.,
+            min_time_steps: steps,
+            ..Default::default()
+        };
+        let cfg2 = Qg2fSvAdiConfig {
+            n_x1: nx,
+            n_x2: 5,
+            n_v: cfg.n_v,
+            x1_std_width: cfg.x_std_width,
+            x_clustering: cfg.x_clustering,
+            v_clustering: cfg.v_clustering,
+            min_time_steps: steps,
+            ..Default::default()
+        };
+        let swap = SvCheyetteBermudanSpec {
+            notional: c(1.),
+            exercise_times: vec![1.],
+            swap_times: vec![1., 2.],
+            strike: c(strike),
+            is_payer: true,
+        };
+        let swap2 =
+            Qg2fSvBermudanSwaptionSpec::co_terminal(c(1.), &[1.], &[1., 2.], c(strike), true)
+                .unwrap();
+        [
+            price_sv_cheyette_bermudan_adi(&one, &curve, &swap, &cfg)
+                .unwrap()
+                .price,
+            price_qg2f_sv_bermudan_swaption_adi(&two, &curve, &curve, &swap2, &cfg2)
+                .unwrap()
+                .price,
+        ]
+    }
+    // A one-coupon payer equals a bond put. Resolve its 4.88-sigma
+    // tail on the rate grid with only five variance nodes.
+    let z = -0.05_f64.ln_1p() / 0.01;
+    let exact = (z + 0.005).norm_cdf() - 1.05 * (z - 0.005).norm_cdf();
+    let gaussian = price(1., 0., 0.05, 301, 96, 0.);
+    for eps in [0., 1e-12, 0.01] {
+        let p = price(1., eps, 0.05, 301, 96, 0.);
+        for (pv, limit) in p.into_iter().zip(gaussian) {
+            assert!((pv / exact - 1.).abs() < 0.08, "{eps} {pv:e}");
+            if eps < 1e-10 {
+                assert!((pv / limit - 1.).abs() < 1e-11);
+            }
+        }
+    }
+
+    // At epsilon=0 a live variance or vol-of-vol still needs its full grid.
+    type D = Dual2<2>;
+    let active = price(D::variable(1., 0), D::variable(0., 1), 0.015, 51, 24, -0.5);
+    let bump = |v, e| price(v, e, 0.015, 51, 24, -0.5);
+    let h = 1e-4;
+    let base = bump(1., 0.);
+    let up = bump(1. + h, 0.);
+    let dn = bump(1. - h, 0.);
+    let hi = bump(1., h);
+    let hi2 = bump(1., 2. * h);
+    for i in 0..2 {
+        let p = active[i];
+        assert!((p.val - base[i]).abs() < 1e-15);
+        let dv = (up[i] - dn[i]) / (2. * h);
+        let de = (4. * hi[i] - hi2[i] - 3. * base[i]) / (2. * h);
+        assert!((p.d1[0] / dv - 1.).abs() < 1e-6);
+        assert!((p.d1[1] / de - 1.).abs() < 1e-6);
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 struct LinearZeroCurve<T: Real = f64> {
     ref_date: Date,
@@ -2094,6 +2420,103 @@ fn tapevar8_prefix_checkpointed_simd_aad_matches_crn_central_fd_and_constant_tap
 }
 
 #[test]
+fn two_factor_grids_check_work_before_allocating_time_steps() {
+    let curve = LinearZeroCurve::flat(0.03);
+    let model = Qg2fSvModel::new_constant(
+        0.03, 0.40, 0.008, 0.009, 0.0, 0.0, 0.0, 0.0, 0.8, 0.3, -0.5, -0.2, -0.1, 10.0,
+    );
+    let spec = Qg2fSvCmsSpreadSpec::single_rate(1., 2., 2., 1., annual_schedule(2., 5), 0.03, true);
+    let mc = Qg2fSvMcConfig {
+        min_steps: usize::MAX,
+        ..Default::default()
+    };
+    let adi = Qg2fSvAdiConfig {
+        time_steps_per_year: usize::MAX,
+        ..Default::default()
+    };
+    assert!(matches!(
+        price_qg2f_sv_cms_spread_qe_mc(&model, &curve, &curve, &spec, &mc),
+        Err(Qg2fSvError::WorkLimitExceeded(_))
+    ));
+    assert!(matches!(
+        price_qg2f_sv_cms_spread_simd_aad(&model, &curve, &curve, &spec, &mc),
+        Err(Qg2fSvError::WorkLimitExceeded(_))
+    ));
+    assert!(matches!(
+        price_qg2f_sv_cms_spread_adi(&model, &curve, &curve, &spec, &adi),
+        Err(Qg2fSvError::WorkLimitExceeded(_))
+    ));
+}
+
+#[test]
+fn projected_cash_must_be_finite_after_notional_scaling() {
+    let curve = LinearZeroCurve::flat(0.03);
+    let model = Qg2fSvModel::new_constant(
+        0.03, 0.40, 0.008, 0.009, 0.0, 0.0, 0.0, 0.0, 0.8, 0.0, -0.5, -0.2, -0.1, 10.0,
+    );
+    let times = annual_schedule(2., 5);
+    assert!(matches!(
+        price_qg2f_sv_european_swaption_strip(
+            &model,
+            &curve,
+            &curve,
+            f64::MAX,
+            2.,
+            &times,
+            &[-1.],
+            true
+        ),
+        Err(Qg2fSvError::NumericalFailure(_))
+    ));
+    assert!(matches!(
+        price_qg2f_sv_cms_spread_riccati(
+            &model,
+            &curve,
+            &curve,
+            f64::MAX,
+            2.,
+            2.,
+            1.,
+            &times,
+            &annual_schedule(2., 2),
+            1.,
+            1.,
+            0.,
+            -2.,
+            true,
+        ),
+        Err(Qg2fSvError::NumericalFailure(_))
+    ));
+}
+
+#[test]
+fn perfect_factor_correlation_requires_matching_third_loadings() {
+    let model = |a, b, c| {
+        Qg2fSvModel::new_constant(
+            0.03, 0.40, 0.01, 0.01, 0., 0., 0., 0., 0.8, 0.3, a, b, c, 10.,
+        )
+    };
+    for sign in [1., -1.] {
+        let exact = 0.5 * sign;
+        model(sign, 0.5, exact).validate().unwrap();
+        let other = exact + 1e-9;
+        for bad in [
+            model(sign, 0.5, other),
+            model(0.5, sign, other),
+            model(0.5, other, sign),
+        ] {
+            assert!(matches!(
+                bad.validate(),
+                Err(Qg2fSvError::NonPsdCorrelation { .. })
+            ));
+            let det = bad.correlation_determinant();
+            assert!(det < 0.);
+            assert!((det / -(exact - other).powi(2) - 1.).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
 fn failure_contracts_work_caps_and_zero_tape_leaks_on_err() {
     let curve = LinearZeroCurve::flat(0.03_f64);
 
@@ -3455,5 +3878,676 @@ fn adi_hv_theta_bounds_and_outward_boundary_drift_stability() {
             1.0,
             &format!("outward-drift ADI vs Riccati (rho_12={rho_12})"),
         );
+    }
+}
+
+#[test]
+fn projected_variance_integrates_the_product_of_factor_loadings_and_variance() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let swap = [1., 2.];
+    for (kappa, theta, v0) in [
+        (0.01, 0.12, 2.),
+        (0.1, 1.2, 0.1),
+        (0.5, 1., 5.),
+        (2., 4., 0.01),
+    ] {
+        let v = D::variable(v0, 0);
+        let speed = D::variable(theta, 1);
+        let one = SvCheyetteModel::new_constant(c(kappa), c(0.01), c(0.), speed, c(0.), c(0.), 1.)
+            .with_initial_variance(v);
+        let two = Qg2fSvModel::new_constant(
+            c(kappa),
+            c(3.),
+            c(0.01),
+            c(0.02),
+            c(0.),
+            c(0.),
+            c(0.),
+            c(0.),
+            speed,
+            c(0.),
+            c(-0.3),
+            c(0.),
+            c(0.),
+            1.,
+        )
+        .with_initial_variance(v);
+        let p = project_sv_cheyette_swaption(&one, &curve, 1., &swap).unwrap();
+        let q = project_qg2f_sv_swaption(&two, &curve, &curve, 1., &swap).unwrap();
+
+        // For a flat zero curve and a single coupon the swap-rate loading
+        // is the bond loading. Integrate the Gaussian covariance independently.
+        let mut var1 = c(0.);
+        let mut var2 = c(0.);
+        let n = 2048;
+        for i in 0..=n {
+            let t = i as f64 / n as f64;
+            let load = |a: f64| -(-a).exp_m1() / a * (-a * (1. - t)).exp();
+            let x = 0.01 * load(kappa);
+            let y = 0.02 * load(3.);
+            let weight = if i == 0 || i == n {
+                1.
+            } else if i % 2 == 1 {
+                4.
+            } else {
+                2.
+            };
+            let variance = (c(1.) + (v - c(1.)) * (-speed * t).exp()) * (weight / (3. * n as f64));
+            var1 += variance * (x * x);
+            var2 += variance * (x * x + y * y - 0.6 * x * y);
+        }
+        for (got, want) in [
+            (p.total_normal_variance, var1),
+            (q.total_normal_variance, var2),
+        ] {
+            for (a, b) in [
+                (got.val, want.val),
+                (got.d1[0], want.d1[0]),
+                (got.d1[1], want.d1[1]),
+                (got.d2[0][1], want.d2[0][1]),
+                (got.d2[1][1], want.d2[1][1]),
+            ] {
+                assert!(
+                    (a - b).abs() < 2e-15,
+                    "kappa={kappa}, theta={theta}, v0={v0}, got {a} expected {b}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_variance_avoids_overflow_at_fast_cir_reversion() {
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let one =
+        SvCheyetteModel::new_constant(0.1, 0.01, 0., 1000., 0., 0., 1.).with_initial_variance(2.);
+    let two = Qg2fSvModel::new_constant(
+        0.1, 0.2, 0.01, 0., 0., 0., 0., 0., 1000., 0., 0., 0., 0., 1.,
+    )
+    .with_initial_variance(2.);
+    let exact = 1e-4 * (-(-0.2_f64).exp_m1() / 0.2 + (-0.2_f64).exp() / (1000. - 0.2));
+    assert!((one.deterministic_y_bar(1.) - exact).abs() < 1e-18);
+    assert!((two.lyapunov_y_bar(1.)[0] - exact).abs() < 1e-18);
+    let g = -(-0.1_f64).exp_m1() / 0.1;
+    let p = project_sv_cheyette_swaption(&one, &curve, 1., &[1., 2.]).unwrap();
+    let q = project_qg2f_sv_swaption(&two, &curve, &curve, 1., &[1., 2.]).unwrap();
+    for variance in [p.total_normal_variance, q.total_normal_variance] {
+        assert!((variance - exact * g * g).abs() < 1e-18);
+    }
+}
+
+#[test]
+fn affine_bonds_and_swap_projections_preserve_representable_discount_ratios() {
+    #[derive(Debug)]
+    struct StepCurve(f64);
+    impl YieldTermStructure<f64> for StepCurve {
+        fn reference_date(&self) -> Date {
+            Date::EPOCH
+        }
+        fn discount_factor(&self, t: f64) -> f64 {
+            if t <= 0. { 1. } else { self.0 }
+        }
+        fn zero_rate(&self, t: f64) -> f64 {
+            if t <= 0. { 0. } else { -self.0.ln() / t }
+        }
+        fn instantaneous_forward(&self, _: f64) -> f64 {
+            0.
+        }
+    }
+    let one = SvCheyetteModel::new_constant(0.05, 0.01, 0.2, 1.5, 0., 0., 1.);
+    let two = Qg2fSvModel::new_constant(
+        0.05, 0.2, 0.01, 0., 0.2, 0., 0., 0., 1.5, 0., 0., 0., 0., 1.,
+    );
+    let schedule = [1., 2.];
+    let price = |scale| {
+        let c = StepCurve(scale);
+        let p = price_sv_cheyette_european_swaption_strip(
+            &one,
+            &c,
+            1. / scale,
+            1.,
+            &schedule,
+            &[0.],
+            true,
+        )
+        .unwrap();
+        let q = price_qg2f_sv_european_swaption_strip(
+            &two,
+            &c,
+            &c,
+            1. / scale,
+            1.,
+            &schedule,
+            &[0.],
+            true,
+        )
+        .unwrap();
+        let f = two
+            .forward_zero_coupon_bond(&c, &c, 1., 2., [0.; 2], [0.; 3])
+            .unwrap();
+        assert_eq!(f, 1.);
+        assert_eq!(
+            one.swap_rate_and_annuity(&c, 0., &schedule, 0., 0.)
+                .unwrap(),
+            (0., scale)
+        );
+        assert_eq!(
+            two.swap_rate_and_annuity(&c, &c, 0., &schedule, [0.; 2], [0.; 3])
+                .unwrap(),
+            (0., scale)
+        );
+        [p.1[0], q.1[0]]
+    };
+    let base = price(1.);
+    for scale in [1e-200, 1e-20, 1e200] {
+        for (p, q) in price(scale).into_iter().zip(base) {
+            assert!((p / q - 1.).abs() < 1e-13);
+        }
+    }
+    let short = StepCurve(0.75);
+    for p in [
+        one.zero_coupon_bond(&short, 0., 1e-16, 0., 0.).unwrap(),
+        two.zero_coupon_bond(&short, 0., 1e-16, [0.; 2], [0.; 3])
+            .unwrap(),
+        two.forward_zero_coupon_bond(&StepCurve(0.5), &short, 0., 1e-16, [0.; 2], [0.; 3])
+            .unwrap(),
+    ] {
+        assert_eq!(p, 0.75);
+    }
+    assert!(one.zero_coupon_bond(&short, 0., -1e-16, 0., 0.).is_err());
+    assert!(
+        two.zero_coupon_bond(&short, 0., -1e-16, [0.; 2], [0.; 3])
+            .is_err()
+    );
+    let c = StepCurve(1e-200);
+    let g = one.g_factor(0., 1.);
+    let bonds = |exponent: f64| {
+        let x = -exponent / g;
+        (
+            one.zero_coupon_bond(&c, 0., 1., x, 0.),
+            two.zero_coupon_bond(&c, 0., 1., [x, 0.], [0.; 3]),
+        )
+    };
+    let (a, b) = bonds(720.);
+    for p in [a.unwrap(), b.unwrap()] {
+        assert!((p.ln() - (720. + c.0.ln())).abs() < 3e-13);
+    }
+    for exponent in [-1400., 1400.] {
+        let (a, b) = bonds(exponent);
+        assert!(a.is_err() && b.is_err());
+    }
+}
+
+#[test]
+fn projected_prices_keep_representable_cash_scales_and_small_positive_volatility() {
+    for (n, sigma, r) in [(1e308, 0.01, 0.01), (100., 0.01, 1e-11), (1e16, 1e-16, 0.)] {
+        let curve = FlatForwardCurve::new(Date::EPOCH, r);
+        let one = SvCheyetteModel::new_constant(0., sigma, 4., 1., 0., 0., 1.);
+        let two = Qg2fSvModel::new_constant(
+            0.1, 0.2, sigma, sigma, 4., 0., 0., 4., 1., 0., 0., 0., 0., 1.,
+        );
+        let swap = vec![1., 2., 3.];
+        let p = project_sv_cheyette_swaption(&one, &curve, 1., &swap).unwrap();
+        let q = project_qg2f_sv_swaption(&two, &curve, &curve, 1., &swap).unwrap();
+        let (_, pv1) = price_sv_cheyette_european_swaption_strip(
+            &one,
+            &curve,
+            n,
+            1.,
+            &swap,
+            &[p.forward_swap_rate],
+            true,
+        )
+        .unwrap();
+        let report = price_qg2f_sv_european_swaption(
+            &two,
+            &curve,
+            &curve,
+            &Qg2fSvEuropeanSwaptionSpec {
+                notional: n,
+                swap_times: swap,
+                expiry: 1.,
+                strike: q.forward_swap_rate,
+                is_payer: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.displaced_black_price, report.price);
+        for (pv, f, a, vol, logvol, skew) in [
+            (
+                pv1[0],
+                p.forward_swap_rate,
+                p.annuity,
+                p.effective_normal_vol,
+                p.effective_lognormal_vol,
+                p.effective_skew_alpha,
+            ),
+            (
+                report.price,
+                q.forward_swap_rate,
+                q.annuity,
+                q.effective_normal_vol,
+                q.effective_lognormal_vol,
+                q.effective_skew_alpha,
+            ),
+        ] {
+            assert!(skew > 3.);
+            if f > 0. {
+                assert!((logvol * f / vol - 1.).abs() < 1e-15);
+            }
+            let expected =
+                n * (a * ql_math::erf(skew * vol / (2. * std::f64::consts::SQRT_2)) / skew);
+            assert!((pv / expected - 1.).abs() < 1e-13, "{pv} vs {expected}");
+        }
+    }
+}
+
+#[test]
+fn fast_variance_reversion_preserves_gaussian_cms_and_simd_risk() {
+    use ql_rates::{SvCheyetteQeMcConfig, price_sv_cheyette_cms_qe_mc};
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let one = SvCheyetteCmsSpec::single_rate(1., 1., 1., 1., vec![1., 2.], 0., true);
+    let two = Qg2fSvCmsSpreadSpec::single_rate(1., 1., 1., 1., vec![1., 2.], 0., true);
+    let config = Qg2fSvMcConfig {
+        n_eval_paths: 512,
+        min_steps: 2,
+        steps_per_year: 2,
+        ..Default::default()
+    };
+    let one_config = SvCheyetteQeMcConfig {
+        n_paths: config.n_eval_paths,
+        min_steps: config.min_steps,
+        steps_per_year: config.steps_per_year,
+        ..Default::default()
+    };
+    let simulate = |theta, eps| {
+        let model = Qg2fSvModel::new_constant(
+            0.05, 0.2, 0.01, 0., 0., 0., 0., 0., theta, eps, 0., 0.9, 0., 1.,
+        );
+        let pv = price_qg2f_sv_cms_spread_qe_mc(&model, &curve, &curve, &two, &config)
+            .unwrap()
+            .option_pv;
+        (model, pv)
+    };
+
+    // V0 = long-run mean = 1. At zero vol of vol every step is Gaussian
+    // and changing the speed must leave even a fixed set of paths unchanged.
+    let slow = simulate(0.1, 0.).1;
+    let (model, fast) = simulate(1000., 0.);
+    assert!((slow - fast).abs() < 1e-14);
+    let risk = price_qg2f_sv_cms_spread_simd_aad(&model, &curve, &curve, &two, &config).unwrap();
+    assert!((risk.price - fast).abs() < 1e-14);
+    assert!(risk.d_theta_v.abs() < 1e-14);
+
+    let width = 1e-4;
+    let scalar = |eps| {
+        let model = SvCheyetteModel::new_constant(0.05, 0.01, 0., 1000., eps, 0.9, 1.);
+        price_sv_cheyette_cms_qe_mc(&model, &curve, &one, &one_config)
+            .unwrap()
+            .option_pv
+    };
+    let live = simulate(1000., width).1;
+    assert!((scalar(0.) - fast).abs() < 1e-14);
+    assert!((scalar(width) - live).abs() < 1e-12);
+    assert!(((live - fast) / width - risk.d_epsilon_v).abs() < 1e-9);
+}
+
+fn gaussian_models_with_volatility_jump<T: Real>(
+    rate: f64,
+    next: f64,
+    sigma: T,
+) -> (SvCheyetteModel<T>, Qg2fSvModel<T>) {
+    let c = T::from_f64;
+    let one = SvCheyetteModel::new(
+        c(rate),
+        c(1.),
+        c(0.),
+        c(0.),
+        vec![
+            SvCheyettePillar {
+                time: 1.,
+                sigma: c(1e-8),
+                skew_b: c(0.),
+            },
+            SvCheyettePillar {
+                time: next,
+                sigma,
+                skew_b: c(0.),
+            },
+        ],
+    );
+    let two = Qg2fSvModel::new(
+        c(rate),
+        c(0.2),
+        c(1.),
+        c(0.),
+        c(0.),
+        c(0.),
+        c(0.),
+        vec![
+            Qg2fSvPillar::gaussian(1., c(1e-8), c(0.)),
+            Qg2fSvPillar::gaussian(next, sigma, c(0.)),
+        ],
+    );
+    (one, two)
+}
+
+#[test]
+fn projected_variance_uses_the_right_closed_pillar_even_when_midpoint_rounds_left() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let rate = 0.1_f64;
+    let next = 1_f64.next_up();
+    let sigma = D::variable(1., 0);
+    let (one, two) = gaussian_models_with_volatility_jump(rate, next, sigma);
+    for e in [1., next, 1. + 1. / 365.] {
+        let dates = [e, 2.];
+        let first = project_sv_cheyette_swaption(&one, &curve, e, &dates).unwrap();
+        let second = project_qg2f_sv_swaption(&two, &curve, &curve, e, &dates).unwrap();
+        // Direct integral of sigma² exp(-2 kappa (expiry - t)), then
+        // transform the short-rate variance by the single coupon loading.
+        let integral = |t: f64| -(-2. * rate * t).exp_m1() / (2. * rate);
+        let width = rate * (2. - e);
+        let loading = -(-width).exp_m1() / width;
+        let y = 1e-16 * integral(1.) * (-2. * rate * (e - 1.)).exp() + integral(e - 1.);
+        for v in [first.total_normal_variance, second.total_normal_variance] {
+            assert!(
+                (v.val / (loading * loading * y) - 1.).abs() < 5e-14,
+                "{e} {v:?}"
+            );
+            let risk = 2. * loading * loading * integral(e - 1.);
+            assert!((v.d[0] - risk).abs() <= 5e-14 * risk);
+        }
+    }
+}
+
+#[test]
+fn projected_gaussian_fast_decay_keeps_the_final_interval() {
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    for k in [200., 500., 1000.] {
+        let one = SvCheyetteModel::new_constant(k, 0.01, 0., 1., 0., 0., 1.);
+        let two =
+            Qg2fSvModel::new_constant(k, 2. * k, 0.01, 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.);
+        let first = project_sv_cheyette_swaption(&one, &curve, 1., &[1., 2.]).unwrap();
+        let second = project_qg2f_sv_swaption(&two, &curve, &curve, 1., &[1., 2.]).unwrap();
+        for (v, alpha) in [
+            (first.total_normal_variance, first.effective_skew_alpha),
+            (second.total_normal_variance, second.effective_skew_alpha),
+        ] {
+            // Both the unit-coupon loading and its exponential variance
+            // integral have reached their large-k limits to machine precision.
+            assert!((v / (0.5e-4 / k.powi(3)) - 1.).abs() < 2e-14, "{k}: {v:e}");
+            assert!((alpha - 1.).abs() < 2e-14, "{k}: {alpha:e}");
+        }
+    }
+}
+
+#[test]
+fn projected_skew_and_cms_correlation_are_invariant_to_common_volatility_units() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let projected = |sigma: f64| {
+        let b = D::variable(4., 0);
+        let one = SvCheyetteModel::new_constant(c(0.1), c(sigma), b, c(1.), c(0.), c(0.), 1.);
+        let mut two = Qg2fSvModel::new_constant(
+            c(0.1),
+            c(0.5),
+            c(sigma),
+            c(0.),
+            b,
+            c(0.),
+            c(0.),
+            c(0.),
+            c(1.),
+            c(0.),
+            c(0.),
+            c(0.),
+            c(0.),
+            1.,
+        );
+        let dates = [1., 2.];
+        let first = project_sv_cheyette_swaption(&one, &curve, 1., &dates).unwrap();
+        let second = project_qg2f_sv_swaption(&two, &curve, &curve, 1., &dates).unwrap();
+        two.pillars[0].sigma_2 = c(sigma);
+        let spread = project_qg2f_sv_cms_spread(
+            &two,
+            &curve,
+            &curve,
+            1.,
+            1.5,
+            &[1., 2., 3., 4., 5., 6.],
+            &dates,
+            c(1.),
+            c(1.),
+            c(0.),
+        )
+        .unwrap();
+        [
+            first.effective_skew_alpha,
+            second.effective_skew_alpha,
+            spread.effective_skew_alpha,
+            spread.swap_rate_correlation,
+        ]
+    };
+    let expected = projected(0.01);
+    assert!(expected[3].val < 0.99);
+    for sigma in [1e-12, 1e-80, 1e-100] {
+        for (actual, base) in projected(sigma).into_iter().zip(expected) {
+            assert!(
+                (actual.val - base.val).abs() < 5e-13,
+                "{sigma:e} {actual:?} vs {base:?}"
+            );
+            assert!((actual.d1[0] - base.d1[0]).abs() < 5e-13);
+        }
+    }
+}
+
+#[test]
+fn cheyette_grid_distinguishes_an_active_last_pillar_from_an_exact_tie() {
+    use ql_rates::{SvCheyetteQeMcConfig, price_sv_cheyette_cms_qe_mc};
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let (one, two) = gaussian_models_with_volatility_jump(0.1, 2., 1.);
+    let cfg = Qg2fSvMcConfig {
+        n_eval_paths: 2048,
+        min_steps: 2,
+        steps_per_year: 2,
+        ..Default::default()
+    };
+    let cfg1 = SvCheyetteQeMcConfig {
+        n_paths: cfg.n_eval_paths,
+        min_steps: 2,
+        steps_per_year: 2,
+        ..Default::default()
+    };
+    for e in [1_f64, 1_f64.next_up(), 1. + 1e-13, 1. + 1. / 365.] {
+        let dates = vec![e, 2.];
+        let f = SvCheyetteCmsSpec::single_rate(1., e, 2., 2. - e, dates.clone(), 0., true);
+        let g = Qg2fSvCmsSpreadSpec::single_rate(1., e, 2., 2. - e, dates.clone(), 0., true);
+        let scalar = price_sv_cheyette_cms_qe_mc(&one, &curve, &f, &cfg1).unwrap();
+        let simd = price_qg2f_sv_cms_spread_qe_mc(&two, &curve, &curve, &g, &cfg).unwrap();
+        let risk = price_qg2f_sv_cms_spread_simd_aad(&two, &curve, &curve, &g, &cfg).unwrap();
+        // One accrual period with payment at its end gives a put on
+        // the terminal bond. The flat zero curve makes it ATM.
+        let sd = one.deterministic_y_bar(e).sqrt() * one.g_factor(e, 2.);
+        let expected = ql_math::erf(sd / (2. * std::f64::consts::SQRT_2));
+        assert!(
+            (scalar.option_pv - expected).abs() <= 5. * scalar.option_std_error,
+            "{e} {scalar:?}"
+        );
+        assert!((simd.option_pv - scalar.option_pv).abs() < 1e-15);
+        assert!((risk.price - simd.option_pv).abs() < 1e-15);
+        if e == 1. {
+            assert_eq!(risk.d_pillars[1].d_sigma_1, 0.);
+        } else {
+            assert!(risk.d_pillars[1].d_sigma_1 > 0.);
+        }
+        let exercise = SvCheyetteBermudanSpec {
+            notional: 1.,
+            exercise_times: vec![e],
+            swap_times: dates,
+            strike: 0.,
+            is_payer: true,
+        };
+        let mesh = SvCheyetteAdiConfig {
+            n_x: 7,
+            n_v: 5,
+            time_steps_per_year: 2,
+            min_time_steps: 2,
+            ..Default::default()
+        };
+        let adi = price_sv_cheyette_bermudan_adi(&one, &curve, &exercise, &mesh).unwrap();
+        assert_eq!(adi.n_time_steps, if e == 1. { 2 } else { 4 });
+    }
+}
+
+#[test]
+fn calibration_groups_only_equal_expiries_and_schedules_and_keeps_each_seed() {
+    use ql_rates::{
+        SvCheyetteCalibrationConfig, SvCheyetteSmileQuote, calibrate_sv_cheyette_swaption_smile,
+    };
+
+    type D = Dual<4>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let mut one = SvCheyetteCalibrationConfig::new(c(0.), c(1.5), vec![1.]);
+    one.initial_sigmas = vec![0.012];
+    one.initial_skews = vec![-1.];
+    one.initial_epsilon_v = 0.;
+    one.calibrate_skews = false;
+    one.calibrate_epsilon_v = false;
+    one.calibrate_rho_xv = false;
+    let mut two = Qg2fSvCalibrationConfig::new(c(1e-20), c(0.2), c(1.5), vec![1.]);
+    two.initial_sigma_1 = one.initial_sigmas.clone();
+    two.initial_sigma_2 = vec![0.];
+    two.initial_b_11 = one.initial_skews.clone();
+    two.initial_epsilon_v = 0.;
+    two.calibrate_sigma_2 = false;
+    two.calibrate_epsilon_v = false;
+    two.calibrate_rho_12 = false;
+    two.calibrate_rho_1v = false;
+    // At zero rates and zero mean reversion the ATM premium per unit
+    // accrual is sigma * sqrt(expiry / (2π)), to rounding at these tenors.
+    let fit = |dates: [(f64, f64); 2], notional: f64| {
+        let q = [0, 1].map(|i| {
+            let (expiry, end) = dates[i];
+            SvCheyetteSmileQuote {
+                notional: D::variable(notional, i + 2),
+                expiry,
+                swap_times: vec![1., end],
+                strike: D::variable(0., i),
+                market_price: c(notional
+                    * (end - 1.)
+                    * 0.01
+                    * (expiry / std::f64::consts::TAU).sqrt()),
+                weight: 1.,
+                is_payer: true,
+            }
+        });
+        let a = calibrate_sv_cheyette_swaption_smile(&curve, &q, &one).unwrap();
+        let q = q.map(|q| Qg2fSvCalibrationQuote {
+            notional: q.notional,
+            instrument: Qg2fSvCalibrationInstrument::EuropeanSwaption {
+                expiry: q.expiry,
+                swap_times: q.swap_times,
+                strike: q.strike,
+                is_payer: q.is_payer,
+            },
+            market_price: q.market_price,
+            weight: q.weight,
+        });
+        let b = calibrate_qg2f_sv(&curve, &curve, &q, &two).unwrap();
+        [a.model.pillars[0].sigma, b.model.pillars[0].sigma_1]
+    };
+    for (dates, n) in [
+        ([(1e-14, 2.), (4e-14, 2.)], 1e8),
+        ([(1e-14, 1. + 1e-14), (1e-14, 1. + 4e-14)], 1e20),
+    ] {
+        for order in [dates, [dates[1], dates[0]]] {
+            for sigma in fit(order, n) {
+                assert!((sigma.val - 0.01).abs() < 1e-13, "{order:?} {sigma:?}");
+            }
+        }
+    }
+    for sigma in fit([(1., 2.); 2], 1e8) {
+        for i in [0, 1] {
+            assert!((sigma.d[i] - std::f64::consts::TAU.sqrt() / 4.).abs() < 1e-13);
+            assert!((sigma.d[i + 2] + 5e-11).abs() < 1e-22);
+        }
+    }
+}
+
+#[test]
+fn nearly_offsetting_gaussian_factors_preserve_variance_and_cir_risk() {
+    type D = Dual2<4>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let rule = ql_math::quadrature::gauss_legendre(16);
+    let k1 = c(0.1);
+    let initial = D::variable(1., 1);
+    let epsilon = D::variable(0., 2);
+    // The skew derivatives use the analytic OU covariances at 85 digits,
+    // integrated over each quarter and evaluated at its midpoint for skew.
+    for (delta, rho, r, skew_slope) in [
+        (1e-8, -1., 0., 9.709408243248624e15),
+        (1e-10, (-1_f64).next_up(), 0., 2.1503240606878928e11),
+        (1e-6, -0.999999, 0.0003, 1.0730335974482246),
+    ] {
+        let k2 = D::variable(0.1 + delta, 0);
+        let mut model = Qg2fSvModel::new(
+            k1,
+            k2,
+            c(1.),
+            epsilon,
+            c(rho),
+            c(r),
+            c(r),
+            vec![Qg2fSvPillar::gaussian(1., c(0.01), c(0.01))],
+        )
+        .with_initial_variance(initial);
+        model.pillars[0].b_11 = D::variable(0., 3);
+        let p = project_qg2f_sv_swaption(&model, &curve, &curve, 1., &[1., 2.]).unwrap();
+
+        // For one annual payment the bond ratio is lognormal and alpha
+        // is exactly one. Integrate the difference of the two bond loadings
+        // directly, with the frozen annuity drift on each quarter-year.
+        let bond = |k: D, t: f64| -(-k * t).exp_m1() / k;
+        let (g1, g2) = (bond(k1, 1.), bond(k2, 1.));
+        let gap = k2 - k1;
+        let dg = (gap * g1 + (-k1).exp() * (-gap).exp_m1()) / k2;
+        let mut expected = c(0.);
+        let mut level = initial;
+        for i in 0..4 {
+            let start = 0.25 * f64::from(i);
+            let delay = 2. - start - 0.125;
+            let drift = c(1.) + epsilon * (0.01 * r) * (bond(k1, delay) + bond(k2, delay));
+            let mean = |u: f64| level * (-drift * u).exp() + bond(drift, u);
+            for (&z, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let t = (1. + z) * 0.125;
+                let u = 1. - start - t;
+                let diff = dg - g2 * (-gap * u).exp_m1();
+                let variance = diff * diff + g1 * g2 * (-gap * u).exp() * (2. * (1. + rho));
+                expected += mean(t) * (-k1 * (2. * u)).exp() * variance * (0.125 * w * 1e-4);
+            }
+            level = mean(0.25);
+        }
+        let v = p.total_normal_variance;
+        for (a, e) in [
+            (v.val, expected.val),
+            (v.d1[0], expected.d1[0]),
+            (v.d1[1], expected.d1[1]),
+            (v.d1[2], expected.d1[2]),
+            (v.d2[0][0], expected.d2[0][0]),
+        ] {
+            assert!(
+                (a - e).abs() <= 2e-10 * e.abs(),
+                "{delta:e} {rho}: {a:e} expected {e:e}"
+            );
+        }
+        assert!((p.effective_skew_alpha.val - 1.).abs() < 1e-12);
+        assert!((p.effective_skew_alpha.d1[3] / skew_slope - 1.).abs() < 2e-12);
     }
 }

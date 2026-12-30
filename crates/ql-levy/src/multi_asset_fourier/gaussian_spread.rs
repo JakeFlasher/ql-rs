@@ -1,6 +1,5 @@
 use super::{
-    BsSpreadRates, SeedWindow, SpreadOptionSpec, bs_small_cond_term, ln_ratio_near_one,
-    raw_unit_cumulants,
+    BsSpreadRates, SeedWindow, SpreadOptionSpec, bs_small_cond_term, pricing_unit_cumulants,
 };
 use crate::LevyModel;
 use ql_ad::Real;
@@ -65,7 +64,7 @@ fn unit_diffusion_vol_and_raw_var<T: Real, M: LevyModel<T>>(model: &M) -> (T, Op
     if let Some(sig) = model.gaussian_diffusion_vol() {
         (sig, None)
     } else {
-        let c2 = raw_unit_cumulants(model).1;
+        let c2 = pricing_unit_cumulants(model).1;
         (c2.sqrt(), Some(c2))
     }
 }
@@ -434,7 +433,7 @@ fn eval_tiny_leg_cv_spread_price<T: Real>(inp: TinyLegCvInputs<T>) -> Option<T> 
         return None;
     }
 
-    let r0 = ln_ratio_near_one(inp.f_act, inp.k0);
+    let r0 = ql_math::scaled_math::log_ratio(inp.f_act, inp.k0);
     let c0 = r0 - inp.s_act * 0.5;
     let c0_f = c0.val();
     let beta_f = inp.beta_act.val();

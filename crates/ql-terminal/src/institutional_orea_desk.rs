@@ -8,7 +8,7 @@
 //! 3. 8-lane SIMD prefix-checkpointed computation-graph reverse-mode AAD XVA Greeks
 //!    (`CgXvaEngine::try_compute_cg_xva_simd_aad_greeks`).
 //! 4. Multi-curve portfolio DAG (`MultiCurvePortfolioDag`), full-reval vs second-order Taylor
-//!    P&L Explain (`PnlExplainEngine::explain_clean`), exact zero-to-par conversion
+//!    P&L Explain ([`PnlExplainEngine::explain_stress`]), exact zero-to-par conversion
 //!    (`ZeroToParConverter`), and Basel/Kupiec/Christoffersen/Acerbi-Szekely market-risk
 //!    backtesting (`MarketRiskBacktester`).
 //! 5. Live structured quotes: [`DeliverableSwapFuture`], [`RiskParticipationAgreement`],
@@ -16,6 +16,7 @@
 //!    [`DatedPairwiseVarianceSwap`].
 
 use crate::ScenarioKind;
+use crate::cross_asset_dim_tarf_desk::{DeskShocks, shift_curve_quotes};
 use crate::desk_frame::{DEFAULT_REF_DATE, DeskBoxFrame};
 use crate::prelude::*;
 use std::collections::BTreeMap;
@@ -384,7 +385,7 @@ impl InstitutionalOreaSnapshot {
             "[1] ISDA CRIF SIMM v2.8 vs BCBS-IOSCO IM SCHEDULE (USD)"
         ));
         frame.put(format_args!(
-            "  CRIF Rows: {:>2}  | Call SIMM: {:>10.2}  Schedule: {:>10.2}  Diff: {:>+10.2} ({})",
+            "  CRIF Rows: {:>2} | Call SIMM: {:>10.2} Schedule: {:>10.2} Diff: {:>+10.2} ({})",
             self.crif_record_count,
             c.call_simm_im,
             c.call_schedule_im,
@@ -392,7 +393,7 @@ impl InstitutionalOreaSnapshot {
             tag(c.call_simm_is_lower)
         ));
         frame.put(format_args!(
-            "  NGR: {:>6.3}    | Post SIMM: {:>10.2}  Schedule: {:>10.2}  Diff: {:>+10.2} ({})",
+            "  NGR: {:>6.3}   | Post SIMM: {:>10.2} Schedule: {:>10.2} Diff: {:>+10.2} ({})",
             self.im_schedule_report.ngr,
             c.post_simm_im,
             c.post_schedule_im,
@@ -626,7 +627,7 @@ impl InstitutionalOreaDesk {
         self.last_snapshot.as_ref()
     }
     pub fn scenario_market(&self) -> MultiCurveMarketSnapshot {
-        apply_scenario_shock(&self.base_market, self.scenario)
+        DeskShocks::OreaXva.apply(&self.base_market, self.scenario)
     }
 
     /// Evaluate the active scenario and cache the validated [`InstitutionalOreaSnapshot`].
@@ -636,6 +637,9 @@ impl InstitutionalOreaDesk {
         Ok(snap)
     }
     /// Evaluate an explicit [`MultiCurveMarketSnapshot`] through all five desk engines.
+    /// Normal and unchanged markets use the synthetic daily move for P&L.
+    /// Other stress markets are compared with the desk's base on the same date.
+    /// Fixed-quote model and convention changes go to unexplained P&L.
     pub fn evaluate_market(
         &mut self,
         market: &MultiCurveMarketSnapshot,
@@ -667,15 +671,13 @@ impl InstitutionalOreaDesk {
         validate_market_parameters(market)?;
 
         let (cpty_h, own_h, fspec, stress_mult) = self.scenario_risk_params();
-        let same = snapshot_factor_vector(market) == snapshot_factor_vector(&self.base_market);
-        let pnl_base = if self.scenario == ScenarioKind::Normal || same {
-            apply_daily_rewind(market)
-        } else {
-            self.base_market.clone()
-        };
+        let daily_base = (self.scenario == ScenarioKind::Normal
+            || market.same_snapshot(&self.base_market))
+        .then(|| apply_daily_rewind(market));
+        let pnl_base = daily_base.as_ref().unwrap_or(&self.base_market);
 
         let pnl_explain =
-            PnlExplainEngine::new().explain_clean(dag, &self.trades, &pnl_base, market)?;
+            PnlExplainEngine::new().explain_stress(dag, &self.trades, pnl_base, market)?;
         let target = dag.evaluate_with_quote_hessian(&self.trades, market)?;
         let usd_grp = dag.cached_curve_group(0).ok_or("missing USD curve group")?;
         let eur_grp = dag.cached_curve_group(1).ok_or("missing EUR curve group")?;
@@ -722,15 +724,7 @@ impl InstitutionalOreaDesk {
             &sets,
             &self.exposure_times,
         )?;
-        let undisc_owned;
-        let undisc = match amc.value_mode {
-            CamCubeValueMode::UndiscountedDomesticMtm => &amc.cube,
-            CamCubeValueMode::NumeraireDeflatedDomestic => {
-                undisc_owned = amc.undiscounted_cube();
-                &undisc_owned
-            }
-        };
-        let trade_cubes = split_single_slice_trade_cubes(undisc)?;
+        let trade_cubes = undiscounted_trade_cubes(&amc)?;
         let mut col_cfg = self.collateral_config.clone();
         col_cfg.accrual_rate = (-usd_disc.discount_factor(1.0).ln()).clamp(0.0, 0.25);
         let col_sim = simulate_collateral_account_from_trade_cubes(&trade_cubes, &col_cfg)?;
@@ -936,29 +930,37 @@ fn validate_market_parameters(m: &MultiCurveMarketSnapshot) -> Result<(), Instit
     )
 }
 
-fn split_single_slice_trade_cubes(
-    c: &NpvCube<f64>,
+pub(super) fn undiscounted_trade_cubes(
+    amc: &CamAmcCubeOutput<f64>,
 ) -> Result<Vec<NpvCube<f64>>, InstitutionalOreaError> {
-    let sl = c
+    let undisc_owned;
+    let c = match amc.value_mode {
+        CamCubeValueMode::UndiscountedDomesticMtm => &amc.cube,
+        CamCubeValueMode::NumeraireDeflatedDomestic => {
+            undisc_owned = amc.undiscounted_cube();
+            &undisc_owned
+        }
+    };
+
+    let count = c
         .times
         .len()
         .checked_mul(c.n_paths)
-        .ok_or("NpvCube slice overflow")?;
-    (0..c.n_netting_sets)
-        .map(|ns| {
-            let data = c
-                .data
-                .get(ns * sl..(ns + 1) * sl)
-                .ok_or("NpvCube slice out of bounds")?
-                .to_vec();
-            Ok(NpvCube {
-                n_netting_sets: 1,
-                times: c.times.clone(),
-                n_paths: c.n_paths,
-                data,
-            })
+        .filter(|n| *n > 0)
+        .ok_or("invalid cube dimensions")?;
+    ensure(
+        c.n_netting_sets.checked_mul(count) == Some(c.data.len()),
+        "inconsistent trade cube shape",
+    )?;
+    Ok(c.data
+        .chunks_exact(count)
+        .map(|data| NpvCube {
+            n_netting_sets: 1,
+            times: c.times.clone(),
+            n_paths: c.n_paths,
+            data: data.to_vec(),
         })
-        .collect()
+        .collect())
 }
 
 fn check_xva_conservation(a: &NettingSetXvaAllocationReport<f64>) -> OreaXvaConservationCheck {
@@ -985,12 +987,10 @@ fn check_xva_conservation(a: &NettingSetXvaAllocationReport<f64>) -> OreaXvaCons
     }
 }
 
-fn build_zero_to_par_summary(
+pub(super) fn usd_par_converter(
     as_of: Date,
     usd: &MultiCurveSystem,
-    qd: &[f64],
-    layout: &RiskFactorLayout,
-) -> Result<OreaZeroToParSummary, InstitutionalOreaError> {
+) -> Result<ZeroToParConverter, ParSensitivityError> {
     let dc = DayCounter::Act365Fixed;
     let (y1, y2) = (
         as_of.add_period(Period::Years(1), false),
@@ -1010,11 +1010,20 @@ fn build_zero_to_par_summary(
             dc.clone(),
         )
     };
-    let conv = ZeroToParConverter::from_multicurve_system(
+    ZeroToParConverter::from_multicurve_system(
         usd,
         &[ois(y1), ois(y2), irs(y1), irs(y2)],
         ParJacobianRegularization::default(),
-    )?;
+    )
+}
+
+fn build_zero_to_par_summary(
+    as_of: Date,
+    usd: &MultiCurveSystem,
+    qd: &[f64],
+    layout: &RiskFactorLayout,
+) -> Result<OreaZeroToParSummary, InstitutionalOreaError> {
+    let conv = usd_par_converter(as_of, usd)?;
     let par_ref: Vec<f64> = qd
         .get(layout.curve_quote_range(0))
         .ok_or("missing USD deltas")?
@@ -1258,7 +1267,7 @@ fn build_im_schedule_trades(
         .collect()
 }
 
-fn sample_normals(seed: u64, n: usize, scale: f64) -> Vec<f64> {
+pub(super) fn sample_normals(seed: u64, n: usize, scale: f64) -> Vec<f64> {
     let rng = PhiloxRng::new(seed);
     (0..n.div_ceil(4))
         .flat_map(|b| rng.normal4(b as u64, 0).map(|z| scale * z))
@@ -1304,87 +1313,9 @@ fn run_market_risk_backtest(
     Ok((v99, e99, var_es, simm_bt))
 }
 
-fn shift_quotes(m: &mut MultiCurveMarketSnapshot, rate_shift: f64, basis_shift: f64) {
-    for g in &mut m.curve_groups {
-        for (inst, q) in g.instruments.iter().zip(g.quotes.iter_mut()) {
-            match inst {
-                MultiCurveInstrument::Deposit { .. }
-                | MultiCurveInstrument::Fra { .. }
-                | MultiCurveInstrument::OisSwap { .. }
-                | MultiCurveInstrument::DiscountedIrs { .. } => *q += rate_shift,
-                MultiCurveInstrument::OvernightFuture { .. } => *q -= rate_shift * 100.0,
-                MultiCurveInstrument::XccyBasisFloat { .. }
-                | MultiCurveInstrument::TenorBasis { .. } => *q += basis_shift,
-                MultiCurveInstrument::Custom { .. } => {}
-            }
-        }
-    }
-}
-
-fn twist_quotes(m: &mut MultiCurveMarketSnapshot) {
-    let as_of = m.ref_date;
-    for g in &mut m.curve_groups {
-        for (inst, q) in g.instruments.iter().zip(g.quotes.iter_mut()) {
-            let tenor_shift = |end: Date| {
-                let yrs = (end - as_of) as f64 / 365.0;
-                if yrs <= 1.25 {
-                    0.0100
-                } else if yrs <= 2.5 {
-                    0.0040
-                } else {
-                    -0.0025
-                }
-            };
-            match inst {
-                MultiCurveInstrument::Deposit { end, .. }
-                | MultiCurveInstrument::Fra {
-                    fixing_end: end, ..
-                }
-                | MultiCurveInstrument::OisSwap { end, .. }
-                | MultiCurveInstrument::DiscountedIrs { end, .. } => *q += tenor_shift(*end),
-                MultiCurveInstrument::OvernightFuture { .. } => *q -= 1.0,
-                MultiCurveInstrument::XccyBasisFloat { .. }
-                | MultiCurveInstrument::TenorBasis { .. }
-                | MultiCurveInstrument::Custom { .. } => {}
-            }
-        }
-    }
-}
-
-fn apply_scenario_shock(
-    base: &MultiCurveMarketSnapshot,
-    s: ScenarioKind,
-) -> MultiCurveMarketSnapshot {
-    let mut m = base.clone();
-    match s {
-        ScenarioKind::Normal => {}
-        ScenarioKind::RatesPlus50Bp => shift_quotes(&mut m, 0.0050, 0.0),
-        ScenarioKind::CurveInversion => twist_quotes(&mut m),
-        ScenarioKind::EquityCrashMinus15Pct => {
-            m.eq_spots.iter_mut().for_each(|x| *x *= 0.85);
-            m.eq_vols.iter_mut().for_each(|x| *x *= 1.35);
-            m.fx_spots.iter_mut().for_each(|x| *x *= 0.97);
-            m.fx_vols.iter_mut().for_each(|x| *x *= 1.20);
-            m.ir_lgm_alphas.iter_mut().for_each(|x| *x *= 1.15);
-        }
-        ScenarioKind::CreditWideningPlus100Bp => {
-            shift_quotes(&mut m, 0.0, -0.0010);
-            m.fx_vols.iter_mut().for_each(|x| *x += 0.015);
-        }
-        ScenarioKind::StagflationPlus150Bp => {
-            shift_quotes(&mut m, 0.0100, -0.0008);
-            m.eq_spots.iter_mut().for_each(|x| *x *= 0.92);
-            m.eq_vols.iter_mut().for_each(|x| *x *= 1.25);
-            m.fx_vols.iter_mut().for_each(|x| *x *= 1.15);
-            m.ir_lgm_alphas.iter_mut().for_each(|x| *x *= 1.20);
-        }
-    }
-    m
-}
-
 fn apply_daily_rewind(market: &MultiCurveMarketSnapshot) -> MultiCurveMarketSnapshot {
     let mut prev = market.clone();
-    shift_quotes(&mut prev, -0.0002, 0.00005);
+    shift_curve_quotes(&mut prev, -0.0002, 0.00005, false);
     prev.fx_spots.iter_mut().for_each(|x| *x *= 0.998);
     prev.eq_spots.iter_mut().for_each(|x| *x *= 0.995);
     prev.fx_vols
@@ -1396,6 +1327,43 @@ fn apply_daily_rewind(market: &MultiCurveMarketSnapshot) -> MultiCurveMarketSnap
     prev
 }
 
+pub(super) fn annual_ois(as_of: Date, years: i32) -> MultiCurveInstrument {
+    MultiCurveInstrument::OisSwap {
+        curve_idx: 0,
+        start: as_of,
+        end: as_of.add_period(Period::Years(years), false),
+        frequency: Frequency::Annual,
+        day_counter: DayCounter::Act365Fixed,
+    }
+}
+
+pub(super) fn usd_ois_3m_group(
+    as_of: Date,
+    name: &str,
+    options: GlobalBootstrapOptions,
+    [o1, o2, f1, f2]: [f64; 4],
+) -> MultiCurveGroupSpec {
+    let dc = DayCounter::Act365Fixed;
+    let irs = |n| MultiCurveInstrument::DiscountedIrs {
+        proj_idx: 1,
+        disc_idx: 0,
+        pillar_curve_idx: 1,
+        start: as_of,
+        end: as_of.add_period(Period::Years(n), false),
+        fixed_frequency: Frequency::Annual,
+        fixed_day_counter: dc.clone(),
+        float_frequency: Some(Frequency::Quarterly),
+        float_day_counter: Some(dc.clone()),
+        curve_day_counter: Some(dc.clone()),
+    };
+    MultiCurveGroupSpec::new(name, 2)
+        .with_options(options)
+        .with_instrument(annual_ois(as_of, 1), o1)
+        .with_instrument(annual_ois(as_of, 2), o2)
+        .with_instrument(irs(1), f1)
+        .with_instrument(irs(2), f2)
+}
+
 fn build_default_orea_market(as_of: Date) -> MultiCurveMarketSnapshot {
     let dc = DayCounter::Act365Fixed;
     let opts = GlobalBootstrapOptions {
@@ -1403,25 +1371,6 @@ fn build_default_orea_market(as_of: Date) -> MultiCurveMarketSnapshot {
         ..GlobalBootstrapOptions::default()
     };
     let y = |n| as_of.add_period(Period::Years(n), false);
-    let ois = |n| MultiCurveInstrument::OisSwap {
-        curve_idx: 0,
-        start: as_of,
-        end: y(n),
-        frequency: Frequency::Annual,
-        day_counter: dc.clone(),
-    };
-    let irs = |n| MultiCurveInstrument::DiscountedIrs {
-        proj_idx: 1,
-        disc_idx: 0,
-        pillar_curve_idx: 1,
-        start: as_of,
-        end: y(n),
-        fixed_frequency: Frequency::Annual,
-        fixed_day_counter: dc.clone(),
-        float_frequency: Some(Frequency::Quarterly),
-        float_day_counter: Some(dc.clone()),
-        curve_day_counter: Some(dc.clone()),
-    };
     let xccy = |n| MultiCurveInstrument::XccyBasisFloat {
         pillar_curve_idx: 1,
         proj_curve_idx: 0,
@@ -1431,16 +1380,16 @@ fn build_default_orea_market(as_of: Date) -> MultiCurveMarketSnapshot {
         accrual_dc: dc.clone(),
         curve_dc: dc.clone(),
     };
-    let usd = MultiCurveGroupSpec::new("USD_SOFR_3M", 2)
-        .with_options(opts.clone())
-        .with_instrument(ois(1), 0.0445)
-        .with_instrument(ois(2), 0.0430)
-        .with_instrument(irs(1), 0.0470)
-        .with_instrument(irs(2), 0.0455);
+    let usd = usd_ois_3m_group(
+        as_of,
+        "USD_SOFR_3M",
+        opts.clone(),
+        [0.0445, 0.0430, 0.0470, 0.0455],
+    );
     let eur = MultiCurveGroupSpec::new("EUR_ESTR_XCCY", 2)
         .with_options(opts)
-        .with_instrument(ois(1), 0.0285)
-        .with_instrument(ois(2), 0.0275)
+        .with_instrument(annual_ois(as_of, 1), 0.0285)
+        .with_instrument(annual_ois(as_of, 2), 0.0275)
         .with_instrument(xccy(1), -0.0022)
         .with_instrument(xccy(2), -0.0028);
     MultiCurveMarketSnapshot {

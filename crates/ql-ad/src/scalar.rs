@@ -91,8 +91,8 @@ impl ScaledJetCoeff {
                 ..Self::ZERO
             };
         }
-        if hi == 0.0 && lo == 0.0 {
-            return Self::ZERO;
+        if lo == 0.0 {
+            return Self::from_f64(hi).scale_exp2(exp2);
         }
         let (_, scale) = frexp_bits(if hi.abs() >= lo.abs() { hi } else { lo });
         let (s, err) = two_sum(scalbn_bits(hi, -scale), scalbn_bits(lo, -scale));
@@ -121,7 +121,24 @@ impl ScaledJetCoeff {
         }
     }
 
+    #[inline]
     pub fn to_f64(self) -> f64 {
+        let sum = self.hi + self.lo;
+        if sum == 0. {
+            return 0.;
+        }
+        // A normal power-of-two shift preserves rounding. At MIN_POSITIVE
+        // a midpoint below the boundary could already have rounded up.
+        if (-1022..=1023).contains(&self.exp2) {
+            let y = scalbn_bits(sum, self.exp2 as i32);
+            if y.is_finite() && y.abs() > f64::MIN_POSITIVE {
+                return y;
+            }
+        }
+        self.to_f64_wide()
+    }
+
+    fn to_f64_wide(self) -> f64 {
         let mut value = WideVal::default();
         value.add_coeff(self);
         value.to_f64()
@@ -360,14 +377,14 @@ pub(crate) fn sym_rational_hess<const M: usize>(
 }
 
 #[inline(always)]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
+pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let bv = s - a;
     (s, (a - (s - bv)) + (b - bv))
 }
 
 #[inline(always)]
-fn two_prod(a: f64, b: f64) -> (f64, f64) {
+pub(crate) fn two_prod(a: f64, b: f64) -> (f64, f64) {
     let p = a * b;
     (p, a.mul_add(b, -p))
 }
@@ -651,6 +668,18 @@ impl WideVal {
     #[inline(always)]
     pub(crate) fn is_dyadic(&self) -> bool {
         self.denom.is_one()
+    }
+
+    // The leading discarded limb fixes the sign of the tail. Each following
+    // limb is separated by at least 53 bits, so twice its binade bounds the
+    // whole remainder. The retained endpoint stays an exact expansion.
+    pub(crate) fn round_outward(&mut self, keep: usize, upper: bool) {
+        if let Some(&(m, e)) = self.limbs().get(keep) {
+            self.truncate(keep);
+            if upper == m.is_sign_positive() {
+                self.add_atom(1_f64.copysign(m), e + 1);
+            }
+        }
     }
 
     fn set_denom(&mut self, denom: OddDenom) {
@@ -1293,6 +1322,12 @@ pub trait Real:
     /// Add term-local products, retaining inter-term cancellation. External
     /// scalar implementations may override the ordinary local-jet fallback.
     fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
+        Self::sum_product_terms(terms)
+    }
+
+    /// The same contraction for polynomials with terms of different degrees.
+    #[doc(hidden)]
+    fn sum_product_terms(terms: &[(ScaledJetCoeff, impl AsRef<[Self]>)]) -> Self {
         crate::products::fallback(terms)
     }
     /// Lift a variable-dimension local second-order jet, contracting all
@@ -1389,10 +1424,32 @@ pub trait Real:
         Self::lift_jet2_rational_terms(inputs, value, core::slice::from_ref(term))
     }
 
-    /// Conservative derivative-order demand for local analytic kernels.
+    /// Highest derivative order to propagate, including outer tangents.
+    /// A fixed-Jacobian implicit lift recovers one order per correction.
+    #[inline(always)]
+    fn derivative_order() -> usize {
+        1 + usize::from(Self::needs_second_order())
+    }
+
+    /// Corrections from a solved primal when Newton differentiates the
+    /// entire Jacobian. Each step doubles the order of the remaining error.
+    /// With a frozen Jacobian use [`Self::derivative_order`] instead.
+    #[inline(always)]
+    fn newton_lift_steps() -> usize {
+        (usize::BITS - Self::derivative_order().leading_zeros()) as usize
+    }
+
+    /// Whether a local analytic kernel needs at least its quadratic terms.
     #[inline(always)]
     fn needs_second_order() -> bool {
         true
+    }
+
+    /// True for a tangent over another live scalar. An analytic function
+    /// evaluated this way can require derivatives beyond its local quadratic jet.
+    #[inline(always)]
+    fn has_nested_derivatives() -> bool {
+        false
     }
 
     fn from_f64(v: f64) -> Self;
@@ -1409,10 +1466,28 @@ pub trait Real:
     fn shares_recorded_node(&self, _other: &Self) -> bool {
         false
     }
+    /// Compare a mirrored input without recording arithmetic on the tape.
+    /// Forward scalars compare every stored lane. Active reverse scalars
+    /// must refer to the same node. Validate finiteness separately.
+    #[inline]
+    fn same_value_and_risk(&self, other: &Self) -> bool {
+        self.val() == other.val()
+            && (self.shares_recorded_node(other)
+                || !(self.has_nonzero_derivative_lanes() || other.has_nonzero_derivative_lanes()))
+    }
     #[inline(always)]
     fn has_nonzero_derivative_lanes(&self) -> bool {
         false
     }
+    /// Whether a stored forward derivative calls for scale-aware arithmetic.
+    /// This hint excludes the primal. Reverse scalars store no forward seeds.
+    /// Use [`Self::all_lanes_finite`] for input validation.
+    #[inline(always)]
+    fn has_extreme_derivative_lanes(&self) -> bool {
+        false
+    }
+    /// Conservative support of the derivative lanes. Return all bits when
+    /// an active direction cannot be represented, including beyond lane 63.
     #[inline(always)]
     fn nonzero_derivative_lane_mask(&self) -> u64 {
         if self.has_nonzero_derivative_lanes() {
@@ -1486,50 +1561,201 @@ pub trait Real:
     }
     #[inline]
     fn smooth_heaviside(self, threshold: Self, half_width: f64) -> Self {
-        let diff = self - threshold;
-        if half_width <= 0.0 {
-            return if diff.val() >= 0.0 {
-                Self::one()
-            } else {
-                Self::zero()
-            };
-        }
-        let z = diff.val();
-        if z <= -half_width {
-            Self::zero()
-        } else if z >= half_width {
-            Self::one()
-        } else {
-            // Keep the polynomial in the AD domain; converting through `val`
-            // would silently discard all derivatives in the transition band.
-            let u = diff / half_width;
-            Self::from_f64(0.5) + u * 0.75 - u * u * u * 0.25
-        }
+        smooth_step::<Self, false>(self, threshold, half_width)
     }
     #[inline]
     fn smooth_heaviside_c2(self, threshold: Self, half_width: f64) -> Self {
-        let diff = self - threshold;
-        if half_width <= 0.0 {
-            return if diff.val() >= 0.0 {
-                Self::one()
-            } else {
-                Self::zero()
-            };
-        }
-        let u = diff / half_width;
-        if u.val() <= -1.0 {
-            Self::zero()
-        } else if u.val() >= 1.0 {
-            Self::one()
-        } else {
-            let u2 = u * u;
-            let u3 = u2 * u;
-            let u5 = u3 * u2;
-            Self::from_f64(0.5) + u * (15.0 / 16.0) - u3 * (5.0 / 8.0) + u5 * (3.0 / 16.0)
-        }
+        smooth_step::<Self, true>(self, threshold, half_width)
     }
 }
 
+#[inline]
+fn smooth_step<T: Real, const C2: bool>(x: T, threshold: T, width: f64) -> T {
+    let distance = x.val() - threshold.val();
+    if width <= 0. {
+        return if distance >= 0. { T::one() } else { T::zero() };
+    }
+    if distance.abs() >= width && width != f64::INFINITY {
+        return if distance < 0. { T::zero() } else { T::one() };
+    }
+    let diff = x - threshold;
+    // At the edge integrate the beta(2,2) or beta(3,3) density from the
+    // nearer endpoint. Subtract before dividing to resolve the last ulp.
+    if distance.abs() > width * 0.5 || width < f64::MIN_POSITIVE.sqrt() {
+        let lower = distance < 0.;
+        let tail = |t: T| {
+            let p = if C2 {
+                t * t * t * ((t * 6. - 15.) * t + 10.)
+            } else {
+                t * t * (T::from_f64(3.) - t * 2.)
+            };
+            if lower { p } else { T::one() - p }
+        };
+        // Apply the seed before rounding 1/width or 1/width².
+        if width < f64::MIN_POSITIVE.sqrt() && !T::has_nested_derivatives() {
+            let t = (width - distance.abs()) / width * 0.5;
+            let z = t * (1. - t);
+            let (g, h) = if C2 {
+                (15. * z * z, -15. * z)
+            } else {
+                (3. * z, -1.5)
+            };
+            let grad = ScaledJetCoeff::from_f64(g) / width;
+            let hess = ScaledJetCoeff::from_f64(h * (distance / width)) / width / width;
+            return T::lift_jet2(
+                &[diff],
+                tail(T::from_f64(t)).val(),
+                &Jet2Term {
+                    grad: [grad],
+                    hess: [[hess]],
+                },
+            );
+        }
+        let edge = if lower {
+            diff + width
+        } else {
+            T::from_f64(width) - diff
+        };
+        return tail(edge / width * 0.5);
+    }
+    let u = diff / width;
+    let u3 = u * u * u;
+    if C2 {
+        let u5 = u3 * u * u;
+        T::from_f64(0.5) + u * (15. / 16.) - u3 * (5. / 8.) + u5 * (3. / 16.)
+    } else {
+        T::from_f64(0.5) + u * 0.75 - u3 * 0.25
+    }
+}
+
+/// Packed quintic step and its slope in normalized coordinates. A reverse
+/// evaluator can multiply by a seed before dividing the slope by the width.
+#[doc(hidden)]
+#[inline]
+pub fn smooth_c2_simd(diff: F64x8, half_width: f64) -> (F64x8, F64x8) {
+    let v = F64x8::splat;
+    let (zero, one) = (v(0.), v(1.));
+    if half_width <= 0. {
+        return (diff.simd_ge(zero).select(one, zero), zero);
+    }
+    let w = v(half_width);
+    let u = diff / w;
+    let t = if half_width.is_infinite() {
+        (one - u.abs()) * v(0.5)
+    } else {
+        let d = w - diff.abs();
+        d.simd_le(zero).select(zero, d) / w * v(0.5)
+    };
+    let p = t * t * t * (v(10.) + t * (v(-15.) + t * v(6.)));
+    let edge = diff.simd_lt(zero).select(p, one - p);
+    let z = t * (one - t);
+    let u3 = u * u * u;
+    let mid = v(0.5) + u * v(15. / 16.) - u3 * v(5. / 8.) + u3 * u * u * v(3. / 16.);
+    let at_edge = diff.abs().simd_gt(w * v(0.5))
+        | core::simd::Mask::splat(half_width < f64::MIN_POSITIVE.sqrt());
+    (at_edge.select(edge, mid), v(15.) * z * z)
+}
+
+/// Value and slope of `(x + hypot(x, width)) / 2` for a fixed smoothing
+/// width. A nonpositive width selects the exact positive part with zero
+/// slope at the kink. Nonfinite inputs return NaN.
+#[inline]
+pub fn smooth_positive_part<T: Real>(x: T, width: f64) -> (T, T) {
+    if !x.val().is_finite() || !width.is_finite() {
+        let nan = T::from_f64(f64::NAN);
+        return (nan, nan);
+    }
+    if width <= 0. {
+        return if x.val() > 0. {
+            (x, T::one())
+        } else {
+            (T::zero(), T::zero())
+        };
+    }
+    let scale = x.val().abs().max(width);
+    let scaled = scale > 1e50 || width < 1e-50;
+    if scaled
+        || T::derivative_order() > 2
+        || (T::needs_second_order() && x.val().abs() < 1e-6 * width)
+    {
+        return wide_positive_part(x, width, scale, scaled);
+    }
+    let (u, w) = (x / scale, width / scale);
+    let radius = (u * u + w * w).sqrt();
+    // Rationalize the smaller tail before computing either output.
+    let denom = if x.val() >= 0. {
+        radius + u
+    } else {
+        radius - u
+    };
+    let tail = T::from_f64(0.5 * width * w) / denom;
+    let slope = T::from_f64(0.5 * w * w) / (radius * denom);
+    if x.val() >= 0. {
+        (x + tail, T::one() - slope)
+    } else {
+        (tail, slope)
+    }
+}
+
+fn wide_positive_part<T: Real>(x: T, width: f64, scale: f64, scaled: bool) -> (T, T) {
+    let wide = ScaledJetCoeff::from_f64;
+    let r = (x.val() / scale).hypot(width / scale);
+    let radius = wide(r) * scale;
+    let tail = wide(width) * width * 0.5 / (radius + wide(x.val().abs()));
+    let (value, slope) = if x.val() >= 0. {
+        (wide(x.val()) + tail, wide(1.) - tail / radius)
+    } else {
+        (tail, tail / radius)
+    };
+    let relative = wide(width) / radius;
+    let curvature = relative * relative * 0.5 / radius;
+    let (v, g) = if scaled {
+        (value.to_f64(), slope.to_f64())
+    } else {
+        // The extra derivative work must not move either scalar by one ulp.
+        smooth_positive_part(x.val(), width)
+    };
+    if T::derivative_order() > 2 {
+        // For f = (x + r)/2 and r² = x² + w², r² f″ + x f′ − f = 0.
+        // Factor f″/r^(2n) out of higher derivatives before matching powers.
+        let dx = x - x.val();
+        let (u, w) = (wide(x.val()) / scale, wide(width) / scale);
+        let square = u * u + w * w;
+        let (mut prev, mut poly) = (wide(0.), wide(1.));
+        let (mut c, mut factor) = (slope, curvature);
+        let mut f = Vec::with_capacity(T::derivative_order());
+        let mut df = Vec::with_capacity(T::derivative_order());
+        for n in 1..=T::derivative_order() {
+            let power = vec![dx; n];
+            let k = n as f64;
+            f.push((c, power.clone()));
+            df.push((poly * factor, power));
+            c = poly * factor / (k + 1.);
+            factor = factor / square / scale / (k + 1.);
+            let next = -poly * (2. * k + 1.) * u - prev * square * (k * k - 1.);
+            (prev, poly) = (poly, next);
+        }
+        return (
+            T::from_f64(v) + T::sum_product_terms(&f),
+            T::from_f64(g) + T::sum_product_terms(&df),
+        );
+    }
+    let third = curvature * wide(x.val()) * -3. / radius / radius;
+    let lift = |v, g, h| {
+        T::lift_jet2(
+            &[x],
+            v,
+            &Jet2Term {
+                grad: [g],
+                hess: [[h]],
+            },
+        )
+    };
+    (lift(v, slope, curvature), lift(g, curvature, third))
+}
+
+/// Normalized log-sum-exp minimum. Zero temperature selects the first
+/// minimum. At every positive temperature, ties receive equal weight.
 pub fn smooth_min_slice<T: Real>(xs: &[T], temperature: f64) -> T {
     let first = *xs
         .first()
@@ -1538,8 +1764,84 @@ pub fn smooth_min_slice<T: Real>(xs: &[T], temperature: f64) -> T {
         return T::from_f64(f64::NAN);
     }
     let m = xs.iter().copied().skip(1).fold(first, |a, b| a.min_val(b));
-    if temperature <= 1e-12 || xs.len() == 1 {
+    if temperature <= 0. || xs.len() == 1 {
         return m;
+    }
+    if T::derivative_order() > 0
+        && (T::derivative_order() > 2
+            || !(f64::MIN_POSITIVE.sqrt()..=f64::MAX.sqrt()).contains(&temperature)
+            || xs.iter().any(|x| (x.val() - m.val()) / temperature > 700.))
+        && xs.iter().any(|x| x.has_nonzero_derivative_lanes())
+    {
+        // Avoid forming a Hessian scaled by 1/τ² before multiplying by τ.
+        // Merge each weight with the preceding group. This keeps both the
+        // number of tape nodes and the local Hessian storage linear.
+        let values: Vec<_> = xs.iter().map(|x| x.val()).collect();
+        let value = smooth_min_slice(&values, temperature);
+        let mut acc = T::from_f64(value);
+        let mut mass = ScaledJetCoeff::ZERO;
+        let mass_of = |x: T| {
+            let gap = m.val() - x.val();
+            let log_weight = if gap.is_infinite() {
+                m.val() / temperature - x.val() / temperature
+            } else {
+                gap / temperature
+            };
+            if log_weight.abs() < 0.5 {
+                ScaledJetCoeff::from_f64(1.) + ScaledJetCoeff::from_f64(log_weight.exp_m1())
+            } else {
+                ScaledJetCoeff::from_log_product(1., log_weight)
+            }
+        };
+        let mut iter = xs.iter().copied().peekable();
+        while let Some(x) = iter.next() {
+            let mut weight = mass_of(x);
+            if !x.has_nonzero_derivative_lanes() {
+                // Combine consecutive constants before rounding the active jet.
+                while let Some(next) = iter.next_if(|y| !y.has_nonzero_derivative_lanes()) {
+                    weight = weight + mass_of(next);
+                }
+            }
+            if weight.is_zero() {
+                continue;
+            }
+            let sum = mass + weight;
+            let (a, b) = (mass / sum, weight / sum);
+            let h = a * b / temperature;
+            if T::derivative_order() > 2 {
+                // In the gap z = x − acc the new weight satisfies τ b′ = b² − b.
+                // Integrate its Taylor coefficients once to recover the soft minimum.
+                let (u, v) = (acc - value, x - x.val());
+                let mut terms = vec![(a, vec![u]), (b, vec![v])];
+                let mut coeff = vec![b, -h];
+                // Opposite seeds can overflow before multiplication by the weight.
+                let half_gap = v * 0.5 - u * 0.5;
+                for n in 2..=T::derivative_order() {
+                    terms.push((
+                        coeff[n - 1].scale_exp2(n as i64) / n as f64,
+                        vec![half_gap; n],
+                    ));
+                    let mut next = (b - a) * coeff[n - 1];
+                    for j in 1..n - 1 {
+                        next = next + coeff[j] * coeff[n - 1 - j];
+                    }
+                    coeff.push(next / temperature / n as f64);
+                }
+                acc = T::from_f64(value) + T::sum_product_terms(&terms);
+                mass = sum;
+                continue;
+            }
+            acc = T::lift_jet2(
+                &[acc, x],
+                value,
+                &Jet2Term {
+                    grad: [a, b],
+                    hess: [[-h, h], [h, -h]],
+                },
+            );
+            mass = sum;
+        }
+        return acc;
     }
     let n = xs.len() as f64;
     // At |x|/τ <= ε, the next cumulant is below roundoff in the variance
@@ -1608,8 +1910,12 @@ pub type F64x4 = Simd<f64, 4>;
 pub type F64x8 = Simd<f64, 8>;
 
 impl Real for f64 {
-    fn sum_products<const M: usize>(terms: &[(ScaledJetCoeff, [Self; M])]) -> Self {
+    fn sum_product_terms(terms: &[(ScaledJetCoeff, impl AsRef<[Self]>)]) -> Self {
         crate::products::primal(terms)
+    }
+    #[inline(always)]
+    fn derivative_order() -> usize {
+        0
     }
     #[inline(always)]
     fn needs_second_order() -> bool {

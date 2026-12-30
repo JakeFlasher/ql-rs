@@ -80,6 +80,7 @@ pub struct ReorgExecutionEquityLotV12 {
     pub retained: bool,
     pub claim_id: Option<String>,
     pub satisfaction_credit_fen: Fen,
+    /// Registration commits this much of the investor's subscription to the estate.
     pub subscription_required_fen: Fen,
     pub registration_at: InstitutionalInstant,
     pub locked_through: Date,
@@ -359,6 +360,72 @@ fn residuals(s: &ReorgExecutionStateV12) -> Result<(i128, i128), CbPricingError>
     }
     Ok((claim, asset))
 }
+fn registered_subscriptions(
+    lots: &[ReorgExecutionEquityLotV12],
+    owner: &ActorIdV11,
+) -> Result<Fen, CbPricingError> {
+    v11_sum(
+        lots.iter()
+            .filter(|l| l.registered && !l.retained && &l.owner == owner)
+            .map(|l| l.subscription_required_fen),
+    )
+}
+// Accumulate each leg once, retaining overflow until the corresponding
+// field is checked. An invalid earlier claim must still fail first.
+#[derive(Clone, Copy)]
+pub(super) struct ScheduledClaim {
+    cash: Option<Fen>,
+    equity: Option<Fen>,
+    units: u128,
+    paid: Option<Fen>,
+    registered: Option<Fen>,
+}
+impl Default for ScheduledClaim {
+    fn default() -> Self {
+        Self {
+            cash: Some(0),
+            equity: Some(0),
+            units: 0,
+            paid: Some(0),
+            registered: Some(0),
+        }
+    }
+}
+impl ScheduledClaim {
+    pub(super) fn equity_fen(self) -> Result<Fen, CbPricingError> {
+        self.equity.ok_or_else(v11_numeric)
+    }
+    fn promise(self) -> Result<Fen, CbPricingError> {
+        v11_add(self.cash.ok_or_else(v11_numeric)?, self.equity_fen()?)
+    }
+}
+fn scheduled_claims<'a>(
+    installments: &'a [ReorgExecutionInstallmentV12],
+    lots: &'a [ReorgExecutionEquityLotV12],
+    performed: Option<&BTreeSet<String>>,
+) -> BTreeMap<&'a str, ScheduledClaim> {
+    let mut rows = BTreeMap::<&str, ScheduledClaim>::new();
+    for leg in installments.iter().filter(|o| !o.claim_id.is_empty()) {
+        let row = rows.entry(&leg.claim_id).or_default();
+        row.cash = row.cash.and_then(|total| total.checked_add(leg.cash_fen));
+        if performed.is_some_and(|ids| ids.contains(&leg.obligation_id)) {
+            row.paid = row.paid.and_then(|total| total.checked_add(leg.cash_fen));
+        }
+    }
+    for lot in lots {
+        if let Some(id) = &lot.claim_id {
+            let row = rows.entry(id).or_default();
+            // The product of slice length and u64 units fits in u128.
+            row.units += u128::from(lot.units);
+            let add_credit = |total: u128| total.checked_add(lot.satisfaction_credit_fen);
+            row.equity = row.equity.and_then(add_credit);
+            if lot.registered {
+                row.registered = row.registered.and_then(add_credit);
+            }
+        }
+    }
+    rows
+}
 fn validate(
     cfg: &ReorgExecutionConfigV12,
     s: &ReorgExecutionStateV12,
@@ -379,6 +446,7 @@ fn validate(
     if s.claims.len() != cfg.base.initial.claims.len() {
         return Err(invalid("lost original execution claim"));
     }
+    let rows = scheduled_claims(&s.installments, &s.equity_lots, Some(&s.performed));
     for c in &s.claims {
         let old = cfg
             .base
@@ -391,6 +459,8 @@ fn validate(
             || c.creditor != old.creditor
             || c.debtor_id != old.debtor_id
             || c.class != old.class
+            || c.voting_eligible != old.voting_eligible
+            || c.deficiency_to_ordinary != old.deficiency_to_ordinary
             || c.catch_up_received_fen > c.catch_up_basis_fen
             || c.cash_satisfied_fen
                 .checked_add(c.noncash_satisfied_fen)
@@ -410,6 +480,26 @@ fn validate(
             )? != 0
         {
             return Err(invalid("original claim/performance decomposition mismatch"));
+        }
+        let row = rows.get(c.claim_id.as_str()).copied().unwrap_or_default();
+        let fixed_credit = row.registered.ok_or_else(v11_numeric)?;
+        let performed_cash = row.paid.ok_or_else(v11_numeric)?;
+        if fixed_credit != c.noncash_satisfied_fen
+            || v11_add(old.prior_recovered_fen, performed_cash)? > c.cash_satisfied_fen
+        {
+            return Err(invalid("checkpoint lacks actual cash/noncash performance"));
+        }
+        // A confirmed haircut can cover only principal allocated to this
+        // creditor. A separately approved replacement has its own schedule.
+        if c.discharged_fen > 0 && s.active_version == p.plan_id {
+            let retired = v11_add(row.promise()?, c.discharged_fen)?;
+            if p.distributions
+                .iter()
+                .find(|d| d.claim_id == c.claim_id)
+                .is_none_or(|d| d.debt_extinguished_fen < retired)
+            {
+                return Err(v11_tail("completion exceeds approved claim retirement"));
+            }
         }
     }
     if s.assets.len() != cfg.assets.len() || s.securities.len() != cfg.securities.len() {
@@ -620,17 +710,33 @@ fn validate(
         if !known {
             return Err(invalid("unbound execution equity lot"));
         }
-        if !s.cash.actors.contains_key(&l.owner)
+        if l.units == 0
+            || !s.cash.actors.contains_key(&l.owner)
             || l.transferable_from <= l.locked_through
             || l.locked_through < l.registration_at.date
             || (l.claim_id.is_none() && l.satisfaction_credit_fen > 0)
-            || (l.registered
-                && !l.retained
-                && l.subscription_required_fen
-                    > s.investment_funded_fen.get(&l.owner).copied().unwrap_or(0))
+            || (l.subscription_required_fen > 0 && (l.retained || l.owner != p.investor))
         {
             return Err(invalid("invalid execution cap table/funding/lock"));
         }
+    }
+    let funded = s
+        .investment_funded_fen
+        .get(&p.investor)
+        .copied()
+        .unwrap_or(0);
+    let held = s
+        .cash
+        .escrow
+        .get(&(p.plan_id.clone(), p.investor.clone()))
+        .copied()
+        .unwrap_or(0);
+    if (funded != 0 && funded != p.new_money_fen)
+        || v11_add(held, registered_subscriptions(&s.equity_lots, &p.investor)?)? > funded
+    {
+        return Err(invalid(
+            "subscription escrow conflicts with registered title",
+        ));
     }
     if cfg.regime == ReorgExecutionRegimeV12::ListedEbl2018And2025 {
         let reference = cfg
@@ -702,23 +808,6 @@ fn validate(
             }
         }
     }
-    for c in &s.claims {
-        let fixed_credit = v11_sum(
-            s.equity_lots
-                .iter()
-                .filter(|l| l.registered && l.claim_id.as_ref() == Some(&c.claim_id))
-                .map(|l| l.satisfaction_credit_fen),
-        )?;
-        let performed_cash = v11_sum(
-            s.installments
-                .iter()
-                .filter(|o| o.claim_id == c.claim_id && s.performed.contains(&o.obligation_id))
-                .map(|o| o.cash_fen),
-        )?;
-        if fixed_credit != c.noncash_satisfied_fen || performed_cash > c.cash_satisfied_fen {
-            return Err(invalid("checkpoint lacks actual cash/noncash performance"));
-        }
-    }
     if s.phase == ReorgExecutionPhaseV12::Completed
         && (s
             .installments
@@ -728,11 +817,8 @@ fn validate(
             || s.claims
                 .iter()
                 .any(|c| c.restorable_fen > 0 || c.unpaid_promise_fen > 0)
-            || s.investment_funded_fen
-                .get(&p.investor)
-                .copied()
-                .unwrap_or(0)
-                < p.new_money_fen)
+            || funded < p.new_money_fen
+            || held > 0)
     {
         return Err(invalid(
             "completion checkpoint lacks actual plan performance",
@@ -747,6 +833,139 @@ fn validate(
     total(s)?;
     Ok(())
 }
+#[derive(Clone, Copy)]
+pub(super) enum ScheduleCoverage {
+    Partial,
+    Complete,
+}
+pub(super) fn validate_plan_schedule<'a>(
+    p: &ReorgPlanV11,
+    proposer: &ActorIdV11,
+    cost_recipient: &ActorIdV11,
+    installments: &'a [ReorgExecutionInstallmentV12],
+    lots: &'a [ReorgExecutionEquityLotV12],
+    coverage: ScheduleCoverage,
+) -> Result<BTreeMap<&'a str, ScheduledClaim>, CbPricingError> {
+    inst_unique(p.distributions.iter().map(|d| d.claim_id.as_str()))?;
+    let authorized = |amount: Fen, limit: Fen| match coverage {
+        ScheduleCoverage::Complete => amount == limit,
+        ScheduleCoverage::Partial => amount <= limit,
+    };
+    let costs = v11_sum(
+        installments
+            .iter()
+            .filter(|o| o.beneficiary_actor.is_some())
+            .map(|o| o.cash_fen),
+    )?;
+    if !authorized(costs, p.administrative_cost_fen) {
+        return Err(invalid(
+            "execution administrative costs differ from approval",
+        ));
+    }
+    let rows = scheduled_claims(installments, lots, None);
+    for d in &p.distributions {
+        let row = rows.get(d.claim_id.as_str()).copied().unwrap_or_default();
+        let cash = row.cash.ok_or_else(v11_numeric)?;
+        if !authorized(cash, d.cash_fen)
+            || row.promise()? > d.debt_extinguished_fen
+            || !authorized(row.units, u128::from(d.new_equity_units))
+        {
+            return Err(invalid(
+                "execution schedule does not implement confirmed distributions",
+            ));
+        }
+    }
+    let approved = p
+        .distributions
+        .iter()
+        .map(|d| d.claim_id.as_str())
+        .collect::<BTreeSet<_>>();
+    for o in installments {
+        if o.version != p.plan_id
+            || o.cash_fen > 0 && o.claim_id.is_empty() != o.beneficiary_actor.is_some()
+            || matches!(&o.payer, PropertyDomainV11::DebtorEstate(id) if id != &p.debtor_id)
+            || o.beneficiary_actor.as_ref().is_some_and(|a| {
+                a != cost_recipient || !matches!(o.payer, PropertyDomainV11::DebtorEstate(_))
+            })
+            || (!o.claim_id.is_empty() && !approved.contains(o.claim_id.as_str()))
+        {
+            return Err(invalid("extra/unapproved execution obligation"));
+        }
+    }
+    let mut retained = 0u128;
+    let mut investor = 0u128;
+    let mut subscriptions = 0;
+    for lot in lots {
+        if lot.units == 0
+            || (lot.subscription_required_fen > 0 && (lot.retained || lot.owner != p.investor))
+            || (lot.claim_id.is_none() && lot.satisfaction_credit_fen > 0)
+        {
+            return Err(invalid("invalid execution equity consideration"));
+        }
+        subscriptions = v11_add(subscriptions, lot.subscription_required_fen)?;
+        if let Some(id) = &lot.claim_id {
+            if lot.retained || !approved.contains(id.as_str()) {
+                return Err(invalid("extra/unapproved claim equity"));
+            }
+        } else if lot.retained && &lot.owner == proposer {
+            retained += u128::from(lot.units);
+        } else if !lot.retained && lot.owner == p.investor {
+            investor += u128::from(lot.units);
+        } else {
+            return Err(invalid("execution equity beneficiary mismatch"));
+        }
+    }
+    if !authorized(retained, u128::from(p.retained_equity_units))
+        || !authorized(investor, u128::from(p.investor_equity_units))
+        || subscriptions > p.new_money_fen
+    {
+        return Err(invalid(
+            "execution subscription/retained cap table mismatch",
+        ));
+    }
+    Ok(rows)
+}
+
+pub(super) fn validate_plan_delivery<'a>(
+    cfg: &'a ReorgExecutionConfigV12,
+    p: &ReorgPlanV11,
+    confirmed: &ReorgStateV11,
+) -> Result<BTreeMap<&'a str, ScheduledClaim>, CbPricingError> {
+    let rows = validate_plan_schedule(
+        p,
+        &cfg.base.proposer,
+        &cfg.cost_recipient,
+        &cfg.installments,
+        &cfg.equity_lots,
+        ScheduleCoverage::Complete,
+    )?;
+    let admitted = confirmed
+        .claims
+        .iter()
+        .map(|c| (c.claim_id.as_str(), c))
+        .collect::<BTreeMap<_, _>>();
+    // V11's atomic path quotes remaining principal. V12 evidence can quote
+    // admission before prior receipts, which the execution ledger tracks separately.
+    for d in &p.distributions {
+        if admitted
+            .get(d.claim_id.as_str())
+            .is_none_or(|c| d.debt_extinguished_fen > c.admitted_fen)
+        {
+            return Err(invalid("approved principal exceeds admitted debt"));
+        }
+    }
+    for l in &cfg.equity_lots {
+        if let Some(id) = &l.claim_id
+            && admitted
+                .get(id.as_str())
+                .is_none_or(|c| c.creditor != l.owner)
+        {
+            return Err(invalid("execution equity beneficiary mismatch"));
+        }
+    }
+    Ok(rows)
+}
+
 pub fn import_confirmed_reorg_execution_state_v12(
     cfg: &ReorgExecutionConfigV12,
     confirmed: &ReorgStateV11,
@@ -779,78 +998,7 @@ fn import_execution(
             "unexecuted V11 import lacks new plan-title performance evidence",
         ));
     }
-    if v11_sum(
-        cfg.installments
-            .iter()
-            .filter(|o| o.beneficiary_actor.is_some())
-            .map(|o| o.cash_fen),
-    )? != p.administrative_cost_fen
-    {
-        return Err(invalid("execution schedule omits administrative costs"));
-    }
-    for d in &p.distributions {
-        let cash = v11_sum(
-            cfg.installments
-                .iter()
-                .filter(|o| o.claim_id == d.claim_id)
-                .map(|o| o.cash_fen),
-        )?;
-        let units = v11_sum(
-            cfg.equity_lots
-                .iter()
-                .filter(|l| l.claim_id.as_ref() == Some(&d.claim_id))
-                .map(|l| u128::from(l.units)),
-        )?;
-        if cash != d.cash_fen || units != u128::from(d.new_equity_units) {
-            return Err(invalid(
-                "execution schedule does not implement confirmed distributions",
-            ));
-        }
-    }
-    if v11_sum(
-        cfg.equity_lots
-            .iter()
-            .filter(|l| l.retained)
-            .map(|l| u128::from(l.units)),
-    )? != u128::from(p.retained_equity_units)
-        || v11_sum(
-            cfg.equity_lots
-                .iter()
-                .filter(|l| !l.retained && l.claim_id.is_none())
-                .map(|l| u128::from(l.units)),
-        )? != u128::from(p.investor_equity_units)
-    {
-        return Err(invalid(
-            "execution subscription/retained cap table mismatch",
-        ));
-    }
-    for o in &cfg.installments {
-        if o.version != p.plan_id
-            || (!o.claim_id.is_empty() && !p.distributions.iter().any(|d| d.claim_id == o.claim_id))
-        {
-            return Err(invalid("extra/unapproved execution obligation"));
-        }
-    }
-    for l in &cfg.equity_lots {
-        let owner = if let Some(id) = &l.claim_id {
-            if l.retained || !p.distributions.iter().any(|d| &d.claim_id == id) {
-                return Err(invalid("extra/unapproved claim equity"));
-            }
-            &confirmed
-                .claims
-                .iter()
-                .find(|c| &c.claim_id == id)
-                .ok_or_else(|| invalid("unknown equity claim"))?
-                .creditor
-        } else if l.retained {
-            &cfg.base.proposer
-        } else {
-            &p.investor
-        };
-        if &l.owner != owner {
-            return Err(invalid("execution equity beneficiary mismatch"));
-        }
-    }
+    let schedule = validate_plan_delivery(cfg, p, confirmed)?;
     inst_unique(splits.iter().map(|x| x.claim_id.as_str()))?;
     if splits
         .iter()
@@ -860,18 +1008,11 @@ fn import_execution(
     }
     let mut claims = vec![];
     for c in &confirmed.claims {
-        let promise = v11_add(
-            p.distributions
-                .iter()
-                .find(|d| d.claim_id == c.claim_id)
-                .map_or(0, |d| d.cash_fen),
-            v11_sum(
-                cfg.equity_lots
-                    .iter()
-                    .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id))
-                    .map(|l| l.satisfaction_credit_fen),
-            )?,
-        )?;
+        let promise = schedule
+            .get(c.claim_id.as_str())
+            .copied()
+            .unwrap_or_default()
+            .promise()?;
         let remaining = v11_sub(c.admitted_fen, c.prior_recovered_fen)?;
         if promise > remaining {
             return Err(invalid("promise exceeds original remaining claim"));
@@ -1023,28 +1164,31 @@ fn paid(
 }
 // Exact active-set Art. 93 equalization, followed by eligible fractional-only rounding.
 #[allow(clippy::type_complexity)]
-fn catch_up(
-    s: &ReorgExecutionStateV12,
-    ids: &[String],
+fn catch_up<'a>(
+    claims: impl Iterator<Item = &'a ReorgExecutionClaimV12>,
     cash: Fen,
+    substitutions: &BTreeMap<&str, (&str, Fen)>,
+    recovered: &BTreeMap<String, Fen>,
 ) -> Result<(BTreeMap<String, Fen>, BTreeMap<String, ExactRatio>), CbPricingError> {
     let mut rows = vec![];
-    for id in ids {
-        let c = &s.claims[claim_index(s, id)?];
-        if c.catch_up_basis_fen > 0
-            && c.catch_up_received_fen < c.catch_up_basis_fen
-            && c.restorable_fen > 0
-        {
-            let cap = v11_sub(c.catch_up_basis_fen, c.catch_up_received_fen)?.min(c.restorable_fen);
-            if cap != c.catch_up_basis_fen - c.catch_up_received_fen {
+    for c in claims {
+        let mut basis = c.catch_up_basis_fen;
+        let mut receipts = c.catch_up_received_fen;
+        let mut cap = c.restorable_fen;
+        // A guarantor participates in the original claim. Only a payment in
+        // excess of the creditor's outstanding balance goes to the guarantor.
+        if let Some(&(security, amount)) = substitutions.get(c.claim_id.as_str()) {
+            let refund = recovered.get(security).copied().unwrap_or(0);
+            basis = v11_add(basis, amount)?;
+            receipts = v11_add(receipts, refund)?;
+            cap = v11_add(cap, v11_sub(amount, refund)?)?;
+        }
+        if basis > receipts && cap > 0 {
+            let remaining = basis - receipts;
+            if remaining > cap {
                 return Err(invalid("catch-up basis exceeds legally remaining cap"));
             }
-            rows.push((
-                id.clone(),
-                c.catch_up_basis_fen,
-                c.catch_up_received_fen,
-                cap,
-            ));
+            rows.push((c.claim_id.clone(), basis, receipts, remaining));
         }
     }
     rows.sort_by(|a, b| {
@@ -1072,7 +1216,6 @@ fn catch_up(
     }
     let mut targets = BTreeMap::new();
     let mut amounts = BTreeMap::new();
-    let mut fraction = BTreeMap::new();
     for (id, a, r, cap) in rows {
         let level = lambda.times(&ExactRatio::integer(a))?;
         let target = if v11_ratio_cmp(&level, &ExactRatio::integer(r))?.is_gt() {
@@ -1084,7 +1227,6 @@ fn catch_up(
             return Err(invalid("catch-up water level exceeds cap"));
         }
         let floor = target.floor()?;
-        fraction.insert(id.clone(), (target.numerator % target.denominator > 0, cap));
         amounts.insert(id.clone(), floor);
         targets.insert(id, target);
     }
@@ -1101,10 +1243,12 @@ fn catch_up(
     });
     for (id, _, _) in order {
         let q = amounts.get_mut(&id).expect("target has an amount");
-        if remainder > 0 && *q < fraction[&id].1 {
-            *q = v11_add(*q, 1)?;
-            remainder -= 1;
+        if remainder == 0 {
+            break;
         }
+        // A fractional target strictly below its integral cap can round up.
+        *q = v11_add(*q, 1)?;
+        remainder -= 1;
     }
     if remainder != 0 {
         return Err(invalid("catch-up fractional remainder cannot be allocated"));
@@ -1130,6 +1274,31 @@ fn asset_realize(
     credit(s, &cfg.cost_recipient, a.costs_fen)?;
     Ok(())
 }
+fn distribute_secured_rank(
+    s: &mut ReorgExecutionStateV12,
+    ids: &[String],
+    cash: Fen,
+    report: &mut BTreeMap<String, Fen>,
+    record_zero_rank: bool,
+) -> Result<Fen, CbPricingError> {
+    let mut demands = BTreeMap::new();
+    for id in ids {
+        let c = &s.claims[claim_index(s, id)?];
+        demands.insert(id.clone(), ExactRatio::integer(c.restorable_fen));
+    }
+    let total = v11_sum(demands.values().map(|q| q.numerator))?;
+    if total == 0 && !record_zero_rank {
+        return Ok(0);
+    }
+    let budget = cash.min(total);
+    let (amounts, _) = super::exact_largest_remainder(budget, &demands)?;
+    for (id, q) in amounts {
+        paid(s, &id, q, true)?;
+        let old = report.entry(id).or_default();
+        *old = v11_add(*old, q)?;
+    }
+    Ok(budget)
+}
 fn distribute_asset(
     s: &mut ReorgExecutionStateV12,
     i: usize,
@@ -1141,29 +1310,7 @@ fn distribute_asset(
     }
     for group in &asset.rank_groups {
         let cash = s.assets[i].remaining_proceeds_fen;
-        let mut demands = group
-            .iter()
-            .map(|id| Ok((id.clone(), s.claims[claim_index(s, id)?].restorable_fen)))
-            .collect::<Result<Vec<_>, CbPricingError>>()?;
-        demands.sort_by(|a, b| a.0.cmp(&b.0));
-        let total = v11_sum(demands.iter().map(|x| x.1))?;
-        if total == 0 {
-            continue;
-        }
-        let budget = cash.min(total);
-        let ratio_demands = demands
-            .iter()
-            .map(|(id, q)| (id.clone(), ExactRatio::integer(*q)))
-            .collect::<BTreeMap<_, _>>();
-        let (amounts, _) = super::exact_largest_remainder(budget, &ratio_demands)?;
-        for (id, _) in &demands {
-            let q = *amounts
-                .get(id)
-                .ok_or_else(|| invalid("asset rank allocation row missing"))?;
-            paid(s, id, q, true)?;
-            let old = report.entry(id.clone()).or_default();
-            *old = v11_add(*old, q)?;
-        }
+        let budget = distribute_secured_rank(s, group, cash, report, false)?;
         s.assets[i].remaining_proceeds_fen -= budget;
         s.assets[i].secured_paid_fen = v11_add(s.assets[i].secured_paid_fen, budget)?;
     }
@@ -1185,12 +1332,15 @@ fn passes(
     cfg: &ReorgExecutionConfigV12,
     r: &ReorgExecutionVoteRecordV12,
 ) -> Result<BTreeMap<ReorgClassV11, bool>, CbPricingError> {
-    let mut imported_ballot_keys = BTreeSet::new();
+    let mut ballots = BTreeMap::new();
     for ballot in &r.ballots {
         if ballot.yes && !ballot.attends {
             return Err(invalid("imported ballot votes yes without attendance"));
         }
-        if !imported_ballot_keys.insert((ballot.class.clone(), ballot.creditor.clone())) {
+        if ballots
+            .insert((&ballot.class, &ballot.creditor), ballot)
+            .is_some()
+        {
             return Err(invalid("duplicate imported reorganization ballot"));
         }
     }
@@ -1206,27 +1356,19 @@ fn passes(
         let mut yes = 0;
         let mut heads = 0;
         let mut yesheads = 0;
-        let mut seen_ballots = BTreeSet::new();
         for ((g, a), q) in &r.claims {
             if g != &class || (class == ReorgClassV11::Equity && r.recused_equity.contains(a)) {
                 continue;
             }
             total = v11_add(total, *q)?;
-            let b = r.ballots.iter().find(|b| &b.class == g && &b.creditor == a);
-            if let Some(b) = b {
-                if b.yes && !b.attends {
-                    return Err(invalid("imported ballot votes yes without attendance"));
-                }
-                if !seen_ballots.insert((b.class.clone(), b.creditor.clone())) {
-                    return Err(invalid("duplicate imported reorganization ballot"));
-                }
-                if b.attends {
-                    attending = v11_add(attending, *q)?;
-                    heads += 1;
-                    if b.yes {
-                        yes = v11_add(yes, *q)?;
-                        yesheads += 1;
-                    }
+            if let Some(b) = ballots.get(&(g, a))
+                && b.attends
+            {
+                attending = v11_add(attending, *q)?;
+                heads += 1;
+                if b.yes {
+                    yes = v11_add(yes, *q)?;
+                    yesheads += 1;
                 }
             }
         }
@@ -1250,8 +1392,8 @@ fn passes(
     Ok(out)
 }
 fn permission_passes(r: &ReorgExecutionVoteRecordV12) -> Result<bool, CbPricingError> {
-    // Art. 64 permission meeting: distinct attending creditor headcount, and
-    // strict majority of the total unsecured admitted voting amount.
+    // EBL Art. 64 requires over half the attending creditors and at least
+    // half the total unsecured amount. Each creditor counts once.
     let mut claims = BTreeMap::<ActorIdV11, Fen>::new();
     let mut unsecured = BTreeMap::<ActorIdV11, Fen>::new();
     for ((class, a), q) in &r.claims {
@@ -1286,7 +1428,7 @@ fn permission_passes(r: &ReorgExecutionVoteRecordV12) -> Result<bool, CbPricingE
     Ok(heads > 0
         && total > 0
         && v11_unsigned_cmp(yesheads, heads, 1, 2)?.is_gt()
-        && v11_unsigned_cmp(yes, total, 1, 2)?.is_gt())
+        && v11_unsigned_cmp(yes, total, 1, 2)?.is_ge())
 }
 fn modification<'a>(
     cfg: &'a ReorgExecutionConfigV12,
@@ -1380,6 +1522,33 @@ fn enter(
     }
     Ok(s)
 }
+// Earlier estate draws count toward cumulative registered consideration.
+// Only cash still held above the unearned balance needs to move.
+fn release_subscription(
+    cfg: &ReorgExecutionConfigV12,
+    s: &mut ReorgExecutionStateV12,
+    n: &ReorgExecutionNodeV12,
+    refundable: Fen,
+) -> Result<(), CbPricingError> {
+    let p = plan(cfg)?;
+    let key = (p.plan_id.clone(), p.investor.clone());
+    if let Some(held) = s.cash.escrow.get_mut(&key)
+        && *held > refundable
+    {
+        if !n.cash_open {
+            return Err(inst_action("equity subscription settlement closed"));
+        }
+        let transfer = *held - refundable;
+        if refundable == 0 {
+            s.cash.escrow.remove(&key);
+        } else {
+            *held = refundable;
+        }
+        let cash = account(s, &estate(cfg));
+        *cash = v11_add(*cash, transfer)?;
+    }
+    Ok(())
+}
 fn perform(
     cfg: &ReorgExecutionConfigV12,
     s: &mut ReorgExecutionStateV12,
@@ -1401,12 +1570,8 @@ fn perform(
     {
         return Err(inst_action("unavailable/duplicate installment"));
     }
-    if let PropertyDomainV11::DebtorEstate(_) = o.payer {
-        let p = plan(cfg)?;
-        let key = (cfg.confirmed_plan_id.clone(), p.investor.clone());
-        let escrow = s.cash.escrow.remove(&key).unwrap_or(0);
-        let a = account(s, &estate(cfg));
-        *a = v11_add(*a, escrow)?;
+    if o.cash_fen > 0 && o.payer == estate(cfg) {
+        release_subscription(cfg, s, n, 0)?;
     }
     let a = account(s, &o.payer);
     if *a < o.cash_fen {
@@ -1422,6 +1587,7 @@ fn perform(
         if !sec.perfected
             || sec.judicially_blocked
             || !sec.beneficiary_claim_ids.contains(&o.claim_id)
+            || !sec.obligation_ids.contains(&o.obligation_id)
         {
             return Err(inst_action("unavailable security performance"));
         }
@@ -1508,10 +1674,19 @@ fn act(
                 || !n.securities_open
                 || l.registered
                 || n.at < l.registration_at
-                || s.investment_funded_fen.get(&l.owner).copied().unwrap_or(0)
-                    < l.subscription_required_fen
             {
                 return Err(inst_action("unfunded/closed/premature equity registration"));
+            }
+            if l.subscription_required_fen > 0 {
+                let funded = s.investment_funded_fen.get(&l.owner).copied().unwrap_or(0);
+                let required = v11_add(
+                    registered_subscriptions(&s.equity_lots, &l.owner)?,
+                    l.subscription_required_fen,
+                )?;
+                let refundable = funded
+                    .checked_sub(required)
+                    .ok_or_else(|| inst_action("unfunded/closed/premature equity registration"))?;
+                release_subscription(cfg, s, n, refundable)?;
             }
             if let Some(id) = &l.claim_id {
                 let i = claim_index(s, id)?;
@@ -1711,6 +1886,64 @@ fn act(
     }
     Ok(())
 }
+// Compare cumulative cash, registered credit and transferable credit separately
+// at each event. Performed payments and registered lots survive unchanged.
+fn reduces_rights(
+    s: &ReorgExecutionStateV12,
+    m: &ReorgExecutionModificationV12,
+    id: &str,
+) -> Result<bool, CbPricingError> {
+    let mut events = BTreeMap::<InstitutionalInstant, [[Fen; 3]; 2]>::new();
+    for (side, (installments, lots)) in [
+        (&s.installments, &s.equity_lots),
+        (&m.installments, &m.equity_lots),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut add =
+            |at: InstitutionalInstant, kind: usize, amount: Fen| -> Result<(), CbPricingError> {
+                let v = &mut events.entry(at).or_default()[side][kind];
+                *v = v11_add(*v, amount)?;
+                Ok(())
+            };
+        for o in installments {
+            if o.claim_id == id && (side != 0 || !s.performed.contains(&o.obligation_id)) {
+                add(o.due_at.clone(), 0, o.cash_fen)?;
+            }
+        }
+        for lot in lots {
+            if lot.claim_id.as_deref() == Some(id) && (side != 0 || !lot.registered) {
+                add(lot.registration_at.clone(), 1, lot.satisfaction_credit_fen)?;
+                add(
+                    InstitutionalInstant {
+                        date: lot.transferable_from,
+                        phase: 0,
+                        sequence: 0,
+                    },
+                    2,
+                    lot.satisfaction_credit_fen,
+                )?;
+            }
+        }
+    }
+    let mut cumulative = [[0; 3]; 2];
+    for amounts in events.into_values() {
+        for (total, row) in cumulative.iter_mut().zip(amounts) {
+            for (to, delta) in total.iter_mut().zip(row) {
+                *to = v11_add(*to, delta)?;
+            }
+        }
+        if cumulative[0]
+            .iter()
+            .zip(&cumulative[1])
+            .any(|(old, new)| new < old)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 fn court(
     submission: Option<&InstitutionalInstant>,
     cfg: &ReorgExecutionConfigV12,
@@ -1749,6 +1982,19 @@ fn court(
     if at != &n.at || authority.is_empty() {
         return Err(invalid("unbound execution court order"));
     }
+    if matches!(
+        s.phase,
+        ReorgExecutionPhaseV12::FailedByCourt | ReorgExecutionPhaseV12::Liquidating
+    ) {
+        if matches!(
+            event,
+            ReorgExecutionCourtEventV12::TerminateExecutionAndDeclareBankruptcy { .. }
+        ) && version == &s.active_version
+        {
+            return Ok(());
+        }
+        return Err(invalid("court termination is final for this execution"));
+    }
     match event {
         ReorgExecutionCourtEventV12::TerminateExecutionAndDeclareBankruptcy { .. } => {
             if version != &s.active_version {
@@ -1766,7 +2012,8 @@ fn court(
         }
         ReorgExecutionCourtEventV12::PermitModification { .. } => {
             let m = modification(cfg, s)?;
-            if version != &m.new_version
+            if s.phase != ReorgExecutionPhaseV12::ModificationRequested
+                || version != &m.new_version
                 || s.application_at
                     .as_ref()
                     .is_none_or(|t| t > at || t.date > m.meeting_at.date.add_days(10))
@@ -1795,7 +2042,8 @@ fn court(
                 .find(|r| r.version == m.new_version && !r.permission_meeting)
                 .ok_or_else(|| v11_tail("missing affected-class revote"))?;
             let passes = passes(cfg, r)?;
-            if version != &m.new_version
+            if s.phase != ReorgExecutionPhaseV12::ReplacementVoting
+                || version != &m.new_version
                 || submission.unwrap_or(&n.at).date > deadline
                 || submission.unwrap_or(&n.at) > &n.at
                 || s.permission_at
@@ -1809,153 +2057,7 @@ fn court(
                 return Err(invalid("unapproved/late replacement plan"));
             }
             for c in &s.claims {
-                let old = s
-                    .installments
-                    .iter()
-                    .filter(|o| o.claim_id == c.claim_id && !s.performed.contains(&o.obligation_id))
-                    .collect::<Vec<_>>();
-                let new = m
-                    .installments
-                    .iter()
-                    .filter(|o| o.claim_id == c.claim_id)
-                    .collect::<Vec<_>>();
-                let old_cash = v11_sum(old.iter().map(|o| o.cash_fen))?;
-                let new_cash = v11_sum(new.iter().map(|o| o.cash_fen))?;
-                let old_credit = v11_sum(
-                    s.equity_lots
-                        .iter()
-                        .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id) && !l.registered)
-                        .map(|l| l.satisfaction_credit_fen),
-                )?;
-                let new_credit = v11_sum(
-                    m.equity_lots
-                        .iter()
-                        .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id))
-                        .map(|l| l.satisfaction_credit_fen),
-                )?;
-                let mut instants = old
-                    .iter()
-                    .map(|o| o.due_at.clone())
-                    .chain(new.iter().map(|o| o.due_at.clone()))
-                    .collect::<Vec<_>>();
-                instants.extend(
-                    s.equity_lots
-                        .iter()
-                        .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id))
-                        .map(|l| l.registration_at.clone()),
-                );
-                instants.extend(
-                    m.equity_lots
-                        .iter()
-                        .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id))
-                        .map(|l| l.registration_at.clone()),
-                );
-                instants.extend(
-                    s.equity_lots
-                        .iter()
-                        .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id))
-                        .flat_map(|l| {
-                            [
-                                InstitutionalInstant {
-                                    date: l.locked_through,
-                                    phase: 0,
-                                    sequence: 0,
-                                },
-                                InstitutionalInstant {
-                                    date: l.transferable_from,
-                                    phase: 0,
-                                    sequence: 0,
-                                },
-                            ]
-                        }),
-                );
-                instants.extend(
-                    m.equity_lots
-                        .iter()
-                        .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id))
-                        .flat_map(|l| {
-                            [
-                                InstitutionalInstant {
-                                    date: l.locked_through,
-                                    phase: 0,
-                                    sequence: 0,
-                                },
-                                InstitutionalInstant {
-                                    date: l.transferable_from,
-                                    phase: 0,
-                                    sequence: 0,
-                                },
-                            ]
-                        }),
-                );
-                instants.sort();
-                instants.dedup();
-                let cumulative_decrease = instants.iter().any(|instant| {
-                    let old_cash_at = old
-                        .iter()
-                        .filter(|o| &o.due_at <= instant)
-                        .try_fold(0u128, |sum, o| sum.checked_add(o.cash_fen));
-                    let new_cash_at = new
-                        .iter()
-                        .filter(|o| &o.due_at <= instant)
-                        .try_fold(0u128, |sum, o| sum.checked_add(o.cash_fen));
-                    let old_equity_at = s
-                        .equity_lots
-                        .iter()
-                        .filter(|l| {
-                            l.claim_id.as_ref() == Some(&c.claim_id)
-                                && &l.registration_at <= instant
-                        })
-                        .try_fold(0u128, |sum, l| sum.checked_add(l.satisfaction_credit_fen));
-                    let new_equity_at = s
-                        .equity_lots
-                        .iter()
-                        .filter(|l| {
-                            l.registered
-                                && l.claim_id.as_ref() == Some(&c.claim_id)
-                                && &l.registration_at <= instant
-                        })
-                        .chain(m.equity_lots.iter().filter(|l| {
-                            l.claim_id.as_ref() == Some(&c.claim_id)
-                                && &l.registration_at <= instant
-                        }))
-                        .try_fold(0u128, |sum, l| sum.checked_add(l.satisfaction_credit_fen));
-                    let old_transfer_at = s
-                        .equity_lots
-                        .iter()
-                        .filter(|l| {
-                            l.claim_id.as_ref() == Some(&c.claim_id)
-                                && l.transferable_from <= instant.date
-                        })
-                        .try_fold(0u128, |sum, l| sum.checked_add(l.satisfaction_credit_fen));
-                    let new_transfer_at = s
-                        .equity_lots
-                        .iter()
-                        .filter(|l| {
-                            l.registered
-                                && l.claim_id.as_ref() == Some(&c.claim_id)
-                                && l.transferable_from <= instant.date
-                        })
-                        .chain(m.equity_lots.iter().filter(|l| {
-                            l.claim_id.as_ref() == Some(&c.claim_id)
-                                && l.transferable_from <= instant.date
-                        }))
-                        .try_fold(0u128, |sum, l| sum.checked_add(l.satisfaction_credit_fen));
-                    match (old_cash_at, new_cash_at, old_equity_at, new_equity_at) {
-                        (Some(oc), Some(nc), Some(oe), Some(ne)) => {
-                            nc < oc
-                                || ne < oe
-                                || matches!(
-                                    (old_transfer_at, new_transfer_at),
-                                    (Some(ot), Some(nt)) if nt < ot
-                                )
-                        }
-                        _ => true,
-                    }
-                });
-                if (new_cash < old_cash || new_credit < old_credit || cumulative_decrease)
-                    && !m.affected_classes.contains(&c.class)
-                {
+                if !m.affected_classes.contains(&c.class) && reduces_rights(s, &m, &c.claim_id)? {
                     return Err(invalid(
                         "adversely changed class omitted from replacement revote",
                     ));
@@ -1993,13 +2095,49 @@ fn court(
             s.phase = ReorgExecutionPhaseV12::ReplacementConfirmed;
         }
         ReorgExecutionCourtEventV12::RejectModification { .. } => {
-            if Some(version) != s.proposed_version.as_ref() {
+            if !matches!(
+                s.phase,
+                ReorgExecutionPhaseV12::ModificationRequested
+                    | ReorgExecutionPhaseV12::ModificationPermitted
+                    | ReorgExecutionPhaseV12::ReplacementVoting
+            ) || Some(version) != s.proposed_version.as_ref()
+            {
                 return Err(invalid("rejection bound to wrong modification"));
             }
             // Rejection alone is not an Art. 93 bankruptcy declaration.
             s.termination_requested = true;
         }
     }
+    Ok(())
+}
+fn pay_old_equity(
+    cfg: &ReorgExecutionConfigV12,
+    s: &mut ReorgExecutionStateV12,
+) -> Result<(), CbPricingError> {
+    let cash = *account(s, &estate(cfg));
+    if cash == 0 {
+        return Ok(());
+    }
+    if cfg.base.old_equity_votes.values().all(|q| *q == 0) {
+        return Err(v11_tail("surplus lacks old-equity ownership"));
+    }
+    let demands = cfg
+        .base
+        .old_equity_votes
+        .iter()
+        .map(|(actor, votes)| (actor.0.clone(), ExactRatio::integer(u128::from(*votes))))
+        .collect();
+    let (amounts, _) = super::exact_weight_apportionment(cash, &demands)?;
+    for actor in cfg.base.old_equity_votes.keys() {
+        credit(
+            s,
+            actor,
+            *amounts
+                .get(&actor.0)
+                .ok_or_else(|| invalid("surplus row missing"))?,
+        )?;
+    }
+    *account(s, &estate(cfg)) = 0;
     Ok(())
 }
 fn complete(
@@ -2045,13 +2183,9 @@ fn complete(
                 "completion escrow movement requires cash settlement",
             ));
         }
-        for ((id, a), q) in std::mem::take(&mut s.cash.escrow) {
-            if id == cfg.confirmed_plan_id && a == p.investor {
-                let c = account(s, &estate(cfg));
-                *c = v11_add(*c, q)?;
-            } else {
-                credit(s, &a, q)?;
-            }
+        release_subscription(cfg, s, n, 0)?;
+        for ((_, a), q) in std::mem::take(&mut s.cash.escrow) {
+            credit(s, &a, q)?;
         }
     }
     if s.equity_lots.is_empty() {
@@ -2060,24 +2194,7 @@ fn complete(
             if !n.cash_open {
                 return Err(inst_action("closed completion surplus payment"));
             }
-            let total = v11_sum(cfg.base.old_equity_votes.values().map(|q| u128::from(*q)))?;
-            if total == 0 {
-                return Err(v11_tail("completion surplus lacks old-equity ownership"));
-            }
-            let demands = cfg
-                .base
-                .old_equity_votes
-                .iter()
-                .map(|(a, q)| (a.0.clone(), ExactRatio::integer(u128::from(*q))))
-                .collect::<BTreeMap<_, _>>();
-            let (amounts, _) = super::exact_weight_apportionment(cash, &demands)?;
-            for a in cfg.base.old_equity_votes.keys() {
-                let q = *amounts
-                    .get(&a.0)
-                    .ok_or_else(|| invalid("completion surplus row missing"))?;
-                credit(s, a, q)?;
-            }
-            *account(s, &estate(cfg)) = 0;
+            pay_old_equity(cfg, s)?;
         }
     } else if *account(s, &estate(cfg)) > 0 {
         return Err(v11_tail(
@@ -2099,44 +2216,18 @@ fn finish(
 ) -> Result<ReorgExecutionStateV12, CbPricingError> {
     finish_with_submission(cfg, input, n, None)
 }
-fn finish_with_submission(
-    cfg: &ReorgExecutionConfigV12,
-    input: &ReorgExecutionStateV12,
-    n: &ReorgExecutionNodeV12,
-    submission: Option<&InstitutionalInstant>,
-) -> Result<ReorgExecutionStateV12, CbPricingError> {
-    let mut s = input.clone();
-    court(submission, cfg, &mut s, n)?;
-    complete(cfg, &mut s, n)?;
+pub(super) fn refresh_execution_promises(
+    s: &mut ReorgExecutionStateV12,
+) -> Result<(), CbPricingError> {
+    let rows = scheduled_claims(&s.installments, &s.equity_lots, Some(&s.performed));
     for c in &mut s.claims {
-        c.promised_fen = v11_add(
-            v11_sum(
-                s.installments
-                    .iter()
-                    .filter(|o| o.claim_id == c.claim_id)
-                    .map(|o| o.cash_fen),
-            )?,
-            v11_sum(
-                s.equity_lots
-                    .iter()
-                    .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id))
-                    .map(|l| l.satisfaction_credit_fen),
-            )?,
+        let row = rows.get(c.claim_id.as_str()).copied().unwrap_or_default();
+        c.promised_fen = row.promise()?;
+        let delivered = v11_add(
+            row.paid.ok_or_else(v11_numeric)?,
+            row.registered.ok_or_else(v11_numeric)?,
         )?;
-        c.unpaid_promise_fen = v11_add(
-            v11_sum(
-                s.installments
-                    .iter()
-                    .filter(|o| o.claim_id == c.claim_id && !s.performed.contains(&o.obligation_id))
-                    .map(|o| o.cash_fen),
-            )?,
-            v11_sum(
-                s.equity_lots
-                    .iter()
-                    .filter(|l| l.claim_id.as_ref() == Some(&c.claim_id) && !l.registered)
-                    .map(|l| l.satisfaction_credit_fen),
-            )?,
-        )?;
+        c.unpaid_promise_fen = v11_sub(c.promised_fen, delivered)?;
         if !matches!(
             s.phase,
             ReorgExecutionPhaseV12::FailedByCourt
@@ -2146,6 +2237,18 @@ fn finish_with_submission(
             c.conditional_reduction_fen = c.restorable_fen.saturating_sub(c.unpaid_promise_fen);
         }
     }
+    Ok(())
+}
+fn finish_with_submission(
+    cfg: &ReorgExecutionConfigV12,
+    input: &ReorgExecutionStateV12,
+    n: &ReorgExecutionNodeV12,
+    submission: Option<&InstitutionalInstant>,
+) -> Result<ReorgExecutionStateV12, CbPricingError> {
+    let mut s = input.clone();
+    court(submission, cfg, &mut s, n)?;
+    complete(cfg, &mut s, n)?;
+    refresh_execution_promises(&mut s)?;
     if let Some(r) = s.votes.last_mut() {
         r.completed = true;
     }
@@ -2192,7 +2295,7 @@ pub fn advance_cb_eb_reorg_execution_state_v12(
             c.claim_id.clone(),
             v11_sub(c.cash_satisfied_fen, old.cash_satisfied_fen)?,
         );
-        if state.phase == ReorgExecutionPhaseV12::FailedByCourt {
+        if state.phase == ReorgExecutionPhaseV12::FailedByCourt && input.phase != state.phase {
             reinstated_fen_by_claim.insert(c.claim_id.clone(), c.restorable_fen);
         }
     }
@@ -2286,28 +2389,14 @@ fn liquidate_with_recourse(
                     "security realization requires resolved perfection/judicial release",
                 ));
             }
-            let mut ids = sec.beneficiary_claim_ids.clone();
-            ids.sort();
-            let demands = ids
-                .iter()
-                .map(|id| Ok((id.clone(), s.claims[claim_index(&s, id)?].restorable_fen)))
-                .collect::<Result<Vec<_>, CbPricingError>>()?;
-            let total = v11_sum(demands.iter().map(|(_, q)| *q))?;
-            let budget = cash.min(total);
-            let ratio_demands = demands
-                .iter()
-                .map(|(id, demand)| (id.clone(), ExactRatio::integer(*demand)))
-                .collect::<BTreeMap<_, _>>();
-            let (amounts, _) = super::exact_largest_remainder(budget, &ratio_demands)?;
-            for (id, _) in &demands {
-                let amount = *amounts
-                    .get(id)
-                    .ok_or_else(|| invalid("security rank allocation row missing"))?;
-                paid(&mut s, id, amount, true)?;
-                s.securities[i].paid_cash_fen = v11_add(s.securities[i].paid_cash_fen, amount)?;
-                let p = security_paid_fen.entry(id.clone()).or_default();
-                *p = v11_add(*p, amount)?;
-            }
+            let budget = distribute_secured_rank(
+                &mut s,
+                &sec.beneficiary_claim_ids,
+                cash,
+                &mut security_paid_fen,
+                true,
+            )?;
+            s.securities[i].paid_cash_fen = v11_add(sec.paid_cash_fen, budget)?;
             cash -= budget;
             s.cash.trusts.insert(sec.security_id.clone(), 0);
             if cash > 0 {
@@ -2324,43 +2413,34 @@ fn liquidate_with_recourse(
         }
         *cash -= cost;
         credit(&mut s, &cfg.cost_recipient, cost)?;
-        for tier in 0..3 {
-            let ids = s
-                .claims
+        let mut substitutions = BTreeMap::new();
+        for r in recourse {
+            let sec = s
+                .securities
                 .iter()
-                .filter(|c| match tier {
-                    0 => c.class == ReorgClassV11::Employee,
-                    1 => matches!(
-                        c.class,
-                        ReorgClassV11::Tax | ReorgClassV11::NonVotingSocialInsurance
-                    ),
-                    _ => {
-                        matches!(
-                            c.class,
-                            ReorgClassV11::Ordinary | ReorgClassV11::SmallOrdinary(_)
-                        ) || c.deficiency_to_ordinary
-                    }
-                })
-                .map(|c| c.claim_id.clone())
-                .collect::<Vec<_>>();
+                .find(|x| x.security_id == r.security_id)
+                .ok_or_else(|| invalid("unknown recourse security"))?;
+            substitutions.insert(
+                r.claim_id.as_str(),
+                (r.security_id.as_str(), sec.paid_cash_fen),
+            );
+        }
+        for tier in 0..3 {
             let cash = *account(&mut s, &domain);
-            // A recourse guarantor substitutes in the original participation, never
-            // alongside a duplicate estate claim. Partial satisfaction refunds excess.
-            let mut participation = s.clone();
-            for r in recourse {
-                let sec = s
-                    .securities
-                    .iter()
-                    .find(|x| x.security_id == r.security_id)
-                    .ok_or_else(|| invalid("unknown recourse security"))?;
-                let refund = recovered.get(&r.security_id).copied().unwrap_or(0);
-                let i = claim_index(&participation, &r.claim_id)?;
-                let c = &mut participation.claims[i];
-                c.catch_up_basis_fen = v11_add(c.catch_up_basis_fen, sec.paid_cash_fen)?;
-                c.catch_up_received_fen = v11_add(c.catch_up_received_fen, refund)?;
-                c.restorable_fen = v11_add(c.restorable_fen, v11_sub(sec.paid_cash_fen, refund)?)?;
-            }
-            let (amounts, exact) = catch_up(&participation, &ids, cash)?;
+            let claims = s.claims.iter().filter(|c| match tier {
+                0 => c.class == ReorgClassV11::Employee,
+                1 => matches!(
+                    c.class,
+                    ReorgClassV11::Tax | ReorgClassV11::NonVotingSocialInsurance
+                ),
+                _ => {
+                    matches!(
+                        c.class,
+                        ReorgClassV11::Ordinary | ReorgClassV11::SmallOrdinary(_)
+                    ) || c.deficiency_to_ordinary
+                }
+            });
+            let (amounts, exact) = catch_up(claims, cash, &substitutions, recovered)?;
             targets.extend(exact);
             for (id, q) in amounts {
                 *account(&mut s, &domain) -= q;
@@ -2386,27 +2466,7 @@ fn liquidate_with_recourse(
                 estate_paid_fen.insert(id, q);
             }
         }
-        let cash = *account(&mut s, &domain);
-        *account(&mut s, &domain) = 0;
-        let total_votes = v11_sum(cfg.base.old_equity_votes.values().map(|q| u128::from(*q)))?;
-        if cash > 0 && total_votes == 0 {
-            return Err(v11_tail("liquidation surplus lacks old-equity ownership"));
-        }
-        if cash > 0 {
-            let demands = cfg
-                .base
-                .old_equity_votes
-                .iter()
-                .map(|(actor, votes)| (actor.0.clone(), ExactRatio::integer(u128::from(*votes))))
-                .collect::<BTreeMap<_, _>>();
-            let (amounts, _) = super::exact_weight_apportionment(cash, &demands)?;
-            for actor in cfg.base.old_equity_votes.keys() {
-                let amount = *amounts
-                    .get(&actor.0)
-                    .ok_or_else(|| invalid("liquidation surplus row missing"))?;
-                credit(&mut s, actor, amount)?;
-            }
-        }
+        pay_old_equity(cfg, &mut s)?;
         s.phase = ReorgExecutionPhaseV12::Liquidating;
         s.liquidation_complete = true;
     }

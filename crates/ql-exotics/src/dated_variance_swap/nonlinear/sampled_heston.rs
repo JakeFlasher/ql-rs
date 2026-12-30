@@ -1,7 +1,7 @@
 //! Exact Fourier-radial and damped-wing valuation for 1 or 2 unfinished
 //! stochastic Heston sampled squared-log returns alongside arbitrary booked history.
 use super::{E, Result, VarianceTransformOptions, checked, w};
-use ql_ad::{Real, ScaledJetCoeff as Wide, sum_products};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope, sum_products};
 use ql_math::quadrature::gauss_legendre;
 use ql_math::scaled_math::scaled_exp;
 use ql_models::{Complex, HestonJointLogReturnCf};
@@ -1226,19 +1226,21 @@ impl<'a, T: Real> SampledHestonEngine<'a, T> {
 
             // 2. Detached saddle search minimizing Re ln phi(-i*s*alpha) - alpha*r - ln(alpha).
             let eval_obj = |s_eng: &mut Self, al: f64| -> Result<(f64, f64)> {
-                let z0 = Complex::from_f64(0.0, -s_sign * al);
-                let lcf = s_eng.eval_ln_cf_1d(cf_1d, z0)?;
-                let c0 = if let Some(p0) = atom_1d {
-                    let full = lcf.exp() - (mu_atom * (s_sign * al)).exp() * p0;
-                    if full.re.val() <= 0.0 {
-                        return Ok((f64::INFINITY, f64::NEG_INFINITY));
-                    }
-                    full.re.val().ln()
-                } else {
-                    lcf.re.val()
-                };
-                let obj = c0 - al * r_val - al.ln();
-                Ok((obj, c0))
+                TapeScope::probe(|| {
+                    let z0 = Complex::from_f64(0.0, -s_sign * al);
+                    let lcf = s_eng.eval_ln_cf_1d(cf_1d, z0)?;
+                    let c0 = if let Some(p0) = atom_1d {
+                        let full = lcf.exp() - (mu_atom * (s_sign * al)).exp() * p0;
+                        if full.re.val() <= 0.0 {
+                            return Ok((f64::INFINITY, f64::NEG_INFINITY));
+                        }
+                        full.re.val().ln()
+                    } else {
+                        lcf.re.val()
+                    };
+                    let obj = c0 - al * r_val - al.ln();
+                    Ok((obj, c0))
+                })
             };
 
             let (mut lo_a, mut hi_a) = (hi * 1e-5, hi);
@@ -1278,21 +1280,23 @@ impl<'a, T: Real> SampledHestonEngine<'a, T> {
             // 3. Per-panel phase-flattened 12-pt barycentric CF + 16-pt scalar oscillatory kernel,
             // with step size adapting directly to Re/Im variation of ln phi across each panel.
             let delta_u = (1e-3 * alpha).clamp(1e-5, 1e-2);
-            let lcf_d =
-                self.eval_ln_cf_1d(cf_1d, Complex::from_f64(s_sign * delta_u, -s_sign * alpha))?;
-            let sigma_u0 = if let Some(p0) = atom_1d {
-                let full_d = (lcf_d - T::from_f64(c0_best)).exp();
-                let a_re = (mu_atom.val() * (s_sign * alpha) - c0_best).exp();
-                let a_im = mu_atom.val() * (s_sign * delta_u);
-                let cd_re = full_d.re.val() - p0.val() * a_re * a_im.cos();
-                let cd_im = full_d.im.val() - p0.val() * a_re * a_im.sin();
-                let curv =
-                    (-2.0 * cd_re.hypot(cd_im).max(1e-30).ln() / (delta_u * delta_u)).max(1e-8);
-                (1.0 / curv.sqrt()).clamp(0.15, 500.0)
-            } else {
-                let curv = (2.0 * (c0_best - lcf_d.re.val()) / (delta_u * delta_u)).max(1e-8);
-                (1.0 / curv.sqrt()).clamp(0.15, 500.0)
-            };
+            let sigma_u0 = TapeScope::probe(|| -> Result<f64> {
+                let lcf_d = self
+                    .eval_ln_cf_1d(cf_1d, Complex::from_f64(s_sign * delta_u, -s_sign * alpha))?;
+                Ok(if let Some(p0) = atom_1d {
+                    let full_d = (lcf_d - T::from_f64(c0_best)).exp();
+                    let a_re = (mu_atom.val() * (s_sign * alpha) - c0_best).exp();
+                    let a_im = mu_atom.val() * (s_sign * delta_u);
+                    let cd_re = full_d.re.val() - p0.val() * a_re * a_im.cos();
+                    let cd_im = full_d.im.val() - p0.val() * a_re * a_im.sin();
+                    let curv =
+                        (-2.0 * cd_re.hypot(cd_im).max(1e-30).ln() / (delta_u * delta_u)).max(1e-8);
+                    (1.0 / curv.sqrt()).clamp(0.15, 500.0)
+                } else {
+                    let curv = (2.0 * (c0_best - lcf_d.re.val()) / (delta_u * delta_u)).max(1e-8);
+                    (1.0 / curv.sqrt()).clamp(0.15, 500.0)
+                })
+            })?;
 
             let mut step = (0.7 * sigma_u0).min(alpha.max(0.2) * 0.9).max(0.1);
             let mut u_lo = 0.0_f64;
@@ -1573,8 +1577,11 @@ impl<'a, T: Real> SampledHestonEngine<'a, T> {
         let e1 = self.law.raw_ey2[0].val().max(0.0);
         let e2 = self.law.raw_ey2[1].val().max(0.0);
         let h_v = h_ann.val();
-        let w1_wide = self.scalar_marginal_wing_1d(&m0, e1, h_v)?;
-        let w2_wide = self.scalar_marginal_wing_1d(&m1, e2, h_v)?;
+        let mut marginal = |m: &HestonJointLogReturnCf<T>, e, h| {
+            TapeScope::probe(|| self.scalar_marginal_wing_1d(m, e, h))
+        };
+        let w1_wide = marginal(&m0, e1, h_v)?;
+        let w2_wide = marginal(&m1, e2, h_v)?;
         let w1_rate = w1_wide.to_f64().max(0.0);
         let w2_rate = w2_wide.to_f64().max(0.0);
         let lower_wing = w1_rate.max(w2_rate);
@@ -1588,8 +1595,8 @@ impl<'a, T: Real> SampledHestonEngine<'a, T> {
         } else {
             0.5
         };
-        let u1_wide = self.scalar_marginal_wing_1d(&m0, e1, alpha * h_v)?;
-        let u2_wide = self.scalar_marginal_wing_1d(&m1, e2, (1.0 - alpha) * h_v)?;
+        let u1_wide = marginal(&m0, e1, alpha * h_v)?;
+        let u2_wide = marginal(&m1, e2, (1.0 - alpha) * h_v)?;
         let upper_wing = (u1_wide.to_f64().max(0.0) + u2_wide.to_f64().max(0.0)).max(lower_wing);
         let cash_upper = ((u1_wide * cash_face).to_f64().max(0.0)
             + (u2_wide * cash_face).to_f64().max(0.0))

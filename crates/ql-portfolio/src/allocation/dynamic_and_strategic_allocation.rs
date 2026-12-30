@@ -1,7 +1,8 @@
 //! Dynamic trading with transaction costs, strategic asset allocation, and lifecycle labor-risk choice.
 
-use super::markowitz_and_risk_budgeting::invm;
-use ql_ad::Real;
+use super::markowitz_and_risk_budgeting::{AllocationError, checked_correlation, reduce_augmented};
+use crate::execution::positive_or;
+use ql_ad::{Real, TapeScope};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GarleanuPedersenDynamicAimPortfolioSpec<T: Real = f64> {
@@ -9,70 +10,153 @@ pub struct GarleanuPedersenDynamicAimPortfolioSpec<T: Real = f64> {
     pub current_weights: Vec<T>,
     pub slow_alpha_vector: Vec<T>,
     pub fast_alpha_vector: Vec<T>,
+    /// One-period decay, with zero denoting a constant and 0 < φ < 2 a stationary signal.
     pub slow_mean_reversion_phi: T,
+    /// One-period decay of the fast signal under the same convention.
     pub fast_mean_reversion_phi: T,
     pub risk_aversion_gamma: T,
+    /// Nonnegative multiplier of return covariance in the quadratic trading cost.
     pub transaction_cost_kappa: T,
+    /// Simple interest rate with one-period discount factor 1/(1+r).
     pub discount_rate_r: T,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GarleanuPedersenDynamicAimPortfolioReport<T: Real = f64> {
+    /// Fraction of the distance traded toward the aim (a/λ in the paper).
     pub optimal_trading_rate_a: T,
     pub slow_alpha_aim_attenuation: T,
     pub fast_alpha_aim_attenuation: T,
     pub markowitz_target_weights: Vec<T>,
     pub aim_portfolio_weights: Vec<T>,
     pub next_period_optimal_weights: Vec<T>,
+    /// Markowitz turnover minus executed turnover. Offsetting signals can make it negative.
     pub turnover_l1_saved_vs_markowitz: T,
     pub quadratic_transaction_cost: T,
+}
+
+// Gârleanu & Pedersen (2013), Assumption 1 and Eqs. (9), (14). With 1−ρ = 1/(1+r),
+// k u² + (γ + k r) u = γ. Return the fraction u and k u/γ for the aim.
+pub(crate) fn aim_trading_rate<T: Real>(gamma: T, k: T, r: T) -> (T, T) {
+    // When γ/k underflows, its square root can still determine both
+    // the trading rate and the signal attenuation at low discount rates.
+    if k.val() > gamma.val() && !(gamma.val() / k.val()).is_normal() {
+        let root = gamma.sqrt() / k.sqrt();
+        let b = (gamma / k + r) * 0.5;
+        let denom = b + ql_math::scaled_math::hypot(b, root);
+        return (root * (root / denom), T::one() / denom);
+    }
+    // Normalize by the larger coefficient, then rationalize the positive root.
+    let (g, cost) = if k.val() > gamma.val() {
+        (gamma / k, T::one())
+    } else {
+        (T::one(), k / gamma)
+    };
+    let b = (g + cost * r) * 0.5;
+    let denom = if b.val() > 1e150 {
+        b * 2.
+    } else {
+        b + (b * b + g * cost).sqrt()
+    };
+    (g / denom, cost / denom)
 }
 
 pub fn solve_garleanu_pedersen_dynamic_aim_portfolio<T: Real>(
     s: &GarleanuPedersenDynamicAimPortfolioSpec<T>,
 ) -> GarleanuPedersenDynamicAimPortfolioReport<T> {
-    let rho = T::one() / (T::one() + s.discount_rate_r.max_val(T::zero()));
-    let g = s.risk_aversion_gamma.max_val(T::from_f64(1e-8));
-    let k = s.transaction_cost_kappa.max_val(T::from_f64(1e-8));
-    let b = g + k * (T::one() - rho);
-    let a = ((b * b + T::from_f64(4.0) * g * k * rho).sqrt() - b)
-        / (T::from_f64(2.0) * k * rho).max_val(T::from_f64(1e-12));
-    let one_minus_a = T::one() - a;
-    let ps = T::one() / (T::one() + s.slow_mean_reversion_phi * k * a / g);
-    let pf = T::one() / (T::one() + s.fast_mean_reversion_phi * k * a / g);
-    let inv = invm(&s.covariance);
-    let n = s.current_weights.len();
-    let mut mw = vec![T::zero(); n];
-    let mut aim = vec![T::zero(); n];
-    for i in 0..n {
-        for j in 0..n {
-            mw[i] += inv[i][j] * (s.slow_alpha_vector[j] + s.fast_alpha_vector[j]) / g;
-            aim[i] += inv[i][j] * (ps * s.slow_alpha_vector[j] + pf * s.fast_alpha_vector[j]) / g;
+    TapeScope::rollback_on_err(|| dynamic_aim(s)).unwrap_or_else(|_| {
+        let nan = T::from_f64(f64::NAN);
+        let invalid = vec![nan; s.current_weights.len()];
+        GarleanuPedersenDynamicAimPortfolioReport {
+            optimal_trading_rate_a: nan,
+            slow_alpha_aim_attenuation: nan,
+            fast_alpha_aim_attenuation: nan,
+            markowitz_target_weights: invalid.clone(),
+            aim_portfolio_weights: invalid.clone(),
+            next_period_optimal_weights: invalid,
+            turnover_l1_saved_vs_markowitz: nan,
+            quadratic_transaction_cost: nan,
         }
+    })
+}
+
+fn dynamic_aim<T: Real>(
+    s: &GarleanuPedersenDynamicAimPortfolioSpec<T>,
+) -> Result<GarleanuPedersenDynamicAimPortfolioReport<T>, AllocationError> {
+    let n = s.current_weights.len();
+    let g = s.risk_aversion_gamma;
+    let k = s.transaction_cost_kappa;
+    let r = s.discount_rate_r;
+    if s.covariance.len() != n
+        || s.slow_alpha_vector.len() != n
+        || s.fast_alpha_vector.len() != n
+        || g.val() <= 0.
+        || k.val() < 0.
+        || r.val() < 0.
+        || !(0.0..2.0).contains(&s.slow_mean_reversion_phi.val())
+        || !(0.0..2.0).contains(&s.fast_mean_reversion_phi.val())
+        || s.current_weights
+            .iter()
+            .chain(&s.slow_alpha_vector)
+            .chain(&s.fast_alpha_vector)
+            .chain([
+                &g,
+                &k,
+                &r,
+                &s.slow_mean_reversion_phi,
+                &s.fast_mean_reversion_phi,
+            ])
+            .any(|x| !x.all_lanes_finite())
+    {
+        return Err(AllocationError::InvalidDimensions);
     }
-    let next = s
-        .current_weights
+    let (mut system, factors) = checked_correlation(&s.covariance)?;
+    let (a, duration) = aim_trading_rate(g, k, r);
+    let ps = T::one() / (T::one() + s.slow_mean_reversion_phi * duration);
+    let pf = T::one() / (T::one() + s.fast_mean_reversion_phi * duration);
+
+    // One elimination with two right-hand sides in volatility units.
+    for (i, row) in system.iter_mut().enumerate() {
+        let (slow, fast) = (s.slow_alpha_vector[i], s.fast_alpha_vector[i]);
+        row.push((slow + fast) / factors.vol[i] / g);
+        row.push((ps * slow + pf * fast) / factors.vol[i] / g);
+    }
+    reduce_augmented(&mut system, 16. * f64::EPSILON * n as f64)?;
+    let mut mw = Vec::with_capacity(n);
+    let mut aim = Vec::with_capacity(n);
+    let mut next = Vec::with_capacity(n);
+    let mut trades = Vec::with_capacity(n);
+    let mut markowitz_turnover = T::zero();
+    let mut actual_turnover = T::zero();
+    let scale = k.val().sqrt().max(1.);
+    for (i, row) in system.iter().enumerate() {
+        let w = row[n] / factors.vol[i];
+        let target = row[n + 1] / factors.vol[i];
+        let current = s.current_weights[i];
+        let dx = a * (target - current);
+        mw.push(w);
+        aim.push(target);
+        next.push((T::one() - a) * current + a * target);
+        markowitz_turnover += (w - current).abs();
+        actual_turnover += dx.abs();
+        // Keep sub-ulp trades live in costs, even if next rounds to current.
+        trades.push(dx * scale);
+    }
+    let (variance, _) =
+        ql_math::covariance_variance_and_marginals(&s.covariance, &factors.loadings, &trades)
+            .map_err(|_| AllocationError::SingularCovariance)?;
+    let saved = markowitz_turnover - actual_turnover;
+    let tc = (k / scale / scale) * variance * 0.5;
+    if mw
         .iter()
-        .zip(&aim)
-        .map(|(x, y)| one_minus_a * *x + a * *y)
-        .collect::<Vec<_>>();
-    let markowitz_turnover = mw
-        .iter()
-        .zip(&s.current_weights)
-        .map(|(x, y)| (*x - *y).abs())
-        .fold(T::zero(), |z, x| z + x);
-    let actual_turnover = next
-        .iter()
-        .zip(&s.current_weights)
-        .map(|(x, y)| (*x - *y).abs())
-        .fold(T::zero(), |z, x| z + x);
-    let saved = (markowitz_turnover - actual_turnover).max_val(T::zero());
-    let tc = next
-        .iter()
-        .zip(&s.current_weights)
-        .map(|(x, y)| T::from_f64(0.5) * k * (*x - *y) * (*x - *y))
-        .fold(T::zero(), |z, x| z + x);
-    GarleanuPedersenDynamicAimPortfolioReport {
+        .chain(&aim)
+        .chain(&next)
+        .chain([&a, &ps, &pf, &saved, &tc])
+        .any(|x| !x.all_lanes_finite())
+    {
+        return Err(AllocationError::SingularCovariance);
+    }
+    Ok(GarleanuPedersenDynamicAimPortfolioReport {
         optimal_trading_rate_a: a,
         slow_alpha_aim_attenuation: ps,
         fast_alpha_aim_attenuation: pf,
@@ -81,13 +165,11 @@ pub fn solve_garleanu_pedersen_dynamic_aim_portfolio<T: Real>(
         next_period_optimal_weights: next,
         turnover_l1_saved_vs_markowitz: saved,
         quadratic_transaction_cost: tc,
-    }
+    })
 }
 
-/// Specification for the Liu & Loewenstein (2002, *Review of Financial
-/// Studies* 15(3), 805–835) optimal CRRA portfolio selection model with
-/// proportional transaction costs and finite/stochastic horizon arrival:
-/// $$\underline{\pi}(T) \le \pi_{\text{Merton}} = \frac{\mu - r}{\gamma \sigma^2} \le \overline{\pi}(T).$$
+/// Inputs to the local diffusion approximation of the stochastic-horizon
+/// problem of Liu & Loewenstein (2002, *Review of Financial Studies* 15, 805–835).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiuLoewensteinTransactionCostNoTradeSpec<T: Real> {
     /// Expected risky equity excess return $\mu - r$ (e.g., `0.068`).
@@ -96,9 +178,9 @@ pub struct LiuLoewensteinTransactionCostNoTradeSpec<T: Real> {
     pub return_volatility: T,
     /// Relative risk aversion coefficient $\gamma > 0$ (e.g., `3.5`).
     pub risk_aversion_gamma: T,
-    /// Proportional transaction cost rate $\lambda_{\text{tc}} \in (0, 0.2)$ (e.g., `0.012`).
+    /// Full round-trip proportional spread k ≥ 0. Each trade pays k/2.
     pub proportional_transaction_cost: T,
-    /// Expected investment horizon $T$ in years (e.g., `5.0`).
+    /// Mean time T > 0 to independent exponential exit, in years.
     pub expected_horizon_years: T,
 }
 
@@ -111,48 +193,146 @@ pub struct LiuLoewensteinTransactionCostNoTradeAnalytics<T: Real> {
     pub lower_no_trade_buy_boundary: T,
     /// Upper sell-boundary of the no-trade cone $\overline{\pi}(T)$.
     pub upper_no_trade_sell_boundary: T,
-    /// Total no-trade zone width $\overline{\pi}(T) - \underline{\pi}(T)$ (scales as $\lambda_{\text{tc}}^{1/3}$).
+    /// Twice the half-width, also when the two boundaries round to the same weight.
     pub no_trade_zone_width: T,
 }
 
-/// Evaluates the Liu & Loewenstein (2002) transaction-cost free-boundary
-/// no-trade cone $[\underline{\pi}(T), \overline{\pi}(T)]$.
-#[inline]
+// Invert z − tanh(z) = y on z > 0. Since atanh(t) − t ≥ t³/3,
+// the starting point is an upper bound and the convex Newton step decreases.
+fn no_trade_root<T: Real>(y: T) -> T {
+    let mut z = y.val() + (3. * y.val()).cbrt().min(1.);
+    for _ in 0..10 {
+        let t = z.tanh();
+        let difference = if t < 0.2 {
+            // Sum atanh(t) − t without cancelling two nearly equal terms.
+            let series = (1..=12)
+                .rev()
+                .fold(0., |p, j| 1. / (2 * j + 1) as f64 + t * t * p);
+            t * t * t * series
+        } else {
+            z - t
+        };
+        let step = (difference - y.val()) / (t * t);
+        z -= step;
+        if step.abs() <= 4. * f64::EPSILON * z {
+            break;
+        }
+    }
+    // Lift only the converged root, using dz/dy = 1/tanh²(z).
+    if T::has_nested_derivatives() {
+        let mut x = T::from_f64(z);
+        for _ in 0..3 {
+            let t = x.tanh();
+            let residual = x - t - y;
+            x -= (residual - residual.val()) / (t * t);
+        }
+        return x;
+    }
+    let t = z.tanh();
+    let dz = (y - y.val()) / (t * t);
+    dz + z - dz * dz * ((1. - t * t) / t)
+}
+
+fn no_trade_half_width<T: Real>(pi: T, sigma: T, gamma: T, k: T, horizon: T) -> T {
+    if k.val() == 0. {
+        return T::zero();
+    }
+    let delta = k / gamma / sigma / sigma / horizon * 0.5;
+    let exposure = (pi * (T::one() - pi)).abs();
+    if exposure.val() == 0. {
+        return delta;
+    }
+    let h = sigma * exposure * horizon.sqrt() * std::f64::consts::FRAC_1_SQRT_2;
+    if delta.val() >= 20. * h.val() {
+        return delta + h;
+    }
+    if delta.val() < 1e-5 * h.val() {
+        // Revert z − tanh(z) at zero. Form the cube-root limit separately
+        // since delta/h can underflow at long horizons.
+        let limit =
+            k.powf(1. / 3.) * (T::from_f64(0.75) / gamma).powf(1. / 3.) * exposure.powf(2. / 3.);
+        let u = limit / h;
+        let x = u * u;
+        let p = x * (-16. / 202125.) + 2. / 1575.;
+        return limit * (T::one() + x * (x * (x * p + 3. / 175.) + 2. / 15.));
+    }
+    h * no_trade_root(delta / h)
+}
+
+/// Symmetric no-trade band about the frictionless Merton weight π, with no
+/// forced liquidation at exit. Freeze weight variance at D = σ²π²(1−π)²
+/// and use a quadratic opportunity loss. Smooth pasting gives the half-width
+/// b − h tanh(b/h) = k/(2γσ²T), where h = √(DT/2).
 pub fn evaluate_liu_loewenstein_transaction_cost_no_trade_zone_allocation<T: Real>(
     spec: &LiuLoewensteinTransactionCostNoTradeSpec<T>,
 ) -> LiuLoewensteinTransactionCostNoTradeAnalytics<T> {
-    let one = T::from_f64(1.0);
-    let third = T::from_f64(1.0 / 3.0);
-    let mu_ex = spec.equity_excess_return.max_val(T::from_f64(0.005));
-    let sig = spec.return_volatility.max_val(T::from_f64(0.04));
-    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(0.5));
-    let tc = spec
-        .proportional_transaction_cost
-        .max_val(T::from_f64(1e-5))
-        .min_val(T::from_f64(0.25));
-    let t_hor = spec.expected_horizon_years.max_val(T::from_f64(0.25));
-
-    let pi_merton = mu_ex / (gamma * sig * sig);
-    // Atkinson-Shreve / Constantinides-Janecek-Liu-Loewenstein cube-root scaling:
-    // half-width ~ ( (3 / (4 * gamma)) * pi_M^2 * (1 - pi_M)^2 * tc )^(1/3)
-    let turnover_scale = pi_merton * (one - pi_merton).abs().max_val(T::from_f64(0.15));
-    let cube_root_tc = (third * tc.ln()).exp();
-    // Shorter horizon widens the sell boundary and shifts the buy boundary downward
-    let horizon_factor = one / (one + one / (sig * sig * t_hor));
-    let half_width = T::from_f64(0.91) * turnover_scale * cube_root_tc * (one / gamma).sqrt();
-
-    let center_shift = -tc / (gamma * sig * sig * t_hor);
-    let pi_center = pi_merton * horizon_factor + center_shift;
-    let lower_b = (pi_center - half_width).max_val(T::from_f64(0.01));
-    let upper_b = pi_center + half_width;
-    let width = upper_b - lower_b;
-
+    let sigma = positive_or(spec.return_volatility, 0.04);
+    let gamma = positive_or(spec.risk_aversion_gamma, 0.5);
+    let pi = spec.equity_excess_return / (gamma * sigma * sigma);
+    let b = no_trade_half_width(
+        pi,
+        sigma,
+        gamma,
+        spec.proportional_transaction_cost.max_val(T::zero()),
+        positive_or(spec.expected_horizon_years, 0.25),
+    );
     LiuLoewensteinTransactionCostNoTradeAnalytics {
-        frictionless_merton_weight: pi_merton,
-        lower_no_trade_buy_boundary: lower_b,
-        upper_no_trade_sell_boundary: upper_b,
-        no_trade_zone_width: width,
+        frictionless_merton_weight: pi,
+        lower_no_trade_buy_boundary: pi - b,
+        upper_no_trade_sell_boundary: pi + b,
+        no_trade_zone_width: b * 2.,
     }
+}
+
+fn observed<T: Real>(value: T, valid: bool) -> T {
+    if valid && value.all_lanes_finite() {
+        value
+    } else {
+        T::from_f64(f64::NAN)
+    }
+}
+
+fn positive<T: Real>(value: T) -> T {
+    observed(value, value.val() > 0.)
+}
+
+fn unit_interval<T: Real>(value: T) -> T {
+    observed(value, (0.0..=1.0).contains(&value.val()))
+}
+
+fn risk_curvature<T: Real>(gamma: T, volatility: T) -> T {
+    positive(gamma) * positive(volatility) * volatility
+}
+
+// Maximize q x − a x²/2 − κ |x| over the trade x from the unconditional
+// target. The remaining marginal signal equals the cost of the last unit
+// traded, or the full signal when sitting inside the band.
+fn predictable_rebalance<T: Real>(
+    baseline: T,
+    signal: T,
+    curvature: T,
+    cost: T,
+) -> (BalduzziLynchTransactionAllocationMetrics<T>, T) {
+    let cost = observed(cost, cost.val() >= 0.);
+    let (active, paid) = if !signal.all_lanes_finite() || !cost.all_lanes_finite() {
+        (T::from_f64(f64::NAN), T::from_f64(f64::NAN))
+    } else if signal.val() > cost.val() {
+        (signal - cost, cost)
+    } else if signal.val() < -cost.val() {
+        (signal + cost, cost)
+    } else if cost.val() == 0. {
+        (signal, T::zero())
+    } else {
+        (T::zero(), signal.abs())
+    };
+    let regret = (cost - paid * 0.5) * (paid / curvature) * 10_000.;
+    let metrics = BalduzziLynchTransactionAllocationMetrics {
+        frictionless_target_weight: (baseline + signal) / curvature,
+        no_trade_band_half_width: cost / curvature,
+        transaction_adjusted_weight: (baseline + active) / curvature,
+        predictability_utility_gain_bps: active * (active / curvature) * 5_000.,
+    };
+    (metrics, regret)
 }
 
 /// Configuration for Balduzzi & Lynch (1999) return predictability and transaction cost allocation.
@@ -169,7 +349,7 @@ pub struct BalduzziLynchPredictabilityTransactionCostAllocationConfig<T: Real> {
     pub predictor_return_loading: T,
     /// Equity return volatility `\sigma`.
     pub return_volatility: T,
-    /// Proportional transaction cost rate `\kappa_{\text{tc}} > 0`.
+    /// Nonnegative one-way cost κ per unit of risky weight traded.
     pub proportional_transaction_cost: T,
     /// Investor relative risk aversion `\gamma`.
     pub relative_risk_aversion: T,
@@ -191,78 +371,55 @@ pub struct BalduzziLynchPredictorStatePoint<T: Real> {
 pub struct BalduzziLynchPredictabilityTransactionCostAllocationReport<T: Real> {
     /// Conditional target risky weight `w_{\text{cond}}^*(d_t)`.
     pub conditional_target_risky_weight: T,
-    /// Annualized utility cost (in bps of wealth) of ignoring return predictability.
+    /// One-year net gain over keeping the unconditional target, in bps of wealth.
     pub ignoring_predictability_utility_cost_bps: T,
-    /// Annualized utility cost (in bps of wealth) of ignoring transaction costs when rebalancing aggressively.
+    /// One-year regret from moving to the frictionless target and paying the spread, in bps.
     pub ignoring_transaction_costs_utility_loss_bps: T,
-    /// Optimal state-dependent no-trade band width `\Delta w^*(d_t)`.
+    /// Full width 2κ/(γσ²). The state changes the center only under constant volatility.
     pub state_dependent_no_trade_width: T,
     /// 4-state predictor allocation profile.
     pub state_profile: [BalduzziLynchPredictorStatePoint<T>; 4],
 }
 
-/// Evaluates Balduzzi & Lynch (1999) multi-period predictable return allocation under transaction costs.
+/// One-year quadratic specialization of Balduzzi & Lynch (1999), Eqs. (3)–(4).
+/// Take the inherited weight to be μ₀/(γσ²). With q = βd and a = γσ², a trade
+/// x earns qx − ax²/2 − κ|x| over holding still. Trade to the nearer boundary
+/// of the conditional target ± κ/a when outside the band. The two welfare
+/// differences in bps are 5000 (|q| − κ)₊²/a and 5000 h(2κ − h)/a,
+/// where h = min(|q|, κ).
+/// A multi-period policy would need the inherited portfolio and state dynamics.
 #[inline]
 pub fn evaluate_balduzzi_lynch_predictability_transaction_cost_allocation<T: Real>(
     cfg: &BalduzziLynchPredictabilityTransactionCostAllocationConfig<T>,
 ) -> BalduzziLynchPredictabilityTransactionCostAllocationReport<T> {
-    let mu0 = cfg.unconditional_excess_return;
-    let d_t = cfg.dividend_yield_predictor_state;
-    let beta_d = cfg.predictor_return_loading;
-    let sig = cfg.return_volatility;
-    let kappa = cfg.proportional_transaction_cost.max_val(T::zero());
-    let gamma = cfg.relative_risk_aversion;
-
-    let var = sig * sig;
-    let mu_cond = mu0 + beta_d * d_t;
-    let w_myopic = mu0 / (gamma * var);
-    let conditional_target_risky_weight = mu_cond / (gamma * var);
-
-    // Certainty-equivalent utility loss from ignoring predictability (using w_uncond instead of w_cond):
-    // 0.5 * gamma * sigma^2 * (w_cond - w_uncond)^2 + intertemporal hedging gain
-    let weight_diff = conditional_target_risky_weight - w_myopic;
-    let ignoring_predictability_utility_cost_bps = T::from_f64(10000.0)
-        * (T::from_f64(0.5) * gamma * var * weight_diff * weight_diff
-            + T::from_f64(0.18) * beta_d * beta_d / (gamma * var));
-
-    // Cube-root transaction cost no-trade width adjusted for predictor mean reversion
-    let state_dependent_no_trade_width = (T::from_f64(0.75)
-        * kappa
-        * conditional_target_risky_weight
-        * conditional_target_risky_weight
-        / gamma)
-        .powf(1.0 / 3.0);
-
-    // Utility loss from naively trading all the way to the frictionless target every period without a no-trade band
-    let ignoring_transaction_costs_utility_loss_bps = T::from_f64(10000.0)
-        * kappa
-        * sig
-        * (T::from_f64(0.45) + T::from_f64(1.2) * beta_d)
-        * conditional_target_risky_weight;
-
-    let d_grid = [-1.0, -0.3, 0.3, 1.0];
-    let state_profile = core::array::from_fn(|i| {
-        let dk = T::from_f64(d_grid[i]);
-        let wk = (mu0 + beta_d * dk) / (gamma * var);
-        let width_k = (T::from_f64(0.75) * kappa * wk * wk / gamma).powf(1.0 / 3.0);
+    let baseline = cfg.unconditional_excess_return;
+    let beta = cfg.predictor_return_loading;
+    let curvature = risk_curvature(cfg.relative_risk_aversion, cfg.return_volatility);
+    let (policy, regret) = predictable_rebalance(
+        baseline,
+        beta * cfg.dividend_yield_predictor_state,
+        curvature,
+        cfg.proportional_transaction_cost,
+    );
+    let width = policy.no_trade_band_half_width * 2.;
+    let state_profile = [-1., -0.3, 0.3, 1.].map(|state| {
+        let d = T::from_f64(state);
         BalduzziLynchPredictorStatePoint {
-            predictor_value: dk,
-            target_center_weight: wk,
-            no_trade_band_width: width_k,
+            predictor_value: d,
+            target_center_weight: (baseline + beta * d) / curvature,
+            no_trade_band_width: width,
         }
     });
-
     BalduzziLynchPredictabilityTransactionCostAllocationReport {
-        conditional_target_risky_weight,
-        ignoring_predictability_utility_cost_bps,
-        ignoring_transaction_costs_utility_loss_bps,
-        state_dependent_no_trade_width,
+        conditional_target_risky_weight: policy.frictionless_target_weight,
+        ignoring_predictability_utility_cost_bps: policy.predictability_utility_gain_bps,
+        ignoring_transaction_costs_utility_loss_bps: regret,
+        state_dependent_no_trade_width: width,
         state_profile,
     }
 }
 
-/// Input specification for the Balduzzi & Lynch (1999) multi-period portfolio
-/// allocation model with return predictability and proportional transaction costs.
+/// One-year predictable-return allocation with a one-way trading cost.
 ///
 /// Reference: Balduzzi, P., & Lynch, A. W. (1999), "Transaction Costs and
 /// Predictability: Some Utility Cost Calculations," *Journal of Financial
@@ -277,7 +434,7 @@ pub struct BalduzziLynchTransactionAllocationSpec<S> {
     pub current_predictor_z: S,
     /// Asset return volatility $\sigma > 0$.
     pub return_volatility: S,
-    /// Proportional transaction cost rate $\kappa_{\text{tc}} > 0$.
+    /// Nonnegative one-way cost κ per unit of risky weight traded.
     pub proportional_transaction_cost: S,
     /// Relative risk aversion $\gamma > 0$.
     pub risk_aversion_gamma: S,
@@ -288,63 +445,44 @@ pub struct BalduzziLynchTransactionAllocationSpec<S> {
 pub struct BalduzziLynchTransactionAllocationMetrics<S> {
     /// Frictionless conditional target equity weight $w_t^* = (\mu_0 + \beta_z z_t) / (\gamma \sigma^2)$.
     pub frictionless_target_weight: S,
-    /// Cube-root no-trade region half-width $\delta_{\text{NT}} = (3 \kappa_{\text{tc}} \sigma^2 / (2\gamma))^{1/3}$.
+    /// Half-width κ/(γσ²) in risky portfolio weight.
     pub no_trade_band_half_width: S,
-    /// Optimal transaction-cost-damped portfolio weight $w_{\text{TC},t}$.
+    /// Inherited unconditional weight projected onto the conditional no-trade band.
     pub transaction_adjusted_weight: S,
     /// Net certainty-equivalent utility gain from predictability (in bps p.a.).
     pub predictability_utility_gain_bps: S,
 }
 
-/// Evaluates the Balduzzi & Lynch (1999) no-trade region, transaction-adjusted
-/// portfolio weight, and predictability utility gain.
+/// The same one-year objective and initial holding as
+/// [`evaluate_balduzzi_lynch_predictability_transaction_cost_allocation`].
+/// The target is (μ₀ + βz)/(γσ²) before trading costs.
 #[inline]
 pub fn evaluate_balduzzi_lynch_transaction_cost_predictability_allocation<S: Real>(
     spec: &BalduzziLynchTransactionAllocationSpec<S>,
 ) -> BalduzziLynchTransactionAllocationMetrics<S> {
-    let half = S::from_f64(0.5);
-    let one_third = S::from_f64(1.0 / 3.0);
-    let bps = S::from_f64(10000.0);
-
-    let mu0 = spec.baseline_excess_return;
-    let beta_z = spec.predictor_return_slope.max_val(S::from_f64(1e-4));
-    let z_t = spec.current_predictor_z;
-    let sig = spec.return_volatility.max_val(S::from_f64(1e-4));
-    let kappa_tc = spec
-        .proportional_transaction_cost
-        .max_val(S::from_f64(1e-6));
-    let gamma = spec.risk_aversion_gamma.max_val(S::from_f64(0.5));
-
-    let sig2 = sig * sig;
-    let mu_t = mu0 + beta_z * z_t;
-    let w_star = mu_t / (gamma * sig2);
-
-    let cube_arg = (S::from_f64(1.5) * kappa_tc * sig2 / gamma).max_val(S::from_f64(1e-12));
-    let delta_nt = (one_third * cube_arg.ln()).exp();
-
-    let w_uncond = mu0 / (gamma * sig2);
-    let active_tilt = (beta_z * z_t) / (gamma * sig2);
-    let attenuation = S::one() / (S::one() + delta_nt);
-    let w_tc = w_uncond + attenuation * active_tilt;
-
-    let gross_ce = (beta_z * beta_z) / (S::from_f64(2.0) * gamma * sig2);
-    let tc_drag = kappa_tc * (beta_z / (gamma * sig2)) * (-half * delta_nt).exp();
-    let net_ce_bps = bps * (gross_ce - tc_drag);
-
-    BalduzziLynchTransactionAllocationMetrics {
-        frictionless_target_weight: w_star,
-        no_trade_band_half_width: delta_nt,
-        transaction_adjusted_weight: w_tc,
-        predictability_utility_gain_bps: net_ce_bps,
-    }
+    predictable_rebalance(
+        spec.baseline_excess_return,
+        spec.predictor_return_slope * spec.current_predictor_z,
+        risk_curvature(spec.risk_aversion_gamma, spec.return_volatility),
+        spec.proportional_transaction_cost,
+    )
+    .0
 }
 
 // ---------------------------------------------------------------------------
 // Koijen, Rodriguez & Sbuelz (2009) — Momentum & Mean Reversion in Strategic Asset Allocation
 // ---------------------------------------------------------------------------
 
-/// Specification for the Koijen, Rodriguez & Sbuelz (2009, *Review of Financial
-/// Studies* 22(3), 1219–1251) continuous-time CRRA strategic asset allocation
+// An isolated value at a limit does not identify a derivative across it.
+fn terminal_hedge<T: Real>(gamma: T, horizon: T) -> T {
+    observed(
+        T::zero(),
+        gamma.same_value_and_risk(&T::one()) || horizon.same_value_and_risk(&T::zero()),
+    )
+}
+
+/// Specification for the Koijen, Rodríguez & Sbuelz (2009, *Management
+/// Science* 55(7), 1199–1213) continuous-time CRRA strategic asset allocation
 /// model with both short-run return continuation (momentum $m_t$) and long-run
 /// valuation mean reversion ($x_t$).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -366,53 +504,37 @@ pub struct KoijenRodriguezSbuelzAllocationSpec<S> {
 pub struct KoijenRodriguezSbuelzAllocationMetrics<S> {
     /// Myopic Merton equity allocation weight `(m_t + x_t) / (gamma sigma_s^2)`.
     pub myopic_equity_weight: S,
-    /// Intertemporal momentum hedging demand (`< 0` for $\gamma > 1$ because positive returns raise $m_t$).
+    /// Zero in the no-hedging limits described below. Otherwise unavailable (NaN).
     pub momentum_intertemporal_hedge_weight: S,
-    /// Intertemporal mean-reversion hedging demand (`> 0` for $\gamma > 1$ because negative returns raise $x_t$).
+    /// Zero in the no-hedging limits described below. Otherwise unavailable (NaN).
     pub mean_reversion_intertemporal_hedge_weight: S,
-    /// Total optimal strategic equity allocation weight.
+    /// Myopic weight at zero horizon or log utility. Otherwise unavailable.
     pub total_strategic_equity_weight: S,
 }
 
-/// Evaluates the Koijen, Rodriguez & Sbuelz (2009) momentum and mean-reversion strategic allocation model.
+/// Koijen, Rodríguez & Sbuelz (2009), Proposition 1. The supplied signals
+/// are annual premia, so their sum identifies the myopic weight. The hedge
+/// needs predictor dynamics and their shock loadings on stock returns.
+/// Both hedge components vanish at zero horizon or under log utility.
 #[inline(always)]
 pub fn evaluate_koijen_rodriguez_sbuelz_momentum_mean_reversion_allocation<S: Real>(
     spec: &KoijenRodriguezSbuelzAllocationSpec<S>,
 ) -> KoijenRodriguezSbuelzAllocationMetrics<S> {
-    let m_t = spec.momentum_state_signal;
-    let x_t = spec.mean_reversion_valuation_signal;
-    let sig = spec.equity_volatility.max_val(S::from_f64(0.04));
-    let gamma = spec.relative_risk_aversion.max_val(S::from_f64(1.05));
-    let t_hor = spec.investment_horizon_years.max_val(S::from_f64(0.25));
-
-    let var_s = sig * sig;
-    let myopic_equity_weight = (m_t + x_t) / (gamma * var_s);
-
-    let risk_tol_factor = (gamma - S::one()) / gamma;
-    // Momentum is positively correlated with realized returns -> negative hedging demand at short/medium horizons
-    let mom_horizon_atten = (S::one() - (-S::from_f64(1.8) * t_hor).exp()) / S::from_f64(1.8);
-    let momentum_intertemporal_hedge_weight =
-        -risk_tol_factor * S::from_f64(0.24) * mom_horizon_atten * (m_t + S::from_f64(0.04)) / sig;
-
-    // Mean reversion is negatively correlated with realized returns -> positive hedging demand that grows with horizon
-    let mr_horizon_atten = (S::one() - (-S::from_f64(0.22) * t_hor).exp()) / S::from_f64(0.22);
-    let mean_reversion_intertemporal_hedge_weight =
-        risk_tol_factor * S::from_f64(0.16) * mr_horizon_atten * (x_t + S::from_f64(0.03)) / sig;
-
-    let total_strategic_equity_weight = myopic_equity_weight
-        + momentum_intertemporal_hedge_weight
-        + mean_reversion_intertemporal_hedge_weight;
-
+    let gamma = spec.relative_risk_aversion;
+    let horizon = spec.investment_horizon_years;
+    let myopic = (spec.momentum_state_signal + spec.mean_reversion_valuation_signal)
+        / risk_curvature(gamma, spec.equity_volatility);
+    let hedge = terminal_hedge(gamma, horizon);
     KoijenRodriguezSbuelzAllocationMetrics {
-        myopic_equity_weight,
-        momentum_intertemporal_hedge_weight,
-        mean_reversion_intertemporal_hedge_weight,
-        total_strategic_equity_weight,
+        myopic_equity_weight: myopic,
+        momentum_intertemporal_hedge_weight: hedge,
+        mean_reversion_intertemporal_hedge_weight: hedge,
+        total_strategic_equity_weight: myopic + hedge,
     }
 }
 
-/// Specification for the Detemple & Zapatero (1991) internal habit-formation
-/// intertemporal portfolio and hedging demand model (*Econometrica* 59(6), 1633–1657).
+/// Consumption and surplus inputs for additive internal habit formation,
+/// following Detemple & Zapatero (1991, 1992).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetempleZapateroHabitPortfolioSpec<S: Real> {
     /// Current consumption rate $C_t > z_t$.
@@ -440,35 +562,32 @@ pub struct DetempleZapateroHabitPortfolioMetrics<S: Real> {
     pub effective_relative_risk_aversion: S,
     /// Myopic surplus-scaled Merton equity weight.
     pub myopic_habit_equity_weight: S,
-    /// Total optimal equity allocation including habit-hedging demand.
+    /// Merton weight when both initial habit and habit feedback are zero. Otherwise unavailable.
     pub total_optimal_equity_weight: S,
 }
 
-/// Evaluates the Detemple & Zapatero (1991) habit-formation optimal portfolio allocation.
+/// For instantaneous utility of C − z, local relative risk aversion in C is
+/// γC/(C − z). The implied myopic weight scales the Merton weight by (C − z)/C.
+/// A dynamic allocation against habit liabilities requires total wealth and
+/// the present value of future obligations, which consumption alone cannot supply.
 #[inline]
 pub fn evaluate_detemple_zapatero_habit_formation_portfolio_hedging<S: Real>(
     spec: &DetempleZapateroHabitPortfolioSpec<S>,
 ) -> DetempleZapateroHabitPortfolioMetrics<S> {
-    let c = spec.current_consumption.max_val(S::from_f64(1e-4));
-    let surplus = (c - spec.habit_stock_level).max_val(S::from_f64(1e-4));
-    let s_ratio = surplus / c;
-
-    let gamma = spec.utility_curvature_gamma.max_val(S::from_f64(0.1));
-    let sig_m = spec.market_volatility.max_val(S::from_f64(1e-4));
-    let rra_eff = gamma / s_ratio;
-
-    let w_myopic = (spec.market_sharpe_ratio / (gamma * sig_m)) * s_ratio;
-    // Habit durability multiplier (1 - beta_hab / (r + alpha_hab)) scales wealth allocation
-    let habit_hedge_factor = S::one()
-        / (S::one()
-            + spec.habit_consumption_sensitivity / (spec.habit_decay_rate + S::from_f64(0.04)));
-    let w_total = w_myopic * habit_hedge_factor;
-
+    let c = positive(spec.current_consumption);
+    let habit = spec.habit_stock_level;
+    let surplus = observed((c - habit) / c, habit.val() >= 0. && habit.val() <= c.val());
+    let local_rra = positive(spec.utility_curvature_gamma) / positive(surplus);
+    let myopic = spec.market_sharpe_ratio / (local_rra * positive(spec.market_volatility));
+    let no_habit = habit.same_value_and_risk(&S::zero())
+        && spec
+            .habit_consumption_sensitivity
+            .same_value_and_risk(&S::zero());
     DetempleZapateroHabitPortfolioMetrics {
-        surplus_consumption_ratio: s_ratio,
-        effective_relative_risk_aversion: rra_eff,
-        myopic_habit_equity_weight: w_myopic,
-        total_optimal_equity_weight: w_total,
+        surplus_consumption_ratio: surplus,
+        effective_relative_risk_aversion: local_rra,
+        myopic_habit_equity_weight: myopic,
+        total_optimal_equity_weight: observed(myopic, no_habit),
     }
 }
 
@@ -479,13 +598,13 @@ pub fn evaluate_detemple_zapatero_habit_formation_portfolio_hedging<S: Real>(
 /// strategic asset allocation," *Journal of Financial Economics* 67(1), 41–80.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CampbellChanViceiraStrategicSpec<S: Real> {
-    /// Expected log excess stock return $\mu_e + \frac{1}{2}\sigma_e^2$ (annualized decimal, e.g., `0.068`).
+    /// Annualized log excess mean already adjusted by half the return variance.
     pub expected_excess_return: S,
     /// Stock return volatility $\sigma_e > 0$ (annualized decimal, e.g., `0.165`).
     pub return_volatility: S,
     /// Relative risk aversion $\gamma > 1$ under Epstein–Zin / power utility (e.g., `5.0`).
     pub relative_risk_aversion: S,
-    /// Negative correlation between stock returns and discount-rate news $-\rho_{e,\text{DR}} > 0$ (e.g., `0.42`).
+    /// Negative of the return–discount-rate news correlation, dimensionless.
     pub discount_rate_mean_reversion_cov: S,
     /// Persistence of the dividend-price predictor $\phi_{\text{dp}} \in (0.1, 0.99)$ (e.g., `0.92`).
     pub predictor_persistence_phi: S,
@@ -496,43 +615,44 @@ pub struct CampbellChanViceiraStrategicSpec<S: Real> {
 pub struct CampbellChanViceiraStrategicMetrics<S: Real> {
     /// Myopic Merton portfolio weight $\alpha_{\text{myopic}} = \frac{\mu_e + \frac{1}{2}\sigma_e^2}{\gamma \sigma_e^2}$.
     pub myopic_equity_weight: S,
-    /// Intertemporal hedging demand $\alpha_{\text{hedge}}$ against reinvestment/discount-rate shocks.
+    /// Zero at the specified limits. Otherwise unavailable without the VAR innovations.
     pub intertemporal_hedging_demand: S,
-    /// Total strategic equity allocation $\alpha_{\text{total}} = \alpha_{\text{myopic}} + \alpha_{\text{hedge}}$.
+    /// Myopic plus hedging demand when both are identified.
     pub total_strategic_equity_weight: S,
-    /// Share of total strategic equity demand explained by intertemporal hedging $\alpha_{\text{hedge}} / \alpha_{\text{total}}$.
+    /// Hedge divided by identified nonzero total demand. Otherwise NaN.
     pub hedging_share_of_total_demand: S,
 }
 
-/// Evaluates the Campbell, Chan & Viceira (2003) log-linearized VAR strategic asset allocation
-/// rule, decomposing total long-horizon equity demand into myopic risk-return demand and
-/// positive intertemporal hedging demand driven by return mean reversion.
+/// Campbell, Chan & Viceira (2003), Eqs. (22)–(23). In this scalar
+/// specialization only persistent predictor shocks generate reinvestment
+/// risk. Log utility, zero persistence or zero return–news correlation
+/// eliminates this hedge. Away from those limits the correlation lacks a
+/// news volatility and the VAR covariance matrix needed to size the hedge.
 #[inline]
 pub fn evaluate_campbell_chan_viceira_multivariate_strategic_allocation<S: Real>(
     spec: &CampbellChanViceiraStrategicSpec<S>,
 ) -> CampbellChanViceiraStrategicMetrics<S> {
-    let erp = spec.expected_excess_return.max_val(S::from_f64(1e-4));
-    let sig = spec.return_volatility.max_val(S::from_f64(1e-3));
-    let gam = spec.relative_risk_aversion.max_val(S::from_f64(1.05));
-    let cov_dr = spec.discount_rate_mean_reversion_cov;
-    let phi = spec
-        .predictor_persistence_phi
-        .max_val(S::from_f64(0.05))
-        .min_val(S::from_f64(0.99));
-
-    let var = sig * sig;
-    let w_myo = erp / (gam * var);
-    let psi_persistence = phi / (S::one() - S::from_f64(0.96) * phi);
-    let w_hedge =
-        (S::one() - S::one() / gam) * (cov_dr / sig) * S::from_f64(0.045) * psi_persistence;
-    let w_tot = w_myo + w_hedge;
-    let h_share = w_hedge / w_tot.max_val(S::from_f64(1e-4));
-
+    let gamma = spec.relative_risk_aversion;
+    let myopic = spec.expected_excess_return / risk_curvature(gamma, spec.return_volatility);
+    let hedge = observed(
+        S::zero(),
+        gamma.same_value_and_risk(&S::one())
+            || spec
+                .predictor_persistence_phi
+                .same_value_and_risk(&S::zero())
+            || spec
+                .discount_rate_mean_reversion_cov
+                .same_value_and_risk(&S::zero()),
+    );
+    let total = myopic + hedge;
     CampbellChanViceiraStrategicMetrics {
-        myopic_equity_weight: w_myo,
-        intertemporal_hedging_demand: w_hedge,
-        total_strategic_equity_weight: w_tot,
-        hedging_share_of_total_demand: h_share,
+        myopic_equity_weight: myopic,
+        intertemporal_hedging_demand: hedge,
+        total_strategic_equity_weight: total,
+        hedging_share_of_total_demand: observed(
+            hedge,
+            total.val() != 0. && total.all_lanes_finite(),
+        ),
     }
 }
 
@@ -549,7 +669,7 @@ pub struct AngBekaertInternationalRegimeSpec<S: Real> {
     pub normal_regime_correlation: S,
     /// High-volatility bear-regime correlation surge $\rho_{\text{bear}} \in (\rho_{\text{norm}}, 0.98)$ (e.g., `0.82`).
     pub bear_regime_correlation: S,
-    /// Filtered probability of the global bear/contagion regime $\pi_{\text{bear}} \in (0.01, 0.95)$ (e.g., `0.25`).
+    /// Filtered probability of the global bear/contagion regime $\pi_{\text{bear}} \in [0, 1]$ (e.g., `0.25`).
     pub bear_regime_probability: S,
     /// Investor relative risk aversion $\gamma > 1$ (e.g., `5.0`).
     pub relative_risk_aversion: S,
@@ -558,9 +678,9 @@ pub struct AngBekaertInternationalRegimeSpec<S: Real> {
 /// Output metrics for [`evaluate_ang_bekaert_international_regime_switching_allocation`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AngBekaertInternationalRegimeMetrics<S: Real> {
-    /// Regime-blended effective international equity correlation $\bar{\rho}(\pi_{\text{bear}})$.
+    /// Correlation of one-year returns after mixing both conditional moments.
     pub effective_regime_correlation: S,
-    /// Optimal international equity portfolio weight accounting for regime shifts.
+    /// Weight in each of two symmetric risky assets. The balance is held in cash.
     pub regime_switching_international_weight: S,
     /// Naive single-regime weight minus regime-switching weight.
     pub asymmetric_correlation_weight_reduction: S,
@@ -568,46 +688,44 @@ pub struct AngBekaertInternationalRegimeMetrics<S: Real> {
     pub ignoring_regime_shift_cost_bps: S,
 }
 
-/// Evaluates the Ang & Bekaert (2002) international regime-switching asset allocation model,
-/// showing that even though international equity correlations spike and expected returns fall
-/// in bear regimes, accounting for regime switching preserves substantial certainty-equivalent
-/// welfare gains relative to myopic single-regime rules.
+/// One-year mean-variance scenario inspired by Ang & Bekaert (2002).
+/// Two symmetric stocks have volatility 16% in normal times and 28% in
+/// the bear regime, whose mean excess return is 35% of the normal mean.
+/// Between-regime mean dispersion enters both variance V and covariance C.
+/// The objective for equal weights w is 2μw − γ(V + C)w². Its welfare
+/// difference includes both positions and is quoted in bps of wealth.
 #[inline]
 pub fn evaluate_ang_bekaert_international_regime_switching_allocation<S: Real>(
     spec: &AngBekaertInternationalRegimeSpec<S>,
 ) -> AngBekaertInternationalRegimeMetrics<S> {
-    let mu_n = spec.normal_regime_excess_return.max_val(S::from_f64(1e-3));
-    let rho_n = spec
-        .normal_regime_correlation
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95));
-    let rho_b = spec
-        .bear_regime_correlation
-        .max_val(rho_n + S::from_f64(0.01))
-        .min_val(S::from_f64(0.99));
-    let pi_b = spec
-        .bear_regime_probability
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.95));
-    let gam = spec.relative_risk_aversion.max_val(S::from_f64(1.05));
-
-    let var_n = S::from_f64(0.0256);
-    let var_b = S::from_f64(0.0784);
-    let eff_rho = (S::one() - pi_b) * rho_n + pi_b * rho_b;
-    let eff_var =
-        (S::one() - pi_b) * var_n * (S::one() + rho_n) + pi_b * var_b * (S::one() + rho_b);
-    let eff_mu = (S::one() - pi_b) * mu_n + pi_b * S::from_f64(0.35) * mu_n;
-
-    let w_naive = mu_n / (gam * var_n * (S::one() + rho_n));
-    let w_regime = eff_mu / (gam * eff_var);
-    let w_red = w_naive - w_regime;
-    let ceq_cost_bps = S::from_f64(10_000.0) * S::from_f64(0.5) * gam * eff_var * w_red * w_red;
-
+    const NORMAL_VARIANCE: f64 = 0.16 * 0.16;
+    const BEAR_VARIANCE: f64 = 0.28 * 0.28;
+    const BEAR_PREMIUM_RATIO: f64 = 0.35;
+    let p = unit_interval(spec.bear_regime_probability);
+    let q = S::one() - p;
+    let normal = spec.normal_regime_excess_return;
+    let bear = normal * BEAR_PREMIUM_RATIO;
+    let rho_n = spec.normal_regime_correlation;
+    let rho_b = spec.bear_regime_correlation;
+    let rho_n = observed(rho_n, rho_n.val().abs() <= 1.);
+    let rho_b = observed(rho_b, rho_b.val().abs() <= 1.);
+    let gamma = positive(spec.relative_risk_aversion);
+    let dispersion = q * p * (normal - bear) * (normal - bear);
+    let variance = q * NORMAL_VARIANCE + p * BEAR_VARIANCE + dispersion;
+    let covariance = q * NORMAL_VARIANCE * rho_n + p * BEAR_VARIANCE * rho_b + dispersion;
+    let d_n = (S::one() + rho_n) * NORMAL_VARIANCE;
+    let d_b = (S::one() + rho_b) * BEAR_VARIANCE;
+    let d = positive(q * d_n + p * d_b + dispersion * 2.);
+    let curvature = gamma * d;
+    let weight = (q * normal + p * bear) / curvature;
+    // Expand w_normal − w to retain a rare regime below one ulp of w.
+    let naive = normal / (gamma * positive(d_n));
+    let reduction = naive * ((p * (d_b - d_n * BEAR_PREMIUM_RATIO) + dispersion * 2.) / d);
     AngBekaertInternationalRegimeMetrics {
-        effective_regime_correlation: eff_rho,
-        regime_switching_international_weight: w_regime,
-        asymmetric_correlation_weight_reduction: w_red,
-        ignoring_regime_shift_cost_bps: ceq_cost_bps,
+        effective_regime_correlation: covariance / variance,
+        regime_switching_international_weight: weight,
+        asymmetric_correlation_weight_reduction: reduction,
+        ignoring_regime_shift_cost_bps: curvature * reduction * reduction * 10_000.,
     }
 }
 
@@ -641,30 +759,35 @@ pub struct BodieMertonSamuelsonLaborMetrics<S: Real> {
     pub fixed_labor_equity_share: S,
     /// Labor-flexibility risk-tolerance amplification multiplier $1 + \phi_{\text{labor}} \frac{H_t}{W_t + H_t}$.
     pub labor_flexibility_amplification: S,
-    /// Optimal Bodie–Merton–Samuelson risky equity share of financial wealth $w_{\text{BMS}}^*$.
+    /// Fixed-labor equity share multiplied by the supplied flexibility scenario.
     pub optimal_bms_equity_share: S,
 }
 
-/// Evaluates the Bodie, Merton & Samuelson (1992) life-cycle asset allocation formula,
-/// showing that capitalized non-tradable human capital $H_t$ tilts financial wealth toward
-/// equities for young investors and that endogenous labor-supply flexibility acts as a buffer
-/// against adverse wealth shocks, further raising optimal risk-taking.
+/// Bodie, Merton & Samuelson (1992), fixed labor with risk aversion 3.
+/// Replicate target equity exposure on W + H, subtract βH already held in
+/// human capital, then divide by W. The reported flexibility scenario
+/// multiplies that liquid share by 1 + φH/(W + H). Solving endogenous labor
+/// supply would also require preferences over leisure and a wage process.
 #[inline]
 pub fn evaluate_bodie_merton_samuelson_labor_flexibility_allocation<S: Real>(
     spec: &BodieMertonSamuelsonLaborSpec<S>,
 ) -> BodieMertonSamuelsonLaborMetrics<S> {
-    let w = spec.financial_wealth.max_val(S::from_f64(0.05));
-    let h = spec.human_capital_pv.max_val(S::from_f64(0.0));
-    let erp = spec.equity_risk_premium.max_val(S::from_f64(1e-4));
-    let sig = spec.equity_volatility.max_val(S::from_f64(1e-3));
+    let w = positive_or(spec.financial_wealth, 0.05);
+    let h = spec.human_capital_pv.max_val(S::zero());
+    let erp = spec.equity_risk_premium;
+    let sig = positive_or(spec.equity_volatility, 1e-3);
     let beta_h = spec.human_capital_equity_beta;
     let phi_l = spec.labor_flexibility_elasticity.max_val(S::from_f64(0.0));
 
     let gamma = S::from_f64(3.0);
     let merton_w = erp / (gamma * sig * sig);
-    let total_wealth_ratio = (w + h) / w;
-    let fixed_labor_w = total_wealth_ratio * merton_w - (h / w) * beta_h;
-    let flex_amp = S::one() + phi_l * (h / (w + h));
+    let fixed_labor_w = merton_w + ql_math::scaled_math::mul_ratio(merton_w - beta_h, h, w);
+    let human_share = if h.val() > w.val() {
+        S::one() / (S::one() + w / h)
+    } else {
+        (h / w) / (S::one() + h / w)
+    };
+    let flex_amp = S::one() + phi_l * human_share;
     let opt_w = fixed_labor_w * flex_amp;
 
     BodieMertonSamuelsonLaborMetrics {
@@ -682,13 +805,13 @@ pub fn evaluate_bodie_merton_samuelson_labor_flexibility_allocation<S: Real>(
 /// portfolio optimization," *Annals of Applied Probability* 2(4), 767–818.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CvitanicKaratzasConstrainedPortfolioSpec<S: Real> {
-    /// Unconstrained risky asset excess return $\mu - r > 0$ (annualized decimal, e.g., `0.078`).
+    /// Signed annual excess drift μ (decimal).
     pub risky_excess_return: S,
     /// Risky asset volatility $\sigma > 0$ (annualized decimal, e.g., `0.19`).
     pub risky_volatility: S,
     /// Relative risk aversion $\gamma > 0$ (e.g., `2.20`).
     pub risk_aversion_gamma: S,
-    /// Convex constraint upper bound on portfolio weight $K_{\max} \in (0.20, 1.50)$ (e.g., `0.65`).
+    /// Finite upper bound on the risky weight. There is no lower bound.
     pub upper_weight_constraint_cap: S,
 }
 
@@ -699,39 +822,38 @@ pub struct CvitanicKaratzasConstrainedPortfolioMetrics<S: Real> {
     pub unconstrained_merton_weight: S,
     /// Optimal dual shadow drift adjustment $\nu^* \le 0$ in the Cvitanić–Karatzas auxiliary market.
     pub dual_auxiliary_drift_adjustment: S,
-    /// Smoothly projected constrained optimal portfolio weight $\pi^* \le K_{\max}$.
+    /// Constrained weight min(μ/(γσ²), cap).
     pub constrained_optimal_weight: S,
-    /// Certainty-equivalent welfare loss in basis points caused by the binding convex constraint.
+    /// Annual loss in certainty-equivalent growth in basis points.
     pub constraint_welfare_loss_bps: S,
 }
 
-/// Evaluates the Cvitanić & Karatzas (1992) convex-duality portfolio optimization solution,
-/// constructing the dual shadow drift $\nu^*$ in the fictitious auxiliary market $\mathcal{M}_{\nu^*}$
-/// that makes the unconstrained optimal policy automatically satisfy the convex weight constraint $K$.
+/// Cvitanić & Karatzas (1992), one risky asset with constant coefficients.
+/// The annual objective μw − γσ²w²/2 has unconstrained maximizer w₀.
+/// A binding cap gives shadow drift γσ²(cap − w₀) and loss
+/// 5000 γσ²(w₀ − cap)² bps. At equality the unconstrained branch is used.
 #[inline]
 pub fn evaluate_cvitanic_karatzas_convex_duality_constrained_portfolio<S: Real>(
     spec: &CvitanicKaratzasConstrainedPortfolioSpec<S>,
 ) -> CvitanicKaratzasConstrainedPortfolioMetrics<S> {
-    let mu_ex = spec.risky_excess_return.max_val(S::from_f64(1e-4));
-    let sig = spec.risky_volatility.max_val(S::from_f64(1e-3));
-    let gam = spec.risk_aversion_gamma.max_val(S::from_f64(0.20));
-    let k_cap = spec.upper_weight_constraint_cap.max_val(S::from_f64(0.10));
-
-    let var = sig * sig;
-    let pi_merton = mu_ex / (gam * var);
-
-    let excess_w = pi_merton - k_cap;
-    let pos_excess =
-        S::from_f64(0.5) * (excess_w + (excess_w * excess_w + S::from_f64(1e-4)).sqrt());
-    let pi_opt = pi_merton - pos_excess;
-    let nu_dual = -gam * var * pos_excess;
-    let loss_bps = S::from_f64(10_000.0) * S::from_f64(0.5) * gam * var * pos_excess * pos_excess;
-
+    let curvature = risk_curvature(spec.risk_aversion_gamma, spec.risky_volatility);
+    let weight = spec.risky_excess_return / curvature;
+    let cap = spec.upper_weight_constraint_cap;
+    let (optimal, shadow, loss) = if !weight.all_lanes_finite() || !cap.all_lanes_finite() {
+        let nan = S::from_f64(f64::NAN);
+        (nan, nan, nan)
+    } else if weight.val() > cap.val() {
+        let gap = weight - cap;
+        let price = curvature * gap;
+        (cap, -price, price * gap * 5_000.)
+    } else {
+        (weight, S::zero(), S::zero())
+    };
     CvitanicKaratzasConstrainedPortfolioMetrics {
-        unconstrained_merton_weight: pi_merton,
-        dual_auxiliary_drift_adjustment: nu_dual,
-        constrained_optimal_weight: pi_opt,
-        constraint_welfare_loss_bps: loss_bps,
+        unconstrained_merton_weight: weight,
+        dual_auxiliary_drift_adjustment: shadow,
+        constrained_optimal_weight: optimal,
+        constraint_welfare_loss_bps: loss,
     }
 }
 
@@ -755,59 +877,43 @@ pub struct HeatonLucasBackgroundRiskConfig<S> {
 /// Output report for [`evaluate_heaton_lucas_background_income_risk_portfolio_choice`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeatonLucasBackgroundRiskReport<S> {
-    /// Frictionless Merton risky equity weight $w_{\text{Merton}}$.
+    /// Merton target as a share of total wealth under the fixed risk aversion of 3.5.
     pub frictionless_merton_equity_weight: S,
-    /// Background-correlation hedging crowd-out $\Delta w_{\text{corr}}$.
+    /// Signed income beta times income wealth divided by liquid wealth.
     pub correlation_hedging_crowd_out: S,
-    /// Temperance / effective risk-aversion crowd-out $\Delta w_{\text{temp}}$.
+    /// Zero absent residual risk. Otherwise unavailable without preferences over background risk.
     pub background_variance_temperance_crowd_out: S,
-    /// Optimal liquid portfolio equity weight $w^*_{\text{HL}}$.
+    /// Liquid equity share in the fully spanned case. Otherwise unavailable.
     pub optimal_heaton_lucas_equity_weight: S,
 }
 
-/// Evaluates the Heaton & Lucas (2000) portfolio choice model with uninsurable proprietary/labor
-/// background income risk, decomposing equity crowd-out into a direct correlation-hedging demand
-/// and a Kimball (1993) temperance effect that raises effective risk aversion on liquid wealth.
+/// Heaton & Lucas (2000) background exposure with a fixed Merton benchmark
+/// (γ = 3.5). For income wealth share θ the market beta embedded in income
+/// is β = ρσᵧ/σₑ. The liquid account hedges θβ/(1 − θ). If the income is
+/// fully spanned, total exposure (1 − θ)w + θβ equals the Merton target.
+/// With unspanned risk these moments cannot price the temperance effect.
 #[inline]
 pub fn evaluate_heaton_lucas_background_income_risk_portfolio_choice<S: Real>(
     cfg: &HeatonLucasBackgroundRiskConfig<S>,
 ) -> HeatonLucasBackgroundRiskReport<S> {
-    let mu_e = cfg.equity_excess_return.max_val(S::from_f64(1e-3));
-    let sig_e = cfg.equity_volatility.max_val(S::from_f64(1e-2));
-    let sig_y = cfg.background_income_volatility.max_val(S::from_f64(1e-3));
-    let rho = cfg
-        .income_equity_correlation
-        .max_val(S::from_f64(-0.95))
-        .min_val(S::from_f64(0.95));
-    let th_y = cfg
-        .background_income_wealth_share
-        .max_val(S::from_f64(0.01))
-        .min_val(S::from_f64(0.90));
-
-    let gamma = S::from_f64(3.5);
-    let fin_share = S::one() - th_y;
-    let w_merton = mu_e / (gamma * sig_e * sig_e);
-
-    let gamma_eff = gamma
-        * (S::one()
-            + S::from_f64(0.5)
-                * gamma
-                * (gamma + S::one())
-                * th_y
-                * th_y
-                * sig_y
-                * sig_y
-                * (S::one() - rho * rho));
-    let w_temp_adj = mu_e / (gamma_eff * sig_e * sig_e);
-    let temp_crowd = w_merton - w_temp_adj;
-    let corr_crowd = (th_y / fin_share) * rho * (sig_y / sig_e);
-    let w_opt = w_temp_adj - corr_crowd;
-
+    let sigma = positive(cfg.equity_volatility);
+    let income = cfg.background_income_volatility;
+    let income = observed(income, income.val() >= 0.);
+    let rho = cfg.income_equity_correlation;
+    let rho = observed(rho, rho.val().abs() <= 1.);
+    let theta = unit_interval(cfg.background_income_wealth_share);
+    let financial = positive(S::one() - theta);
+    let merton = cfg.equity_excess_return / (sigma * 3.5 * sigma);
+    let exposure = theta * rho * income / sigma;
+    let spanned = theta.same_value_and_risk(&S::zero())
+        || income.same_value_and_risk(&S::zero())
+        || rho.same_value_and_risk(&S::one())
+        || rho.same_value_and_risk(&-S::one());
     HeatonLucasBackgroundRiskReport {
-        frictionless_merton_equity_weight: w_merton,
-        correlation_hedging_crowd_out: corr_crowd,
-        background_variance_temperance_crowd_out: temp_crowd,
-        optimal_heaton_lucas_equity_weight: w_opt,
+        frictionless_merton_equity_weight: merton,
+        correlation_hedging_crowd_out: exposure / financial,
+        background_variance_temperance_crowd_out: observed(S::zero(), spanned),
+        optimal_heaton_lucas_equity_weight: observed((merton - exposure) / financial, spanned),
     }
 }
 
@@ -833,50 +939,41 @@ pub struct ViceiraLaborIncomeRetirementConfig<S> {
 pub struct ViceiraLaborIncomeRetirementReport<S> {
     /// Optimal equity portfolio share for a retired investor $\alpha_{\text{ret}}$.
     pub retired_investor_equity_weight: S,
-    /// Human-capital bond-like wealth multiplier $1 / b_1(\pi_{\text{ret}})$.
+    /// Reciprocal of the expected consumption elasticity, known at certain retirement.
     pub human_capital_wealth_multiplier: S,
-    /// Labor-correlation hedging demand adjustment $\Delta \alpha_{\text{corr}}$.
+    /// Zero for certain retirement or no wage covariance. Otherwise unavailable.
     pub labor_correlation_hedging_adjustment: S,
-    /// Optimal employed investor equity portfolio share $\alpha_{\text{emp}}$.
+    /// Identified at certain retirement or when wage beta equals the retired risky share.
     pub employed_investor_optimal_equity_weight: S,
 }
 
-/// Evaluates the Viceira (2001) life-cycle portfolio allocation model with non-tradable labor
-/// income and stochastic retirement rate $\pi_{\text{ret}}$, showing that employed investors hold
-/// a higher equity share than retirees when labor income is uncorrelated with stocks, but tilt
-/// downward when permanent labor income is positively correlated with equity returns.
+/// Viceira (2001), working paper Eqs. (15) and (19), with risk aversion 4.
+/// For retirement probability p and employed consumption elasticity b,
+/// let B = p + (1 − p)b.
+/// The employed weight is αᵣ/B − (1 − B)ρσᵧ/(Bσₛ). The inputs do not identify
+/// b. At certain retirement B = 1. When wage beta equals αᵣ, B cancels.
+/// A derivative across either limit requires the missing elasticity.
 #[inline]
 pub fn evaluate_viceira_labor_income_retirement_portfolio_choice<S: Real>(
     cfg: &ViceiraLaborIncomeRetirementConfig<S>,
 ) -> ViceiraLaborIncomeRetirementReport<S> {
-    let erp = cfg.equity_risk_premium.max_val(S::from_f64(1e-3));
-    let sig_s = cfg.equity_volatility.max_val(S::from_f64(1e-2));
-    let sig_y = cfg.labor_income_shock_volatility.max_val(S::from_f64(1e-3));
-    let rho = cfg
-        .labor_stock_correlation
-        .max_val(S::from_f64(-0.95))
-        .min_val(S::from_f64(0.95));
-    let pi_ret = cfg
-        .retirement_hazard_probability
-        .max_val(S::from_f64(0.005))
-        .min_val(S::from_f64(0.50));
-
-    let gamma = S::from_f64(4.0);
-    let alpha_ret = erp / (gamma * sig_s * sig_s);
-
-    let hc_share =
-        S::one() / (S::one() + S::from_f64(8.5) * pi_ret + S::from_f64(4.0) * sig_y * sig_y);
-    let hc_mult = S::one() + hc_share;
-
-    let beta_ys = rho * sig_y / sig_s;
-    let corr_adj = -hc_share * beta_ys;
-    let alpha_emp = alpha_ret * hc_mult + corr_adj;
-
+    let sigma = positive(cfg.equity_volatility);
+    let retired = cfg.equity_risk_premium / (sigma * 4. * sigma);
+    let p = unit_interval(cfg.retirement_hazard_probability);
+    let certain = p.same_value_and_risk(&S::one());
+    let rho = cfg.labor_stock_correlation;
+    let income = cfg.labor_income_shock_volatility;
+    let beta = observed(
+        rho * income / sigma,
+        rho.val().abs() <= 1. && income.val() >= 0.,
+    );
+    let no_covariance = beta.same_value_and_risk(&S::zero());
+    let matched = p.all_lanes_finite() && beta.same_value_and_risk(&retired);
     ViceiraLaborIncomeRetirementReport {
-        retired_investor_equity_weight: alpha_ret,
-        human_capital_wealth_multiplier: hc_mult,
-        labor_correlation_hedging_adjustment: corr_adj,
-        employed_investor_optimal_equity_weight: alpha_emp,
+        retired_investor_equity_weight: retired,
+        human_capital_wealth_multiplier: observed(S::one(), certain),
+        labor_correlation_hedging_adjustment: observed(S::zero(), certain || no_covariance),
+        employed_investor_optimal_equity_weight: observed(retired, certain || matched),
     }
 }
 
@@ -900,46 +997,105 @@ pub struct BenzoniCollinDufresneGoldsteinLaborConfig<S> {
 /// Output report for [`evaluate_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_portfolio`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BenzoniCollinDufresneGoldsteinLaborReport<S> {
-    /// Effective stock-like beta of human capital $\beta_{\text{HC}}(T_{\text{work}}, \kappa_y) \in (0, 1)$.
+    /// Mean beta of equally weighted wage claims, zero at retirement.
     pub human_capital_equity_beta: S,
-    /// Human-capital-to-financial-wealth ratio $H_t / W_t$.
+    /// Zero at retirement. Otherwise unavailable without wage and financial wealth levels.
     pub human_to_financial_wealth_ratio: S,
-    /// Cointegration hedging crowd-out of financial equity holdings.
+    /// Zero if the wage beta vanishes. Otherwise the wealth ratio is required.
     pub cointegration_equity_crowd_out: S,
-    /// Optimal hump-shaped life-cycle financial portfolio equity share $\alpha_S^*$.
+    /// Merton fraction at retirement. Otherwise unavailable without relative wealth.
     pub optimal_financial_equity_weight: S,
 }
 
-/// Evaluates the Benzoni, Collin-Dufresne & Goldstein (2007) life-cycle portfolio choice model
-/// with cointegrated labor and stock markets: for young workers with long career horizons
-/// ($\kappa_y T_{\text{work}} \gg 1$), human capital acquires a large equity beta $\beta_{\text{HC}} \to 1$,
-/// crowding out financial stock holdings and generating the empirical hump-shaped age profile of
-/// equity participation.
+/// Scalar cointegration scenario inspired by Benzoni, Collin-Dufresne &
+/// Goldstein (2007). Assume each future wage claim of maturity s has stock
+/// beta 1 − exp(−κs) and equal present-value weight over `[0,T]`. The average
+/// beta is 1 − (1 − exp(−κT))/(κT). Working paper Eqs. (36) and (42) require labor
+/// and wealth dynamics to recover the value of the claims and optimal holdings.
 #[inline]
 pub fn evaluate_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_portfolio<S: Real>(
     cfg: &BenzoniCollinDufresneGoldsteinLaborConfig<S>,
 ) -> BenzoniCollinDufresneGoldsteinLaborReport<S> {
-    let t_work = cfg.remaining_career_horizon_years.max_val(S::from_f64(0.5));
-    let kap = cfg
-        .labor_dividend_cointegration_kappa
-        .max_val(S::from_f64(0.01));
-    let erp = cfg.equity_risk_premium.max_val(S::from_f64(0.005));
-    let sig_s = cfg.equity_volatility.max_val(S::from_f64(0.02));
-    let gam = cfg.relative_risk_aversion_gamma.max_val(S::from_f64(1.05));
-
-    let merton_w = erp / (gam * sig_s * sig_s);
-    let beta_hc = S::one() - (S::one() - (-kap * t_work).exp()) / (kap * t_work);
-    let hc_to_w = S::from_f64(0.08) * t_work / (S::one() + S::from_f64(0.04) * t_work);
-
-    let crowd_out = hc_to_w * beta_hc;
-    let opt_w = merton_w * (S::one() + hc_to_w) - crowd_out;
-
+    let t = cfg.remaining_career_horizon_years;
+    let k = cfg.labor_dividend_cointegration_kappa;
+    let retired = t.same_value_and_risk(&S::zero());
+    let beta = if t.val() >= 0. && k.val() >= 0. && t.all_lanes_finite() && k.all_lanes_finite() {
+        ql_math::ou_moments::mean_reverting_weights(k * t).1
+    } else {
+        S::from_f64(f64::NAN)
+    };
+    let merton = cfg.equity_risk_premium
+        / risk_curvature(cfg.relative_risk_aversion_gamma, cfg.equity_volatility);
     BenzoniCollinDufresneGoldsteinLaborReport {
-        human_capital_equity_beta: beta_hc,
-        human_to_financial_wealth_ratio: hc_to_w,
-        cointegration_equity_crowd_out: crowd_out,
-        optimal_financial_equity_weight: opt_w,
+        human_capital_equity_beta: beta,
+        human_to_financial_wealth_ratio: observed(S::zero(), retired),
+        cointegration_equity_crowd_out: observed(S::zero(), beta.same_value_and_risk(&S::zero())),
+        optimal_financial_equity_weight: observed(merton, retired),
     }
+}
+
+// CRRA terminal-wealth HJB in Sharpe units. For log value B X + C X²/2,
+// C' = −d − 2m C + ν² C², B' = κμ C + (ν² C − m) B, with B(0)=C(0)=0.
+// Liu & Muhle-Karbe (2013), §3.5–3.6. None selects the stationary solution.
+fn sharpe_hedge<T: Real>(
+    x: T,
+    mean: T,
+    kappa: T,
+    eta: T,
+    rho: f64,
+    gamma: T,
+    horizon: Option<T>,
+) -> (T, T) {
+    // With fixed log utility the hedge vanishes even if κ² underflows.
+    // Keep the full Riccati solution when differentiating through γ = 1.
+    if gamma.same_value_and_risk(&T::one()) {
+        return (T::zero(), T::zero());
+    }
+    let d = (gamma - 1.) / gamma;
+    let scale = kappa.val().max(eta.val());
+    let k = kappa / scale;
+    let v = eta / scale;
+    let m = k + d * v * rho;
+    let nu2 = v * v * (T::from_f64(1. - rho * rho) + T::from_f64(rho * rho) / gamma);
+    let omega2 = m * m + d * nu2;
+    let (c, ratio, dc, dratio) = if let Some(t) = horizon
+        && omega2.val().sqrt() * scale * t.val() < 0.1
+    {
+        // At log utility and slow reversion, differentiating sqrt(ω²)
+        // separately loses curvature. Both hyperbolic ratios are even in ω.
+        let u = t * scale;
+        let z = omega2 * u * u;
+        let cosh = crate::execution::sinh_series(z, 0);
+        let sinh = u * crate::execution::sinh_series(z, 1);
+        let denom = cosh + m * sinh;
+        let dratio = k * mean / (cosh + T::one());
+        (-d * sinh / denom, dratio * sinh, -d / denom / denom, dratio)
+    } else {
+        let omega = omega2.sqrt();
+        let plus = if m.val() < 0. {
+            d * nu2 / (omega - m)
+        } else {
+            omega + m
+        };
+        let (z, p1, p2) = match horizon {
+            Some(t) => {
+                let u = -(omega * scale) * t;
+                (u.exp(), -u.exp_m1(), -(u * 2.).exp_m1())
+            }
+            None => (T::zero(), T::one(), T::one()),
+        };
+        // Multiply the hyperbolic solution by exp(−ωt) to avoid overflow.
+        let denom = omega * z * z * 2. + plus * p2;
+        let c = -d * p2 / denom;
+        let ratio = k * mean * (p1 / (T::one() + z)) / omega;
+        let sensitivity = omega * z * 2. / denom;
+        let dc = -d * sensitivity * sensitivity;
+        let dratio = k * mean * z * 2. / ((T::one() + z) * (T::one() + z));
+        (c, ratio, dc, dratio)
+    };
+    let hedge = v * rho * c * (x + ratio);
+    let slope = eta * rho * (dc * (x + ratio) + c * dratio);
+    (hedge, slope)
 }
 
 /// Input specification for [`evaluate_wachter_exact_complete_market_mean_reverting_allocation`].
@@ -949,17 +1105,17 @@ pub fn evaluate_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_port
 /// *Journal of Financial and Quantitative Analysis*, 37(1), 63–91.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WachterMeanRevertingAllocationSpec<S: Real> {
-    /// Current state-variable Sharpe ratio $X_t > 0$.
+    /// Current state-variable Sharpe ratio $X_t$.
     pub current_sharpe_ratio_state: S,
-    /// Long-run mean Sharpe ratio $\bar{X} > 0$.
+    /// Long-run mean Sharpe ratio $\bar{X}$.
     pub long_run_sharpe_ratio: S,
     /// Ornstein–Uhlenbeck Sharpe ratio mean-reversion speed $\lambda_X > 0$.
     pub sharpe_mean_reversion_speed: S,
     /// Return volatility $\sigma_R > 0$.
     pub return_volatility: S,
-    /// Relative risk aversion $\gamma > 1$ and investment horizon $T > 0$ product $\gamma \cdot T$.
+    /// Relative risk aversion γ ≥ 1.
     pub risk_aversion_gamma: S,
-    /// Remaining investment horizon $T - t > 0$ (years).
+    /// Remaining investment horizon in years, including zero.
     pub remaining_horizon_years: S,
 }
 
@@ -968,39 +1124,36 @@ pub struct WachterMeanRevertingAllocationSpec<S: Real> {
 pub struct WachterMeanRevertingAllocationMetrics<S: Real> {
     /// Myopic Merton portfolio weight $X_t / (\gamma \sigma_R)$.
     pub myopic_merton_weight: S,
-    /// Wachter exact intertemporal hedging demand weight (> 0 for $\gamma > 1$).
+    /// Intertemporal hedging demand under terminal-wealth utility.
     pub intertemporal_hedging_demand_weight: S,
     /// Total optimal equity portfolio weight $w^*(X_t, T-t)$.
     pub total_optimal_equity_weight: S,
-    /// Horizon elasticity of equity allocation $\partial w^* / \partial T > 0$.
+    /// Allocation derivative $\partial w^* / \partial T$ per year.
     pub horizon_allocation_slope: S,
 }
 
-/// Evaluates Wachter's (2002) exact complete-market portfolio allocation under mean-reverting
-/// returns and negative correlation between return shocks and expected-return shocks.
+/// Wachter (2002), Eq. (36) for terminal wealth in a complete market.
+/// The Sharpe process has volatility 0.42 and correlation −1 with asset returns.
 #[inline]
 pub fn evaluate_wachter_exact_complete_market_mean_reverting_allocation<S: Real>(
     spec: &WachterMeanRevertingAllocationSpec<S>,
 ) -> WachterMeanRevertingAllocationMetrics<S> {
-    let x_t = spec.current_sharpe_ratio_state.max_val(S::from_f64(0.05));
-    let x_bar = spec.long_run_sharpe_ratio.max_val(S::from_f64(0.05));
-    let lam_x = spec.sharpe_mean_reversion_speed.max_val(S::from_f64(0.02));
-    let sig_r = spec.return_volatility.max_val(S::from_f64(0.05));
-    let gam = spec.risk_aversion_gamma.max_val(S::from_f64(1.05));
-    let tau = spec.remaining_horizon_years.max_val(S::from_f64(0.25));
-
-    let myopic = x_t / (gam * sig_r);
-    let one_minus_inv_gam = S::one() - S::one() / gam;
-
-    // Effective duration of mean-reverting opportunity set under Wachter's exact Gaussian kernel
-    let decay = (-lam_x * tau).exp();
-    let eff_horizon = (S::one() - decay) / lam_x;
-    let b_tau = x_t + S::from_f64(0.50) * x_bar * lam_x * eff_horizon;
-    let hedging_coeff = one_minus_inv_gam * S::from_f64(0.42) * eff_horizon * b_tau;
-    let hedging_weight = hedging_coeff / sig_r;
+    let x = spec.current_sharpe_ratio_state;
+    let gamma = spec.risk_aversion_gamma.max_val(S::one());
+    let (hedge, slope) = sharpe_hedge(
+        x,
+        spec.long_run_sharpe_ratio,
+        positive_or(spec.sharpe_mean_reversion_speed, 0.02),
+        S::from_f64(0.42),
+        -1.,
+        gamma,
+        Some(spec.remaining_horizon_years.max_val(S::zero())),
+    );
+    let denom = gamma * positive_or(spec.return_volatility, 0.05);
+    let myopic = x / denom;
+    let hedging_weight = hedge / denom;
     let total_weight = myopic + hedging_weight;
-    let horizon_slope =
-        one_minus_inv_gam * S::from_f64(0.42) * decay * (x_t + x_bar * lam_x * eff_horizon) / sig_r;
+    let horizon_slope = slope / denom;
 
     WachterMeanRevertingAllocationMetrics {
         myopic_merton_weight: myopic,
@@ -1021,11 +1174,11 @@ pub struct KimOmbergNonmyopicAllocationSpec<S: Real> {
     pub long_run_sharpe_ratio: S,
     /// Mean-reversion speed of the Sharpe ratio ($\kappa_X > 0$).
     pub sharpe_mean_reversion_speed: S,
-    /// Volatility of the Sharpe ratio ($\sigma_X > 0$) with negative return-Sharpe correlation.
+    /// Nonnegative Sharpe volatility, with return–Sharpe correlation −0.75.
     pub sharpe_volatility: S,
     /// Return volatility of the risky asset ($\sigma_S > 0$).
     pub asset_return_volatility: S,
-    /// Investor relative risk aversion ($\gamma > 1$).
+    /// Investor relative risk aversion γ ≥ 1, including log utility.
     pub relative_risk_aversion: S,
 }
 
@@ -1042,28 +1195,33 @@ pub struct KimOmbergNonmyopicAllocationMetrics<S: Real> {
     pub hedging_demand_share: S,
 }
 
-/// Evaluates the Kim & Omberg (1996) exact HJB dynamic nonmyopic portfolio allocation under
-/// mean-reverting risk premia (*Review of Financial Studies* 9(1), 141-161).
+/// Stationary Kim & Omberg (1996) allocation under mean-reverting risk premia
+/// with return–Sharpe correlation −0.75. The log-utility and deterministic
+/// Sharpe limits both have zero hedging demand.
 #[inline]
 pub fn evaluate_kim_omberg_dynamic_nonmyopic_mean_reverting_allocation<S: Real>(
     spec: &KimOmbergNonmyopicAllocationSpec<S>,
 ) -> KimOmbergNonmyopicAllocationMetrics<S> {
-    let x_t = spec.current_sharpe_ratio.max_val(S::from_f64(0.02));
-    let x_bar = spec.long_run_sharpe_ratio.max_val(S::from_f64(0.02));
-    let kap = spec.sharpe_mean_reversion_speed.max_val(S::from_f64(0.02));
-    let sig_x = spec.sharpe_volatility.max_val(S::from_f64(0.01));
-    let sig_s = spec.asset_return_volatility.max_val(S::from_f64(0.02));
-    let gam = spec.relative_risk_aversion.max_val(S::from_f64(1.05));
-
-    let myopic_portfolio_weight = x_t / (gam * sig_s);
-    // For gamma > 1 and negative return-Sharpe correlation (rho = -0.75), Kim & Omberg (1996)
-    // show positive intertemporal hedging demand proportional to (gamma - 1)/(gamma^2) * (B + C X_t):
-    let risk_factor = (gam - S::one()) / (gam * gam);
-    let c_coeff = S::from_f64(0.75) * sig_x / (kap + S::from_f64(0.35) * sig_x * sig_x);
-    let b_coeff = c_coeff * kap * x_bar / (kap + S::from_f64(0.20));
-    let intertemporal_hedging_demand = risk_factor * (b_coeff + c_coeff * x_t) / sig_s;
+    let x = spec.current_sharpe_ratio;
+    let gamma = spec.relative_risk_aversion.max_val(S::one());
+    let (hedge, _) = sharpe_hedge(
+        x,
+        spec.long_run_sharpe_ratio,
+        positive_or(spec.sharpe_mean_reversion_speed, 0.02),
+        spec.sharpe_volatility.max_val(S::zero()),
+        -0.75,
+        gamma,
+        None,
+    );
+    let denom = gamma * positive_or(spec.asset_return_volatility, 0.02);
+    let myopic_portfolio_weight = x / denom;
+    let intertemporal_hedging_demand = hedge / denom;
     let total_nonmyopic_weight = myopic_portfolio_weight + intertemporal_hedging_demand;
-    let hedging_demand_share = intertemporal_hedging_demand / total_nonmyopic_weight;
+    let hedging_demand_share = if hedge.val() == 0. && x.val() == 0. {
+        S::zero()
+    } else {
+        hedge / (x + hedge)
+    };
 
     KimOmbergNonmyopicAllocationMetrics {
         myopic_portfolio_weight,
@@ -1096,44 +1254,29 @@ pub struct BrennanSchwartzLagnadoStrategicAllocationSpec<S: Real> {
 pub struct BrennanSchwartzLagnadoStrategicAllocationMetrics<S: Real> {
     /// Myopic Merton equity weight $w_{\text{myopic}}$.
     pub myopic_equity_weight: S,
-    /// Intertemporal hedging demand against dividend-yield & rate shifts $w_{\text{hedge}}$.
+    /// Zero in the no-hedging limits described below. Otherwise unavailable (NaN).
     pub intertemporal_state_hedging_weight: S,
-    /// Total strategic equity weight $w_{\text{strategic}} = w_{\text{myopic}} + w_{\text{hedge}}$.
+    /// Standalone myopic weight at zero horizon or log utility. Otherwise unavailable.
     pub strategic_equity_weight: S,
-    /// Strategic long-term bond hedge weight $w_{\text{bond}}$.
+    /// Zero in the no-hedging limits described below. Otherwise unavailable (NaN).
     pub strategic_bond_hedge_weight: S,
 }
 
-/// Evaluates the Brennan, Schwartz & Lagnado (1997) strategic asset allocation across stocks,
-/// bonds, and cash under time-varying rates and dividend yields (*JEDC* 21(8-9), 1377-1403).
+/// Brennan, Schwartz & Lagnado (1997), Eqs. (14)–(16). Mean-reversion speeds
+/// alone cannot identify stock or bond hedges without return–state covariances.
+/// With only a stock and cash quoted here, the standalone myopic allocation
+/// is also the zero-horizon and log-utility limit of the equity rule.
 #[inline]
 pub fn evaluate_brennan_schwartz_lagnado_strategic_asset_allocation<S: Real>(
     spec: &BrennanSchwartzLagnadoStrategicAllocationSpec<S>,
 ) -> BrennanSchwartzLagnadoStrategicAllocationMetrics<S> {
-    let erp = spec.equity_risk_premium.max_val(S::from_f64(0.005));
-    let sig_s = spec.equity_volatility.max_val(S::from_f64(0.02));
-    let kap_d = spec
-        .dividend_yield_mean_reversion
-        .max_val(S::from_f64(0.02));
-    let kap_r = spec.short_rate_mean_reversion.max_val(S::from_f64(0.02));
-    let gam = spec.relative_risk_aversion.max_val(S::from_f64(1.05));
-    let t_hor = spec.horizon_years.max_val(S::from_f64(0.25));
-
-    let myopic_equity_weight = erp / (gam * sig_s * sig_s);
-    let d_factor = (S::one() - (-kap_d * t_hor).exp()) / kap_d;
-    let r_factor = (S::one() - (-kap_r * t_hor).exp()) / kap_r;
-    let risk_hedging_scale = (gam - S::one()) / gam;
-    let intertemporal_state_hedging_weight = risk_hedging_scale
-        * myopic_equity_weight
-        * (S::from_f64(0.18) * d_factor + S::from_f64(0.08) * r_factor);
-    let strategic_equity_weight = myopic_equity_weight + intertemporal_state_hedging_weight;
-    let strategic_bond_hedge_weight =
-        risk_hedging_scale * S::from_f64(0.22) * r_factor / (S::one() + S::from_f64(2.0) * sig_s);
-
+    let gamma = spec.relative_risk_aversion;
+    let myopic = spec.equity_risk_premium / risk_curvature(gamma, spec.equity_volatility);
+    let hedge = terminal_hedge(gamma, spec.horizon_years);
     BrennanSchwartzLagnadoStrategicAllocationMetrics {
-        myopic_equity_weight,
-        intertemporal_state_hedging_weight,
-        strategic_equity_weight,
-        strategic_bond_hedge_weight,
+        myopic_equity_weight: myopic,
+        intertemporal_state_hedging_weight: hedge,
+        strategic_equity_weight: myopic + hedge,
+        strategic_bond_hedge_weight: hedge,
     }
 }

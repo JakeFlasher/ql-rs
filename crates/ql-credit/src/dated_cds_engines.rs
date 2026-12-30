@@ -2,19 +2,22 @@
 //! `156c70ecb` `#3076`) and multi-trait `PiecewiseDefaultCurve<T>` bootstrap with exact
 //! `Dual` / `Dual2` / `TapeVar` implicit-function sensitivities.
 
-use crate::dated_isda::{DatedCds, DatedCdsValue, IsdaDiscount, price_dated_isda_cds_flags};
+use crate::credit_curves::{DefaultDensityInterpolation, DensityGrid};
+use crate::dated_affine_survival::weighted_exp;
+use crate::dated_isda::{
+    CdsLegs, DatedCds, DatedCdsValue, IsdaDiscount, price_dated_isda_cds_flags,
+};
 use crate::{
     CreditError, DefaultProbabilityTermStructure, ProtectionSide, SurvivalProbabilityCurve,
 };
 use nalgebra::DMatrix;
-use ql_ad::{Dual, Dual2, Real, TapeScope, try_ift_lift_1d};
+use ql_ad::{Dual, Real, ScaledJetCoeff, TapeScope};
 use ql_curves::{DiscountCurve, SwapValuationDates, YieldTermStructure};
 use ql_math::brent_solve;
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Period,
     ScheduleBuilder, cds_maturity,
 };
-use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 use std::sync::Arc;
 
 /// Alias for [`ProtectionSide`] on dated single-name CDS contracts.
@@ -128,406 +131,31 @@ fn cashflow_has_occurred(
     !eff_include.unwrap_or(false)
 }
 
-/// First-order tangent jet over any scalar `S` (`T` during 2nd-order IFT lift) so exact
-/// mixed partial derivatives `d^2 R / (d theta_k d param)` require zero finite differences.
-#[derive(Clone, Copy, Debug)]
-struct Jet1<S: Copy> {
-    v: S,
-    dv: S,
-}
-
-impl<T: Real> Jet1<T> {
-    #[inline]
-    fn constant(v: T) -> Self {
-        Self { v, dv: T::zero() }
-    }
-
-    #[inline]
-    fn variable(v: f64) -> Self {
-        Self {
-            v: T::from_f64(v),
-            dv: T::one(),
-        }
-    }
-
-    #[inline]
-    fn zero() -> Self {
-        Self::constant(T::zero())
-    }
-
-    #[inline]
-    fn one() -> Self {
-        Self::constant(T::one())
-    }
-
-    #[inline]
-    fn from_f64(x: f64) -> Self {
-        Self::constant(T::from_f64(x))
-    }
-
-    #[inline]
-    fn val(self) -> f64 {
-        self.v.val()
-    }
-
-    #[inline]
-    fn all_lanes_finite(self) -> bool {
-        self.v.all_lanes_finite() && self.dv.all_lanes_finite()
-    }
-
-    #[inline]
-    fn exp(self) -> Self {
-        let e = self.v.exp();
-        Self {
-            v: e,
-            dv: e * self.dv,
-        }
-    }
-
-    #[inline]
-    fn ln(self) -> Self {
-        Self {
-            v: self.v.ln(),
-            dv: self.dv / self.v,
-        }
-    }
-
-    #[inline]
-    fn ln_1p(self) -> Self {
-        Self {
-            v: self.v.ln_1p(),
-            dv: self.dv / (T::one() + self.v),
-        }
-    }
-}
-
-impl<T: Real> Neg for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn neg(self) -> Self {
-        Self {
-            v: -self.v,
-            dv: -self.dv,
-        }
-    }
-}
-
-impl<T: Real> Add for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn add(self, rhs: Self) -> Self {
-        Self {
-            v: self.v + rhs.v,
-            dv: self.dv + rhs.dv,
-        }
-    }
-}
-
-impl<T: Real> AddAssign for Jet1<T> {
-    #[inline]
-    fn add_assign(&mut self, rhs: Self) {
-        self.v += rhs.v;
-        self.dv += rhs.dv;
-    }
-}
-
-impl<T: Real> Sub for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
-        Self {
-            v: self.v - rhs.v,
-            dv: self.dv - rhs.dv,
-        }
-    }
-}
-
-impl<T: Real> Mul for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        Self {
-            v: self.v * rhs.v,
-            dv: self.dv * rhs.v + self.v * rhs.dv,
-        }
-    }
-}
-
-impl<T: Real> Mul<f64> for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn mul(self, rhs: f64) -> Self {
-        Self {
-            v: self.v * rhs,
-            dv: self.dv * rhs,
-        }
-    }
-}
-
-impl<T: Real> Div for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn div(self, rhs: Self) -> Self {
-        Self {
-            v: self.v / rhs.v,
-            dv: (self.dv * rhs.v - self.v * rhs.dv) / (rhs.v * rhs.v),
-        }
-    }
-}
-
-impl<T: Real> Div<f64> for Jet1<T> {
-    type Output = Self;
-    #[inline]
-    fn div(self, rhs: f64) -> Self {
-        Self {
-            v: self.v / rhs,
-            dv: self.dv / rhs,
-        }
-    }
-}
-
-trait CdsScalar:
-    Copy
-    + Add<Output = Self>
-    + AddAssign
-    + Sub<Output = Self>
-    + Mul<Output = Self>
-    + Mul<f64, Output = Self>
-    + Div<Output = Self>
-    + Div<f64, Output = Self>
-    + Neg<Output = Self>
-{
-    fn s_zero() -> Self;
-    fn s_one() -> Self;
-    fn s_from_f64(x: f64) -> Self;
-    fn s_val(self) -> f64;
-    fn s_finite(self) -> bool;
-    fn s_exp(self) -> Self;
-    fn s_ln(self) -> Self;
-    fn s_ln_1p(self) -> Self;
-}
-
-impl<T: Real> CdsScalar for T {
-    #[inline]
-    fn s_zero() -> Self {
-        T::zero()
-    }
-    #[inline]
-    fn s_one() -> Self {
-        T::one()
-    }
-    #[inline]
-    fn s_from_f64(x: f64) -> Self {
-        T::from_f64(x)
-    }
-    #[inline]
-    fn s_val(self) -> f64 {
-        self.val()
-    }
-    #[inline]
-    fn s_finite(self) -> bool {
-        self.all_lanes_finite()
-    }
-    #[inline]
-    fn s_exp(self) -> Self {
-        self.exp()
-    }
-    #[inline]
-    fn s_ln(self) -> Self {
-        self.ln()
-    }
-    #[inline]
-    fn s_ln_1p(self) -> Self {
-        self.ln_1p()
-    }
-}
-
-impl<T: Real> CdsScalar for Jet1<T> {
-    #[inline]
-    fn s_zero() -> Self {
-        Self::zero()
-    }
-    #[inline]
-    fn s_one() -> Self {
-        Self::one()
-    }
-    #[inline]
-    fn s_from_f64(x: f64) -> Self {
-        Self::from_f64(x)
-    }
-    #[inline]
-    fn s_val(self) -> f64 {
-        self.val()
-    }
-    #[inline]
-    fn s_finite(self) -> bool {
-        self.all_lanes_finite()
-    }
-    #[inline]
-    fn s_exp(self) -> Self {
-        self.exp()
-    }
-    #[inline]
-    fn s_ln(self) -> Self {
-        self.ln()
-    }
-    #[inline]
-    fn s_ln_1p(self) -> Self {
-        self.ln_1p()
-    }
-}
-
-type FinalizedCdsTuple<S> = (S, S, S, S, S, S, S, S, S, Option<S>, Option<S>, Option<S>);
-
 #[allow(clippy::too_many_arguments)]
-fn finalize_cds_legs<S: CdsScalar>(
-    side: ProtectionSide,
-    notional: f64,
-    running_spread: S,
-    upfront: Option<S>,
-    recovery_rate: S,
-    rebate_fraction: f64,
-    unit_protection_mass: S,
-    unit_scheduled_premium: S,
-    unit_accrual_on_default: S,
-    upf_pv01: Option<S>,
-    rebate_df: Option<S>,
-) -> Result<FinalizedCdsTuple<S>, CreditError> {
-    let one_minus_rec = S::s_one() - recovery_rate;
-    let default_leg_pos = unit_protection_mass * one_minus_rec * notional;
-    let scheduled_pos = running_spread * (unit_scheduled_premium * notional);
-    let aod_pos = running_spread * (unit_accrual_on_default * notional);
-    let coupon_leg_pos = scheduled_pos + aod_pos;
-
-    let upfront_pos = match (upf_pv01, upfront) {
-        (Some(df), Some(u)) => df * (u * notional),
-        _ => S::s_zero(),
-    };
-    let rebate_pos = match rebate_df {
-        Some(df) if rebate_fraction != 0.0 => running_spread * (df * (notional * rebate_fraction)),
-        _ => S::s_zero(),
-    };
-
-    let (
-        default_leg_npv,
-        coupon_leg_npv,
-        scheduled_npv,
-        aod_npv,
-        upfront_npv,
-        rebate_npv,
-        upf_sign,
-    ) = match side {
-        ProtectionSide::Seller => (
-            -default_leg_pos,
-            coupon_leg_pos,
-            scheduled_pos,
-            aod_pos,
-            upfront_pos,
-            -rebate_pos,
-            1.0,
-        ),
-        ProtectionSide::Buyer => (
-            default_leg_pos,
-            -coupon_leg_pos,
-            -scheduled_pos,
-            -aod_pos,
-            -upfront_pos,
-            rebate_pos,
-            -1.0,
-        ),
-    };
-
-    let npv = default_leg_npv + coupon_leg_npv + upfront_npv + rebate_npv;
-    let risky_annuity = unit_scheduled_premium + unit_accrual_on_default;
-    let unit_rebate = match rebate_df {
-        Some(df) if rebate_fraction != 0.0 => df * rebate_fraction,
-        _ => S::s_zero(),
-    };
-    let clean_annuity = risky_annuity - unit_rebate;
-
-    let fair_spread = if clean_annuity.s_val().abs() > 0.0 && risky_annuity.s_val() != 0.0 {
-        if running_spread.s_val() != 0.0 {
-            let denom = coupon_leg_npv + rebate_npv;
-            (denom.s_val() != 0.0).then(|| (-default_leg_npv * running_spread) / denom)
-        } else {
-            Some((unit_protection_mass * one_minus_rec) / clean_annuity)
-        }
-    } else {
-        None
-    };
-
-    let fair_upfront = upf_pv01.and_then(|df| {
-        (df.s_val() > 0.0).then(|| {
-            ((default_leg_npv + coupon_leg_npv + rebate_npv) * (-upf_sign)) / (df * notional)
-        })
-    });
-
-    let coupon_leg_bps =
-        (running_spread.s_val() != 0.0).then(|| (coupon_leg_npv * 1e-4) / running_spread);
-    let upfront_bps = upfront
-        .filter(|u| u.s_val() != 0.0)
-        .map(|u| (upfront_npv * 1e-4) / u);
-
-    if ![
-        npv,
-        default_leg_npv,
-        coupon_leg_npv,
-        scheduled_npv,
-        aod_npv,
-        upfront_npv,
-        rebate_npv,
-        risky_annuity,
-        clean_annuity,
-    ]
-    .iter()
-    .all(|v| v.s_finite())
-        || fair_spread.is_some_and(|v| !v.s_finite())
-        || fair_upfront.is_some_and(|v| !v.s_finite())
-        || coupon_leg_bps.is_some_and(|v| !v.s_finite())
-        || upfront_bps.is_some_and(|v| !v.s_finite())
-    {
-        return Err(CreditError::InvalidInput);
-    }
-
-    Ok((
-        npv,
-        default_leg_npv,
-        coupon_leg_npv,
-        scheduled_npv,
-        aod_npv,
-        upfront_npv,
-        rebate_npv,
-        risky_annuity,
-        clean_annuity,
-        fair_spread,
-        fair_upfront,
-        coupon_leg_bps,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn discrete_cds_core<S: CdsScalar>(
+fn discrete_cds_core<S: Real>(
     cds: &DatedCds,
+    spec: &DatedCdsPricingSpec<S>,
     integration_step: Option<Period>,
-    today: Date,
     settlement_date: Date,
-    side: ProtectionSide,
-    notional: f64,
-    running_spread: S,
-    upfront: Option<S>,
-    recovery_rate: S,
-    settles_accrual: bool,
-    pays_at_default_time: bool,
     include_settlement_date_flows: Option<bool>,
     include_todays_cash_flows: Option<bool>,
     mut discount_at: impl FnMut(Date) -> Result<S, CreditError>,
     mut survival_at: impl FnMut(Date) -> Result<S, CreditError>,
     mut default_prob: impl FnMut(Date, Date) -> Result<S, CreditError>,
-) -> Result<FinalizedCdsTuple<S>, CreditError> {
-    if matches!(
-        integration_step,
-        Some(Period::Days(0) | Period::Months(0) | Period::Weeks(0) | Period::Years(0))
-    ) {
+) -> Result<DatedCdsEngineResult<S>, CreditError> {
+    let DatedCdsPricingSpec {
+        evaluation_date: today,
+        side,
+        notional,
+        running_spread,
+        upfront,
+        recovery_rate,
+        settles_accrual,
+        pays_at_default_time,
+    } = *spec;
+    if integration_step.is_some_and(|step| {
+        step.compare_length(Period::Days(0)) != Some(std::cmp::Ordering::Greater)
+    }) {
         return Err(CreditError::InvalidInput);
     }
 
@@ -544,13 +172,10 @@ fn discrete_cds_core<S: CdsScalar>(
     let cash = cds.cash_settlement();
     let cash_pending = !occurred(cash, settlement_date);
     let upf_pv01 = cash_pending.then(|| discount_at(cash)).transpose()?;
-    let rebate_df = (cash_pending && cds.rebate_fraction != 0.0)
-        .then(|| discount_at(cash))
-        .transpose()?;
 
-    let mut unit_protection_mass = S::s_zero();
-    let mut unit_scheduled = S::s_zero();
-    let mut unit_aod = S::s_zero();
+    let mut unit_protection_mass = S::zero();
+    let mut unit_scheduled = S::zero();
+    let mut unit_aod = S::zero();
     let prot_start = cds.protection_start();
 
     for (i, coupon) in cds.periods.iter().enumerate() {
@@ -558,14 +183,13 @@ fn discrete_cds_core<S: CdsScalar>(
             continue;
         }
 
+        // A rolled coupon can remain payable after its protection has expired.
         let mut start = if i == 0 {
             prot_start
         } else {
             coupon.start.max(prot_start)
-        };
-        if start <= today && today <= coupon.end {
-            start = today;
         }
+        .max(today);
 
         let s_pay = survival_at(coupon.pay)?;
         let df_pay = discount_at(coupon.pay)?;
@@ -606,19 +230,64 @@ fn discrete_cds_core<S: CdsScalar>(
         }
     }
 
-    finalize_cds_legs(
+    let signed_notional = if side == ProtectionSide::Buyer {
+        notional
+    } else {
+        -notional
+    };
+    let v = CdsLegs {
+        mass: unit_protection_mass,
+        premium: unit_scheduled,
+        aod: unit_aod,
+        cash_df: upf_pv01,
+    }
+    .settle(
         side,
         notional,
         running_spread,
-        upfront,
+        upfront.unwrap_or_else(S::zero),
         recovery_rate,
         cds.rebate_fraction,
-        unit_protection_mass,
-        unit_scheduled,
-        unit_aod,
-        upf_pv01,
-        rebate_df,
-    )
+        ScaledJetCoeff::from_f64(1.),
+    )?;
+    let coupon_leg_npv = v.scheduled_premium + v.accrual_on_default;
+    // The discrete engines allow a signed par quote when the rebate exceeds
+    // a nonzero risky annuity. ISDA only quotes positive clean annuities.
+    let fair_spread = if v.clean_annuity.val() < 0. && v.risky_annuity.val() != 0. {
+        Some(unit_protection_mass * (S::one() - recovery_rate) / v.clean_annuity)
+    } else {
+        v.fair_spread
+    };
+    let bps =
+        |unit| S::sum_products(&[(ScaledJetCoeff::from_f64(-signed_notional) * 1e-4, [unit])]);
+    let coupon_leg_bps = (running_spread.val() != 0.).then(|| bps(v.risky_annuity));
+    let upfront_bps = upfront
+        .filter(|u| u.val() != 0.)
+        .map(|_| bps(upf_pv01.unwrap_or_else(S::zero)));
+    if !coupon_leg_npv.all_lanes_finite()
+        || fair_spread
+            .into_iter()
+            .chain(coupon_leg_bps)
+            .chain(upfront_bps)
+            .any(|x| !x.all_lanes_finite())
+    {
+        return Err(CreditError::InvalidInput);
+    }
+    Ok(DatedCdsEngineResult {
+        npv: v.npv,
+        default_leg_npv: v.protection,
+        coupon_leg_npv,
+        scheduled_premium_npv: v.scheduled_premium,
+        accrual_on_default_npv: v.accrual_on_default,
+        upfront_npv: v.upfront,
+        accrual_rebate_npv: v.rebate,
+        risky_annuity: v.risky_annuity,
+        clean_annuity: v.clean_annuity,
+        fair_spread,
+        fair_upfront: v.fair_upfront,
+        coupon_leg_bps,
+        upfront_bps,
+    })
 }
 
 fn validate_pricing_spec<T: Real>(spec: &DatedCdsPricingSpec<T>) -> Result<(), CreditError> {
@@ -707,7 +376,8 @@ fn eval_default_prob_between<T: Real, C: DefaultProbabilityTermStructure<T> + ?S
         return Err(CreditError::InvalidInput);
     }
     let p = credit.default_probability(t1, t2);
-    if !p.all_lanes_finite() || p.val() < -64.0 * f64::EPSILON {
+    let tol = 64.0 * f64::EPSILON;
+    if !p.all_lanes_finite() || !(-tol..=1. + tol).contains(&p.val()) {
         return Err(CreditError::InvalidInput);
     }
     Ok(p)
@@ -731,57 +401,17 @@ fn price_discrete_cds<
 ) -> Result<DatedCdsEngineResult<T>, CreditError> {
     TapeScope::rollback_on_err(|| {
         validate_pricing_spec(spec)?;
-        let settlement_date = discount.reference_date();
-        let (
-            npv,
-            default_leg_npv,
-            coupon_leg_npv,
-            scheduled_premium_npv,
-            accrual_on_default_npv,
-            upfront_npv,
-            accrual_rebate_npv,
-            risky_annuity,
-            clean_annuity,
-            fair_spread,
-            fair_upfront,
-            coupon_leg_bps,
-        ) = discrete_cds_core(
+        discrete_cds_core(
             cds,
+            spec,
             integration_step,
-            spec.evaluation_date,
-            settlement_date,
-            spec.side,
-            spec.notional,
-            spec.running_spread,
-            spec.upfront,
-            spec.recovery_rate,
-            spec.settles_accrual,
-            spec.pays_at_default_time,
+            discount.reference_date(),
             include_settlement_date_flows,
             include_todays_cash_flows,
             |d| eval_discount_at(discount, discount_clock, d),
             |d| eval_survival_at(credit, credit_clock, d),
             |d1, d2| eval_default_prob_between(credit, credit_clock, d1, d2),
-        )?;
-        let upfront_bps = spec
-            .upfront
-            .filter(|u| u.val() != 0.0)
-            .map(|u| upfront_npv * T::from_f64(1e-4) / u);
-        Ok(DatedCdsEngineResult {
-            npv,
-            default_leg_npv,
-            coupon_leg_npv,
-            scheduled_premium_npv,
-            accrual_on_default_npv,
-            upfront_npv,
-            accrual_rebate_npv,
-            risky_annuity,
-            clean_annuity,
-            fair_spread,
-            fair_upfront,
-            coupon_leg_bps,
-            upfront_bps,
-        })
+        )
     })
 }
 
@@ -1126,7 +756,9 @@ fn build_quantlib_helper_cds(
     rebates_accrual: bool,
     explicit_upfront_date: Option<Date>,
 ) -> Result<DatedCds, CreditError> {
-    let protection_start = evaluation_date.add_days(settlement_days);
+    let protection_start = evaluation_date
+        .try_add_period(Period::Days(settlement_days), false)
+        .map_err(|_| CreditError::InvalidInput)?;
     let post_big_bang = matches!(rule, DateGenerationRule::Cds | DateGenerationRule::Cds2015);
     let start_date = if post_big_bang {
         protection_start
@@ -1144,7 +776,9 @@ fn build_quantlib_helper_cds(
             .flatten()
             .ok_or(CreditError::InvalidInput)?
     } else {
-        protection_start.add_period(tenor, false)
+        protection_start
+            .try_add_period(tenor, false)
+            .map_err(|_| CreditError::InvalidInput)?
     };
     let schedule = ScheduleBuilder::new(start_date, end_date, coupon_tenor, calendar.clone())
         .rule(rule)
@@ -1155,7 +789,9 @@ fn build_quantlib_helper_cds(
     let trade_date = if post_big_bang {
         protection_start
     } else {
-        protection_start.add_days(-1)
+        protection_start
+            .try_add_period(Period::Days(-1), false)
+            .map_err(|_| CreditError::InvalidInput)?
     };
     let cash_settlement = match explicit_upfront_date {
         Some(d) => d,
@@ -1177,429 +813,379 @@ fn build_quantlib_helper_cds(
     )
 }
 
-#[inline]
-fn eval_survival_from_nodes<S: CdsScalar>(
+// Borrowed by curve queries, root trials and the quote Jacobian.
+#[derive(Clone, Copy)]
+struct DefaultNodes<'a, T: Real> {
+    reference_date: Date,
     target: DefaultCurveTarget,
-    pillar_times: &[f64],
-    nodes: &[S],
-    t: f64,
-) -> Result<S, CreditError> {
-    if !t.is_finite() || t < 0.0 {
-        return Err(CreditError::InvalidInput);
-    }
-    if t == 0.0 {
-        return Ok(S::s_one());
-    }
-    let n = pillar_times.len().min(nodes.len());
-    if n == 0 {
-        return Err(CreditError::InvalidInput);
-    }
-    match target {
-        DefaultCurveTarget::LogLinearSurvival => {
-            for i in 0..n {
-                let s_prev = if i == 0 { S::s_one() } else { nodes[i - 1] };
-                let s_cur = nodes[i];
-                let t_prev = if i == 0 { 0.0 } else { pillar_times[i - 1] };
-                let t_cur = pillar_times[i];
-                if s_cur.s_val() <= 0.0 || s_cur.s_val() > s_prev.s_val() {
-                    return Err(CreditError::InvalidInput);
-                }
-                if t <= t_cur {
-                    let w = (t - t_prev) / (t_cur - t_prev);
-                    let log_ratio =
-                        if (s_cur.s_val() - s_prev.s_val()).abs() <= 0.5 * s_prev.s_val() {
-                            ((s_cur - s_prev) / s_prev).s_ln_1p()
-                        } else {
-                            s_cur.s_ln() - s_prev.s_ln()
-                        };
-                    return Ok(s_prev * (log_ratio * w).s_exp());
-                }
-            }
-            let s_prev = if n == 1 { S::s_one() } else { nodes[n - 2] };
-            let s_last = nodes[n - 1];
-            let dt_last = pillar_times[n - 1] - if n == 1 { 0.0 } else { pillar_times[n - 2] };
-            let log_ratio = if (s_last.s_val() - s_prev.s_val()).abs() <= 0.5 * s_prev.s_val() {
-                ((s_last - s_prev) / s_prev).s_ln_1p()
-            } else {
-                s_last.s_ln() - s_prev.s_ln()
-            };
-            let h_last = -log_ratio / dt_last;
-            Ok(s_last * (-h_last * (t - pillar_times[n - 1])).s_exp())
-        }
-        DefaultCurveTarget::BackwardFlatHazard => {
-            let mut acc = S::s_zero();
-            let mut left = 0.0;
-            for i in 0..n {
-                if nodes[i].s_val() < 0.0 {
-                    return Err(CreditError::InvalidInput);
-                }
-                let right = pillar_times[i];
-                if t <= right {
-                    acc += nodes[i] * (t - left);
-                    return Ok((-acc).s_exp());
-                }
-                acc += nodes[i] * (right - left);
-                left = right;
-            }
-            acc += nodes[n - 1] * (t - left);
-            Ok((-acc).s_exp())
-        }
-        DefaultCurveTarget::LinearHazard => {
-            let mut acc = S::s_zero();
-            let mut left = 0.0;
-            for i in 0..n {
-                let h0 = if i == 0 { nodes[0] } else { nodes[i - 1] };
-                let h1 = nodes[i];
-                if h1.s_val() < 0.0 {
-                    return Err(CreditError::InvalidInput);
-                }
-                let right = pillar_times[i];
-                let dt_seg = right - left;
-                if t <= right {
-                    let dt = t - left;
-                    let slope = (h1 - h0) / dt_seg;
-                    acc += (h0 + slope * (0.5 * dt)) * dt;
-                    return Ok((-acc).s_exp());
-                }
-                acc += (h0 + h1) * (0.5 * dt_seg);
-                left = right;
-            }
-            acc += nodes[n - 1] * (t - left);
-            Ok((-acc).s_exp())
-        }
-        DefaultCurveTarget::BackwardFlatDefaultDensity
-        | DefaultCurveTarget::LinearDefaultDensity => {
-            let mut cum = S::s_zero();
-            let mut left = 0.0;
-            for i in 0..n {
-                let p0 = if i == 0 { nodes[0] } else { nodes[i - 1] };
-                let p1 = nodes[i];
-                if p1.s_val() < 0.0 {
-                    return Err(CreditError::InvalidInput);
-                }
-                let right = pillar_times[i];
-                let dt_seg = right - left;
-                if t <= right {
-                    let dt = t - left;
-                    let seg = if target == DefaultCurveTarget::BackwardFlatDefaultDensity {
-                        p1 * dt
-                    } else {
-                        let slope = (p1 - p0) / dt_seg;
-                        (p0 + slope * (0.5 * dt)) * dt
-                    };
-                    let s = S::s_one() - (cum + seg);
-                    if !s.s_finite() || s.s_val() <= 0.0 {
-                        return Err(CreditError::InvalidInput);
-                    }
-                    return Ok(s);
-                }
-                let seg = if target == DefaultCurveTarget::BackwardFlatDefaultDensity {
-                    p1 * dt_seg
-                } else {
-                    (p0 + p1) * (0.5 * dt_seg)
-                };
-                cum += seg;
-                let s_pillar = S::s_one() - cum;
-                if !s_pillar.s_finite() || s_pillar.s_val() <= 0.0 {
-                    return Err(CreditError::InvalidInput);
-                }
-                left = right;
-            }
-            cum += nodes[n - 1] * (t - left);
-            let s = S::s_one() - cum;
-            if !s.s_finite() {
-                return Err(CreditError::InvalidInput);
-            }
-            if s.s_val() <= 0.0 {
-                return Ok(S::s_zero());
-            }
-            Ok(s)
-        }
-    }
+    times: &'a [f64],
+    values: &'a [T],
 }
 
-#[inline]
-fn eval_default_prob_from_nodes<S: CdsScalar>(
-    target: DefaultCurveTarget,
-    pillar_times: &[f64],
-    nodes: &[S],
-    t1: f64,
-    t2: f64,
-) -> Result<S, CreditError> {
-    if t2 <= t1 {
-        return Ok(S::s_zero());
-    }
-    let s1 = eval_survival_from_nodes(target, pillar_times, nodes, t1)?;
-    let s2 = eval_survival_from_nodes(target, pillar_times, nodes, t2)?;
-    Ok(s1 - s2)
-}
-
-#[inline]
-fn isda_interval_terms<S: CdsScalar>(
-    p0: S,
-    p1: S,
-    q0: S,
-    q1: S,
-    a: f64,
-    b: f64,
-    coupon_start: f64,
-) -> (S, S) {
-    let fh = if (p0.s_val() - p1.s_val()).abs() <= 0.5 * p1.s_val() {
-        ((p0 - p1) / p1).s_ln_1p()
-    } else {
-        p0.s_ln() - p1.s_ln()
-    };
-    let hh = if (q0.s_val() - q1.s_val()).abs() <= 0.5 * q1.s_val() {
-        ((q0 - q1) / q1).s_ln_1p()
-    } else {
-        q0.s_ln() - q1.s_ln()
-    };
-    let x = fh + hh;
-    let du = b - a;
-    let tau0 = a - coupon_start;
-    if x.s_val().abs() < 1e-4 {
-        let hh_p0_q0 = hh * p0 * q0;
-        let x2 = x * x;
-        let x3 = x2 * x;
-        let x4 = x2 * x2;
-        let poly3 = S::s_one() - x * 0.5 + x2 / 6.0 - x3 / 24.0;
-        let h = hh_p0_q0 * (poly3 + x4 / 120.0);
-        let aod =
-            hh_p0_q0 * (poly3 * tau0 + (S::s_from_f64(0.5) - x / 3.0 + x2 / 8.0 - x3 / 30.0) * du);
-        (h, aod)
-    } else {
-        let hh_over_x = hh / x;
-        let p1_q1 = p1 * q1;
-        let dpq = p0 * q0 - p1_q1;
-        let h = hh_over_x * dpq;
-        let aod = hh_over_x * (((dpq / x) - p1_q1) * du + dpq * tau0);
-        (h, aod)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn isda_core<S: CdsScalar>(
-    cds: &DatedCds,
-    eval: Date,
-    notional: f64,
-    running_spread: S,
-    upfront: Option<S>,
-    recovery_rate: S,
-    include_today_cash: bool,
-    discount_knots: &[f64],
-    credit_knots: &[f64],
-    mut discount_t: impl FnMut(f64) -> Result<S, CreditError>,
-    mut survival_t: impl FnMut(f64) -> Result<S, CreditError>,
-) -> Result<(Option<S>, Option<S>), CreditError> {
-    if !cds.basis.is_finite() {
-        return Err(CreditError::InvalidInput);
-    }
-    let step = Date::from_days(
-        eval.days()
-            .checked_add(1)
-            .ok_or(CreditError::InvalidInput)?,
-    )
-    .max(cds.protection_start());
-    let t_of = |d: Date| (i64::from(d.days()) - i64::from(eval.days())) as f64 / 365.0;
-    let prior = |d: Date| (i64::from(d.days()) - i64::from(eval.days()) - 1) as f64 / 365.0;
-
-    let mut knots = Vec::with_capacity(discount_knots.len() + credit_knots.len());
-    knots.extend(
-        discount_knots
-            .iter()
-            .copied()
-            .filter(|&x| x.is_finite() && x > 0.0),
-    );
-    knots.extend(
-        credit_knots
-            .iter()
-            .copied()
-            .filter(|&x| x.is_finite() && x > 0.0),
-    );
-    knots.sort_by(f64::total_cmp);
-    knots.dedup_by(|a, b| (*b - *a).abs() <= 1e-14);
-
-    let integrate = |disc: &mut dyn FnMut(f64) -> Result<S, CreditError>,
-                     surv: &mut dyn FnMut(f64) -> Result<S, CreditError>,
-                     start: f64,
-                     end: f64,
-                     origin: f64|
-     -> Result<(S, S), CreditError> {
-        let mut mass = S::s_zero();
-        let mut accrual = S::s_zero();
-        if end <= start {
-            return Ok((mass, accrual));
-        }
-        let interior =
-            &knots[knots.partition_point(|&x| x <= start)..knots.partition_point(|&x| x < end)];
-        let mut a = start;
-        let mut p0 = disc(a)?;
-        let mut q0 = surv(a)?;
-        for b in interior.iter().copied().chain(std::iter::once(end)) {
-            let p1 = disc(b)?;
-            let q1 = surv(b)?;
-            let (h, aod) = isda_interval_terms(p0, p1, q0, q1, a, b, origin);
-            mass += h;
-            accrual += aod;
-            a = b;
-            p0 = p1;
-            q0 = q1;
-        }
-        Ok((mass, accrual))
-    };
-
-    let (unit_mass, _) = integrate(
-        &mut discount_t,
-        &mut survival_t,
-        prior(step),
-        t_of(cds.maturity()),
-        0.0,
-    )?;
-    let mut unit_premium = S::s_zero();
-    let mut unit_aod = S::s_zero();
-    for p in &cds.periods {
-        if p.pay > step {
-            unit_premium += discount_t(t_of(p.pay))? * survival_t(prior(p.pay))? * p.fraction;
-        }
-        if p.end > step {
-            let (_, ao) = integrate(
-                &mut discount_t,
-                &mut survival_t,
-                prior(p.start.max(step)),
-                prior(p.pay),
-                prior(p.start) - 0.5 / 365.0,
-            )?;
-            unit_aod += ao * (365.0 / cds.basis);
-        }
-    }
-
-    let cash_entitled = cds.cash > eval || (include_today_cash && cds.cash == eval);
-    let cash_df = if cash_entitled {
-        Some(discount_t(t_of(cds.cash))?)
-    } else {
-        None
-    };
-
-    let (.., fair_spread, fair_upfront, _) = finalize_cds_legs(
-        ProtectionSide::Buyer,
-        notional,
-        running_spread,
-        upfront,
-        recovery_rate,
-        cds.rebate_fraction,
-        unit_mass,
-        unit_premium,
-        unit_aod,
-        cash_df,
-        cash_df,
-    )?;
-    Ok((fair_spread, fair_upfront))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn helper_implied_quote_scalar<S: CdsScalar>(
-    cds: &DatedCds,
-    quote_is_upfront: bool,
-    running_spread: S,
-    upfront: Option<S>,
-    recovery_rate: S,
-    settles_accrual: bool,
-    pays_at_default_time: bool,
-    engine: CdsBootstrapEngine,
-    evaluation_date: Date,
-    settlement_date: Date,
-    credit_ref: Date,
-    credit_clock: &DayCounter,
-    target: DefaultCurveTarget,
-    pillar_times: &[f64],
-    nodes: &[S],
-    discount_knots: &[f64],
-    discount_date: impl FnMut(Date) -> Result<S, CreditError>,
-    mut discount_time: impl FnMut(f64) -> Result<S, CreditError>,
-) -> Result<S, CreditError> {
-    let include_today = quote_is_upfront.then_some(true);
-    let surv_at = |d: Date| -> Result<S, CreditError> {
-        if d < credit_ref {
-            return Err(CreditError::InvalidInput);
-        }
-        if d == credit_ref {
-            return Ok(S::s_one());
-        }
-        let t = credit_clock.year_fraction(credit_ref, d, None, None);
-        eval_survival_from_nodes(target, pillar_times, nodes, t)
-    };
-    let def_prob = |d1: Date, d2: Date| -> Result<S, CreditError> {
-        if d1 > d2 || d2 < credit_ref {
-            return Err(CreditError::InvalidInput);
-        }
-        if d1 == d2 || d2 == credit_ref {
-            return Ok(S::s_zero());
-        }
-        let t1 = if d1 <= credit_ref {
-            0.0
-        } else {
-            credit_clock.year_fraction(credit_ref, d1, None, None)
+impl<T: Real> DefaultNodes<'_, T> {
+    fn density(&self) -> Option<DensityGrid<'_, T>> {
+        let interpolation = match self.target {
+            DefaultCurveTarget::BackwardFlatDefaultDensity => {
+                DefaultDensityInterpolation::BackwardFlat
+            }
+            DefaultCurveTarget::LinearDefaultDensity => DefaultDensityInterpolation::Linear,
+            _ => return None,
         };
-        let t2 = credit_clock.year_fraction(credit_ref, d2, None, None);
-        eval_default_prob_from_nodes(target, pillar_times, nodes, t1, t2)
-    };
+        Some(DensityGrid {
+            times: self.times,
+            densities: self.values,
+            interpolation,
+        })
+    }
 
-    let discrete_quotes = |step| {
-        let (.., fair_spread, fair_upfront, _) = discrete_cds_core(
-            cds,
-            step,
-            evaluation_date,
-            settlement_date,
-            ProtectionSide::Buyer,
-            100.0,
-            running_spread,
-            upfront,
-            recovery_rate,
-            settles_accrual,
-            pays_at_default_time,
-            None,
-            include_today,
-            discount_date,
-            surv_at,
-            def_prob,
-        )?;
-        Ok((fair_spread, fair_upfront))
-    };
-    let (fair_spread, fair_upfront) = match engine {
-        CdsBootstrapEngine::MidPoint => discrete_quotes(None),
-        CdsBootstrapEngine::Integral { step } => discrete_quotes(Some(step)),
-        CdsBootstrapEngine::Isda => {
-            if !matches!(
-                target,
-                DefaultCurveTarget::LogLinearSurvival | DefaultCurveTarget::BackwardFlatHazard
-            ) || *credit_clock != DayCounter::Act365Fixed
-                || credit_ref != evaluation_date
-                || settlement_date != evaluation_date
-                || !settles_accrual
-                || !pays_at_default_time
-            {
-                return Err(CreditError::InvalidInput);
-            }
-            isda_core(
-                cds,
-                evaluation_date,
-                100.0,
-                running_spread,
-                upfront,
-                recovery_rate,
-                quote_is_upfront,
-                discount_knots,
-                pillar_times,
-                &mut discount_time,
-                |t| eval_survival_from_nodes(target, pillar_times, nodes, t),
-            )
+    // An exhausted density curve cannot condition on survival. Discard its
+    // integration nodes when returning the undefined ratio.
+    fn density_denominator(&self, t: f64) -> Option<T> {
+        TapeScope::rollback_on_err(|| {
+            let s = self.survival_probability(t);
+            (s.val() > 0. && s.all_lanes_finite())
+                .then_some(s)
+                .ok_or(())
+        })
+        .ok()
+    }
+
+    fn validate(&self) -> Result<(), CreditError> {
+        if self
+            .values
+            .iter()
+            .any(|v| !v.all_lanes_finite() || v.val() < 0.0)
+        {
+            return Err(CreditError::InvalidInput);
         }
-    }?;
+        if self.target == DefaultCurveTarget::LogLinearSurvival
+            && (self.values[0].val() > 1.0
+                || self.values[self.values.len() - 1].val() <= 0.0
+                || self.values.windows(2).any(|w| w[0].val() < w[1].val()))
+        {
+            return Err(CreditError::InvalidInput);
+        }
+        if let Some(grid) = self.density() {
+            TapeScope::probe(|| {
+                grid.integral(0., self.times[self.times.len() - 1])
+                    .check()
+                    .map(|_| ())
+            })?;
+        }
+        Ok(())
+    }
 
-    if quote_is_upfront {
-        fair_upfront.ok_or(CreditError::InvalidInput)
-    } else {
-        fair_spread.ok_or(CreditError::ZeroRiskyAnnuity)
+    fn log_hazard(&self, i: usize) -> T {
+        let (t0, s0) = if i == 0 {
+            (0.0, T::one())
+        } else {
+            (self.times[i - 1], self.values[i - 1])
+        };
+        let s1 = self.values[i];
+        let log_ratio = if (s1.val() - s0.val()).abs() <= 0.5 * s0.val() {
+            ((s1 - s0) / s0).ln_1p()
+        } else {
+            s1.ln() - s0.ln()
+        };
+        -log_ratio / (self.times[i] - t0)
+    }
+
+    fn as_hazard_curve(&self) -> Result<SurvivalProbabilityCurve<T>, CreditError> {
+        let hazards = match self.target {
+            DefaultCurveTarget::BackwardFlatHazard => self.values.to_vec(),
+            DefaultCurveTarget::LogLinearSurvival => {
+                (0..self.values.len()).map(|i| self.log_hazard(i)).collect()
+            }
+            _ => return Err(CreditError::InvalidInput),
+        };
+        SurvivalProbabilityCurve::try_new(self.reference_date, self.times.to_vec(), hazards)
+    }
+
+    // Average the linear interpolation weights at both ends. This also handles
+    // adjacent floating-point times that have no representable midpoint.
+    fn segment_rate(&self, i: usize, lo: f64, hi: f64) -> T {
+        let j = i.min(self.values.len() - 1);
+        match self.target {
+            DefaultCurveTarget::LogLinearSurvival => self.log_hazard(j),
+            DefaultCurveTarget::LinearHazard if i > 0 && i < self.times.len() => {
+                let (a, b) = (self.times[i - 1], self.times[i]);
+                let left = ((b - lo) / (b - a)).midpoint((b - hi) / (b - a));
+                let right = ((lo - a) / (b - a)).midpoint((hi - a) / (b - a));
+                self.values[i - 1] * left + self.values[i] * right
+            }
+            _ => self.values[j],
+        }
+    }
+
+    // Integrate hazard locally. Subtracting rounded survivals loses small default masses.
+    fn integral(&self, mut lo: f64, hi: f64) -> T {
+        let mut sum = T::zero();
+        let mut i = self.times.partition_point(|&t| t <= lo);
+        while lo < hi {
+            let right = self.times.get(i).copied().unwrap_or(hi).min(hi);
+            sum += self.segment_rate(i, lo, right) * (right - lo);
+            lo = right;
+            i += 1;
+        }
+        sum
+    }
+
+    fn probability(&self, lo: f64, hi: f64, conditional: bool) -> T {
+        if lo < 0.0 || lo > hi || lo.is_nan() || hi.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        if lo == hi {
+            return T::zero();
+        }
+        if !hi.is_finite() {
+            return T::from_f64(f64::NAN);
+        }
+        if let Some(grid) = self.density() {
+            if conditional {
+                let Some(s0) = self.density_denominator(lo) else {
+                    return T::from_f64(f64::NAN);
+                };
+                grid.conditional_mass(lo, hi, s0).min_val(T::one())
+            } else {
+                grid.integral(lo, hi)
+                    .resolved()
+                    .min_val(self.survival_probability(lo))
+            }
+        } else {
+            let pd = -(-self.integral(lo, hi)).exp_m1();
+            if conditional {
+                pd
+            } else {
+                self.survival_probability(lo) * pd
+            }
+        }
+    }
+}
+
+impl<T: Real> DefaultProbabilityTermStructure<T> for DefaultNodes<'_, T> {
+    fn reference_date(&self) -> Date {
+        self.reference_date
+    }
+    fn survival_probability(&self, t: f64) -> T {
+        if t <= 0.0 {
+            return T::one();
+        }
+        if !t.is_finite() {
+            return T::from_f64(f64::NAN);
+        }
+        if self.target == DefaultCurveTarget::LogLinearSurvival {
+            let i = self.times.partition_point(|&x| x <= t);
+            let (start, s0) = if i == 0 {
+                (0.0, T::one())
+            } else {
+                (self.times[i - 1], self.values[i - 1])
+            };
+            if t == start {
+                return s0;
+            }
+            return s0 * (-self.log_hazard(i.min(self.values.len() - 1)) * (t - start)).exp();
+        }
+        if let Some(grid) = self.density() {
+            grid.integral(0., t).survival().max_val(T::zero())
+        } else {
+            (-self.integral(0., t)).exp()
+        }
+    }
+    fn hazard_rate(&self, t: f64) -> T {
+        if t.is_nan() || t < 0.0 {
+            return T::from_f64(f64::NAN);
+        }
+        let i = self.times.partition_point(|&x| x < t);
+        let Some(grid) = self.density() else {
+            return self.segment_rate(i, t, t);
+        };
+        let Some(s) = self.density_denominator(t) else {
+            return T::from_f64(f64::NAN);
+        };
+        grid.hazard(i, t, s)
+    }
+    fn default_density(&self, t: f64) -> T {
+        if t.is_nan() || t < 0.0 {
+            return T::from_f64(f64::NAN);
+        }
+        if let Some(grid) = self.density() {
+            let i = self.times.partition_point(|&x| x < t);
+            // After flat extrapolation has consumed all mass, survival is
+            // constant at zero. Retain the left limit at the endpoint.
+            if i == self.times.len()
+                && TapeScope::probe(|| grid.integral(0., t).survival().val() < 0.)
+            {
+                return T::zero();
+            }
+            grid.at(i, t)
+        } else if !t.is_finite() {
+            T::from_f64(f64::NAN)
+        } else {
+            let hazard = self.hazard_rate(t);
+            if self.target == DefaultCurveTarget::LogLinearSurvival
+                && let Ok(i) = self.times.binary_search_by(|x| x.total_cmp(&t))
+            {
+                return self.values[i] * hazard;
+            }
+            weighted_exp(-self.integral(0., t), hazard)
+        }
+    }
+    fn default_probability(&self, t1: f64, t2: f64) -> T {
+        if t1.is_nan() || t2.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        let mass = self.probability(t1.min(t2).max(0.), t1.max(t2).max(0.), false);
+        if t1 > t2 { -mass } else { mass }
+    }
+    fn conditional_default_probability(&self, lo: f64, hi: f64) -> T {
+        self.probability(lo, hi, true)
+    }
+}
+
+struct CalibrationPillar<'a, T: Real, Y: YieldTermStructure<T> + ?Sized> {
+    helper: &'a DatedCdsHelper<T>,
+    discount: &'a Y,
+    discount_clock: &'a DayCounter,
+    reference_date: Date,
+    evaluation_date: Date,
+    credit_clock: &'a DayCounter,
+    target: DefaultCurveTarget,
+    times: &'a [f64],
+}
+
+impl<T: Real, Y: YieldTermStructure<T> + ?Sized> CalibrationPillar<'_, T, Y> {
+    fn implied_quote<S: Real>(
+        &self,
+        values: &[S],
+        convert: impl Fn(T) -> S,
+    ) -> Result<S, CreditError> {
+        let h = self.helper;
+        let credit = DefaultNodes {
+            reference_date: self.reference_date,
+            target: self.target,
+            times: self.times,
+            values,
+        };
+        credit.validate()?;
+        let (running, is_upfront) = match h.quote {
+            DatedCdsHelperQuote::ParSpread(_) => (0.01, false),
+            DatedCdsHelperQuote::Upfront { running_spread, .. } => (running_spread, true),
+        };
+        let spread = S::from_f64(running);
+        let recovery = convert(h.recovery_rate);
+        let settlement = self.discount.reference_date();
+        let (fair_spread, fair_upfront) = match h.engine {
+            CdsBootstrapEngine::Isda => {
+                if *self.credit_clock != DayCounter::Act365Fixed
+                    || *self.discount_clock != DayCounter::Act365Fixed
+                    || self.evaluation_date != self.reference_date
+                    || self.evaluation_date != settlement
+                    || !h.settles_accrual
+                    || !h.pays_at_default_time
+                {
+                    return Err(CreditError::InvalidInput);
+                }
+                let v = crate::dated_isda::price_isda_with_discount(
+                    &h.cds,
+                    ProtectionSide::Buyer,
+                    1.0,
+                    spread,
+                    S::zero(),
+                    recovery,
+                    self.discount.integration_knots(),
+                    |t| convert(self.discount.discount_factor(t)),
+                    &credit.as_hazard_curve()?,
+                    false,
+                    is_upfront,
+                )?;
+                (v.fair_spread, v.fair_upfront)
+            }
+            engine => {
+                let step = if let CdsBootstrapEngine::Integral { step } = engine {
+                    Some(step)
+                } else {
+                    None
+                };
+                let spec = DatedCdsPricingSpec::standard(
+                    self.evaluation_date,
+                    ProtectionSide::Buyer,
+                    1.0,
+                    spread,
+                    recovery,
+                )
+                .with_accrual_settlement(h.settles_accrual)
+                .with_payment_timing(h.pays_at_default_time);
+                let v = discrete_cds_core(
+                    &h.cds,
+                    &spec,
+                    step,
+                    settlement,
+                    None,
+                    is_upfront.then_some(true),
+                    |d| eval_discount_at(self.discount, self.discount_clock, d).map(&convert),
+                    |d| eval_survival_at(&credit, self.credit_clock, d),
+                    |d1, d2| eval_default_prob_between(&credit, self.credit_clock, d1, d2),
+                )?;
+                (v.fair_spread, v.fair_upfront)
+            }
+        };
+        if is_upfront {
+            fair_upfront.ok_or(CreditError::InvalidInput)
+        } else {
+            fair_spread.ok_or(CreditError::ZeroRiskyAnnuity)
+        }
+    }
+
+    fn fit(&self, primal: &mut Vec<f64>, lifted: &mut Vec<T>) -> Result<(), CreditError> {
+        let k = primal.len();
+        let dt = self.times[k] - if k == 0 { 0.0 } else { self.times[k - 1] };
+        let quote = self.helper.quote.market_quote();
+        // Keep all detached solves and slope queries off the caller's tape.
+        let (root, slope) = TapeScope::probe(|| {
+            let mut trial = primal.clone();
+            trial.push(0.);
+            let residual = |candidate| {
+                trial[k] = candidate;
+                Ok(self.implied_quote(&trial, T::val)? - quote.val())
+            };
+            let root = solve_pillar_primal(self.target, k, dt, self.times, primal, residual)?;
+            let mut nodes: Vec<_> = primal.iter().copied().map(Dual::<1>::from_value).collect();
+            nodes.push(Dual::variable(root, 0));
+            let imp = self.implied_quote(&nodes, |x| Dual::from_value(x.val()))?;
+            let slope = imp.d[0];
+            if !slope.is_finite() || slope.abs() <= f64::MIN_POSITIVE * root.abs().max(1.0) {
+                return Err(CreditError::Solver("singular credit IFT Jacobian".into()));
+            }
+            Ok((root, slope))
+        })?;
+
+        // Measure the residual on the contract's scale, with allowance for
+        // rounding the fitted node (particularly a survival near one).
+        let scale = match self.helper.quote {
+            DatedCdsHelperQuote::ParSpread(_) => quote.val().abs(),
+            DatedCdsHelperQuote::Upfront { running_spread, .. } => {
+                running_spread.max(quote.val().abs())
+            }
+        };
+        let node_resolution = root.abs() * f64::EPSILON + f64::from_bits(1);
+        let tolerance = 1e-12 * scale + 8. * (node_resolution * slope.abs());
+        lifted.push(T::from_f64(root));
+        let node = ql_ad::try_ift_lift_1d_fallible(
+            root,
+            slope,
+            |candidate| {
+                lifted[k] = candidate;
+                let error = self.implied_quote(lifted, std::convert::identity)? - quote;
+                if !error.all_lanes_finite() || error.val().abs() > tolerance {
+                    return Err(CreditError::Solver("CDS helper did not reprice".into()));
+                }
+                Ok(error - error.val())
+            },
+            |e| CreditError::Solver(e.to_string()),
+        )?;
+        lifted[k] = node;
+        primal.push(root);
+        Ok(())
     }
 }
 
@@ -1638,7 +1224,6 @@ impl<T: Real> PiecewiseDefaultCurve<T> {
                 || pillar_dates.len() != nodes.len()
                 || pillar_dates[0] <= reference_date
                 || pillar_dates.windows(2).any(|w| w[1] <= w[0])
-                || nodes.iter().any(|x| !x.all_lanes_finite())
             {
                 return Err(CreditError::InvalidInput);
             }
@@ -1652,12 +1237,13 @@ impl<T: Real> PiecewiseDefaultCurve<T> {
                 pillar_times.push(yf);
                 prev_t = yf;
             }
-            let _ = eval_survival_from_nodes(
+            DefaultNodes {
+                reference_date,
                 target,
-                &pillar_times,
-                &nodes,
-                pillar_times[pillar_times.len() - 1],
-            )?;
+                times: &pillar_times,
+                values: &nodes,
+            }
+            .validate()?;
             Ok(Self {
                 reference_date,
                 day_counter,
@@ -1708,38 +1294,16 @@ impl<T: Real> PiecewiseDefaultCurve<T> {
     pub fn to_survival_probability_curve(
         &self,
     ) -> Result<SurvivalProbabilityCurve<T>, CreditError> {
-        TapeScope::rollback_on_err(|| match self.target {
-            DefaultCurveTarget::BackwardFlatHazard => SurvivalProbabilityCurve::try_new(
-                self.reference_date,
-                self.pillar_times.clone(),
-                self.nodes.clone(),
-            ),
-            DefaultCurveTarget::LogLinearSurvival => {
-                let mut hazards = Vec::with_capacity(self.nodes.len());
-                for i in 0..self.nodes.len() {
-                    let s_prev = if i == 0 { T::one() } else { self.nodes[i - 1] };
-                    let s_cur = self.nodes[i];
-                    let dt = self.pillar_times[i]
-                        - if i == 0 {
-                            0.0
-                        } else {
-                            self.pillar_times[i - 1]
-                        };
-                    let log_ratio = if (s_cur.val() - s_prev.val()).abs() <= 0.5 * s_prev.val() {
-                        ((s_cur - s_prev) / s_prev).ln_1p()
-                    } else {
-                        s_cur.ln() - s_prev.ln()
-                    };
-                    hazards.push((-log_ratio / dt).max_val(T::zero()));
-                }
-                SurvivalProbabilityCurve::try_new(
-                    self.reference_date,
-                    self.pillar_times.clone(),
-                    hazards,
-                )
-            }
-            _ => Err(CreditError::InvalidInput),
-        })
+        TapeScope::rollback_on_err(|| self.node_view().as_hazard_curve())
+    }
+
+    fn node_view(&self) -> DefaultNodes<'_, T> {
+        DefaultNodes {
+            reference_date: self.reference_date,
+            target: self.target,
+            times: &self.pillar_times,
+            values: &self.nodes,
+        }
     }
 
     /// Sequentially bootstrap a dated default curve from ordered spread- or upfront-quoted
@@ -1758,7 +1322,6 @@ impl<T: Real> PiecewiseDefaultCurve<T> {
             if helpers.is_empty() {
                 return Err(CreditError::InvalidInput);
             }
-            let settlement_date = discount.reference_date();
             let mut pillar_dates = Vec::with_capacity(helpers.len());
             let mut pillar_times = Vec::with_capacity(helpers.len());
             let mut prev_date = reference_date;
@@ -1783,7 +1346,8 @@ impl<T: Real> PiecewiseDefaultCurve<T> {
                     return Err(CreditError::InvalidInput);
                 }
                 let p_date = h.pillar_date()?;
-                if p_date <= prev_date {
+                // Later pillars must not change this helper's protection leg.
+                if p_date <= prev_date || p_date < h.cds.maturity() {
                     return Err(CreditError::InvalidInput);
                 }
                 let yf = day_counter.year_fraction(reference_date, p_date, None, None);
@@ -1796,190 +1360,21 @@ impl<T: Real> PiecewiseDefaultCurve<T> {
                 prev_time = yf;
             }
 
-            let discount_knots = discount.integration_knots().to_vec();
-            let mut primal_nodes: Vec<f64> = Vec::with_capacity(helpers.len());
-            let mut lifted_nodes: Vec<T> = Vec::with_capacity(helpers.len());
-
-            for (k, h) in helpers.iter().enumerate() {
-                let t_prev = if k == 0 { 0.0 } else { pillar_times[k - 1] };
-                let t_cur = pillar_times[k];
-                let dt_k = t_cur - t_prev;
-                let times_slice = &pillar_times[..=k];
-
-                let (quote_is_upfront, run_spread_f64, opt_upf_f64, target_q_f64) = match h.quote {
-                    DatedCdsHelperQuote::ParSpread(s) => (false, 0.01, None, s.val()),
-                    DatedCdsHelperQuote::Upfront {
-                        running_spread,
-                        upfront,
-                    } => (true, running_spread, Some(0.01), upfront.val()),
-                };
-                let rec_f64 = h.recovery_rate.val();
-
-                let eval_primal = |cand: f64| -> Result<f64, CreditError> {
-                    let mut trial = Vec::with_capacity(k + 1);
-                    trial.extend_from_slice(&primal_nodes);
-                    trial.push(cand);
-                    let imp = helper_implied_quote_scalar(
-                        &h.cds,
-                        quote_is_upfront,
-                        run_spread_f64,
-                        opt_upf_f64,
-                        rec_f64,
-                        h.settles_accrual,
-                        h.pays_at_default_time,
-                        h.engine,
-                        evaluation_date,
-                        settlement_date,
-                        reference_date,
-                        &day_counter,
-                        target,
-                        times_slice,
-                        &trial,
-                        &discount_knots,
-                        |d| Ok(eval_discount_at(discount, discount_clock, d)?.val()),
-                        |t| {
-                            let df = discount.discount_factor(t);
-                            (df.all_lanes_finite() && df.val() > 0.0)
-                                .then_some(df.val())
-                                .ok_or(CreditError::InvalidInput)
-                        },
-                    )?;
-                    Ok(imp - target_q_f64)
-                };
-
-                let root = solve_pillar_primal(
-                    target,
-                    k,
-                    dt_k,
-                    &pillar_times[..=k],
-                    &primal_nodes,
-                    eval_primal,
-                )?;
-
-                // Exact scalar 1st & 2nd derivatives w.r.t. theta_k on primal parameters via Dual2<1>.
-                let mut d2_nodes: Vec<Dual2<1>> = primal_nodes[..k]
-                    .iter()
-                    .copied()
-                    .map(Dual2::from_value)
-                    .collect();
-                d2_nodes.push(Dual2::variable(root, 0));
-                let imp_d2 = helper_implied_quote_scalar(
-                    &h.cds,
-                    quote_is_upfront,
-                    Dual2::from_value(run_spread_f64),
-                    opt_upf_f64.map(Dual2::from_value),
-                    Dual2::from_value(rec_f64),
-                    h.settles_accrual,
-                    h.pays_at_default_time,
-                    h.engine,
-                    evaluation_date,
-                    settlement_date,
+            let mut primal_nodes = Vec::with_capacity(helpers.len());
+            let mut lifted_nodes = Vec::with_capacity(helpers.len());
+            for (k, helper) in helpers.iter().enumerate() {
+                let pillar = CalibrationPillar {
+                    helper,
+                    discount,
+                    discount_clock,
                     reference_date,
-                    &day_counter,
+                    evaluation_date,
+                    credit_clock: &day_counter,
                     target,
-                    times_slice,
-                    &d2_nodes,
-                    &discount_knots,
-                    |d| {
-                        Ok(Dual2::from_value(
-                            eval_discount_at(discount, discount_clock, d)?.val(),
-                        ))
-                    },
-                    |t| Ok(Dual2::from_value(discount.discount_factor(t).val())),
-                )?;
-                let fx0 = imp_d2.d1[0];
-                let fxx = imp_d2.d2[0][0];
-
-                let target_q_t = h.quote.market_quote();
-                let run_spread_t = T::from_f64(run_spread_f64);
-                let opt_upf_t = opt_upf_f64.map(T::from_f64);
-                let prior_lifted = &lifted_nodes;
-
-                let theta_lifted = if T::needs_second_order() {
-                    // Exact analytical mixed partials via Jet1<T> — zero finite differences!
-                    let mut jet_nodes: Vec<Jet1<T>> =
-                        prior_lifted.iter().copied().map(Jet1::constant).collect();
-                    jet_nodes.push(Jet1::variable(root));
-                    let imp_jet = helper_implied_quote_scalar(
-                        &h.cds,
-                        quote_is_upfront,
-                        Jet1::constant(run_spread_t),
-                        opt_upf_t.map(Jet1::constant),
-                        Jet1::constant(h.recovery_rate),
-                        h.settles_accrual,
-                        h.pays_at_default_time,
-                        h.engine,
-                        evaluation_date,
-                        settlement_date,
-                        reference_date,
-                        &day_counter,
-                        target,
-                        times_slice,
-                        &jet_nodes,
-                        &discount_knots,
-                        |d| {
-                            Ok(Jet1::constant(eval_discount_at(
-                                discount,
-                                discount_clock,
-                                d,
-                            )?))
-                        },
-                        |t| {
-                            let df = discount.discount_factor(t);
-                            (df.all_lanes_finite() && df.val() > 0.0)
-                                .then_some(Jet1::constant(df))
-                                .ok_or(CreditError::InvalidInput)
-                        },
-                    )?;
-                    let r_eval = imp_jet.v - target_q_t;
-                    let f_x = imp_jet.dv;
-                    try_ift_lift_1d(root, |_| r_eval, f_x, fxx)
-                        .map_err(|e| CreditError::Solver(e.to_string()))?
-                } else {
-                    try_ift_lift_1d(
-                        root,
-                        |cand_t| {
-                            let mut trial_t = Vec::with_capacity(k + 1);
-                            trial_t.extend_from_slice(prior_lifted);
-                            trial_t.push(cand_t);
-                            helper_implied_quote_scalar(
-                                &h.cds,
-                                quote_is_upfront,
-                                run_spread_t,
-                                opt_upf_t,
-                                h.recovery_rate,
-                                h.settles_accrual,
-                                h.pays_at_default_time,
-                                h.engine,
-                                evaluation_date,
-                                settlement_date,
-                                reference_date,
-                                &day_counter,
-                                target,
-                                times_slice,
-                                &trial_t,
-                                &discount_knots,
-                                |d| eval_discount_at(discount, discount_clock, d),
-                                |t| {
-                                    let df = discount.discount_factor(t);
-                                    (df.all_lanes_finite() && df.val() > 0.0)
-                                        .then_some(df)
-                                        .ok_or(CreditError::InvalidInput)
-                                },
-                            )
-                            .map(|imp| imp - target_q_t)
-                            .unwrap_or_else(|_| T::from_f64(f64::NAN))
-                        },
-                        T::from_f64(fx0),
-                        fxx,
-                    )
-                    .map_err(|e| CreditError::Solver(e.to_string()))?
+                    times: &pillar_times[..=k],
                 };
-
-                primal_nodes.push(theta_lifted.val());
-                lifted_nodes.push(theta_lifted);
+                pillar.fit(&mut primal_nodes, &mut lifted_nodes)?;
             }
-
             Self::try_new(
                 reference_date,
                 day_counter,
@@ -2013,8 +1408,6 @@ impl PiecewiseDefaultCurve<f64> {
             discount_clock,
         )?;
         let n = helpers.len();
-        let settlement_date = discount.reference_date();
-        let discount_knots = discount.integration_knots().to_vec();
         let mut dual_nodes: Vec<Dual<1>> =
             curve.nodes.iter().copied().map(Dual::from_value).collect();
         let mut jacobian = DMatrix::<f64>::zeros(n, n);
@@ -2023,38 +1416,17 @@ impl PiecewiseDefaultCurve<f64> {
         for j in 0..n {
             dual_nodes[j].d[0] = 1.0;
             for (i, h) in helpers.iter().enumerate().skip(j) {
-                let (quote_is_upfront, run_s, opt_u) = match h.quote {
-                    DatedCdsHelperQuote::ParSpread(_) => (false, 0.01, None),
-                    DatedCdsHelperQuote::Upfront { running_spread, .. } => {
-                        (true, running_spread, Some(0.01))
-                    }
-                };
-                let imp = helper_implied_quote_scalar(
-                    &h.cds,
-                    quote_is_upfront,
-                    Dual::from_value(run_s),
-                    opt_u.map(Dual::from_value),
-                    Dual::from_value(h.recovery_rate),
-                    h.settles_accrual,
-                    h.pays_at_default_time,
-                    h.engine,
-                    evaluation_date,
-                    settlement_date,
+                let pillar = CalibrationPillar {
+                    helper: h,
+                    discount,
+                    discount_clock,
                     reference_date,
-                    &day_counter,
+                    evaluation_date,
+                    credit_clock: &day_counter,
                     target,
-                    &curve.pillar_times[..=i],
-                    &dual_nodes[..=i],
-                    &discount_knots,
-                    |d| {
-                        Ok(Dual::from_value(eval_discount_at(
-                            discount,
-                            discount_clock,
-                            d,
-                        )?))
-                    },
-                    |t| Ok(Dual::from_value(discount.discount_factor(t))),
-                )?;
+                    times: &curve.pillar_times[..=i],
+                };
+                let imp = pillar.implied_quote(&dual_nodes[..=i], Dual::from_value)?;
                 if i == j {
                     implied_quotes[i] = imp.val;
                 }
@@ -2100,12 +1472,12 @@ fn solve_pillar_primal(
     prior_nodes: &[f64],
     mut residual: impl FnMut(f64) -> Result<f64, CreditError>,
 ) -> Result<f64, CreditError> {
-    match target {
+    let (lo, hi, offset) = match target {
         DefaultCurveTarget::LogLinearSurvival => {
             let s_max = if k == 0 { 1.0 } else { prior_nodes[k - 1] };
             // At S_k = s_max (zero incremental hazard), implied quote is minimal.
             let f_hi = residual(s_max)?;
-            if f_hi.abs() <= 1e-15 {
+            if f_hi == 0. {
                 return Ok(s_max);
             }
             if f_hi > 0.0 {
@@ -2137,12 +1509,11 @@ fn solve_pillar_primal(
                     ));
                 }
             }
-            brent_solve(|s| residual(s).unwrap_or(f64::NAN), lo, hi, 1e-15, 300)
-                .map_err(|e| CreditError::Solver(e.to_string()))
+            (lo, hi, 0.)
         }
         DefaultCurveTarget::BackwardFlatHazard | DefaultCurveTarget::LinearHazard => {
             let f0 = residual(0.0)?;
-            if f0.abs() <= 1e-15 {
+            if f0 == 0. {
                 return Ok(0.0);
             }
             if f0 > 0.0 {
@@ -2167,40 +1538,38 @@ fn solve_pillar_primal(
                     return Err(CreditError::Solver("hazard rate root not bracketed".into()));
                 }
             }
-            brent_solve(|h| residual(h).unwrap_or(f64::NAN), lo, hi, 1e-15, 300)
-                .map_err(|e| CreditError::Solver(e.to_string()))
+            (lo, hi, 0.)
         }
         DefaultCurveTarget::BackwardFlatDefaultDensity
         | DefaultCurveTarget::LinearDefaultDensity => {
-            // Compute cumulative default probability up to t_{k-1}.
-            let mut cum_prev = 0.0;
-            for i in 0..k {
-                let p0 = if i == 0 {
-                    prior_nodes[0]
+            // The rounded quotient can itself be the last valid density,
+            // for instance 1/3 on a three-year pillar.
+            let w = ScaledJetCoeff::from_f64;
+            let prior = DensityGrid {
+                times: &times_slice[..k],
+                densities: prior_nodes,
+                interpolation: if target == DefaultCurveTarget::BackwardFlatDefaultDensity {
+                    DefaultDensityInterpolation::BackwardFlat
                 } else {
-                    prior_nodes[i - 1]
-                };
-                let p1 = prior_nodes[i];
-                let dt_i = times_slice[i] - if i == 0 { 0.0 } else { times_slice[i - 1] };
-                cum_prev += if target == DefaultCurveTarget::BackwardFlatDefaultDensity {
-                    p1 * dt_i
-                } else {
-                    0.5 * (p0 + p1) * dt_i
-                };
-            }
-            let rem = 1.0 - cum_prev;
-            let p_sup = if target == DefaultCurveTarget::BackwardFlatDefaultDensity || k == 0 {
-                rem / dt_k
-            } else {
-                (2.0 * rem) / dt_k - prior_nodes[k - 1]
+                    DefaultDensityInterpolation::Linear
+                },
             };
+            let left = prior.times.last().copied().unwrap_or(0.);
+            let rem = w(1.) - prior.integral(0., left).value;
+            let dt = w(times_slice[k]) - w(left);
+            let limit = if target == DefaultCurveTarget::BackwardFlatDefaultDensity || k == 0 {
+                rem / dt
+            } else {
+                (rem * 2.) / dt - w(prior_nodes[k - 1])
+            };
+            let p_sup = limit.to_f64();
             if !p_sup.is_finite() || p_sup <= 0.0 {
                 return Err(CreditError::Solver(
                     "default density exhausted survival probability before pillar".into(),
                 ));
             }
             let f0 = residual(0.0)?;
-            if f0.abs() <= 1e-15 {
+            if f0 == 0. {
                 return Ok(0.0);
             }
             if f0 > 0.0 {
@@ -2208,182 +1577,70 @@ fn solve_pillar_primal(
                     "CDS quote below nonnegative default-density branch".into(),
                 ));
             }
-            let max_safe = p_sup * (1.0 - 1e-12);
-            let mut lo = 0.0;
-            let mut hi = (if k == 0 {
-                0.02
+            // Stay strictly inside the survivable interval without excluding
+            // representable positive tails by a fixed safety margin.
+            let mut ceiling = if (limit - w(p_sup)).hi > 0. {
+                p_sup.next_up()
             } else {
-                prior_nodes[k - 1].max(0.02)
-            })
-            .min(0.5 * max_safe);
-            let mut bracketed = false;
-            for _ in 0..64 {
-                if let Ok(fh) = residual(hi)
-                    && fh >= 0.0
-                {
-                    bracketed = true;
-                    break;
+                p_sup
+            };
+            let mut lo = 0.0;
+            let mut hi = prior_nodes
+                .last()
+                .copied()
+                .unwrap_or(0.)
+                .max(0.02)
+                .min(0.5 * ceiling);
+            loop {
+                if hi <= lo || hi >= ceiling {
+                    return Err(CreditError::Solver(
+                        "default density root not bracketed before survival exhaustion".into(),
+                    ));
                 }
-                lo = hi;
-                let next = (2.0 * hi).min(0.5 * (hi + max_safe));
-                if next <= hi + 1e-15 * max_safe {
-                    break;
+                match residual(hi) {
+                    Ok(value) if value >= 0. => break,
+                    Ok(_) => lo = hi,
+                    Err(CreditError::InvalidInput | CreditError::ZeroRiskyAnnuity) if lo > 0. => {
+                        ceiling = hi
+                    }
+                    Err(err) => return Err(err),
                 }
-                hi = next;
+                hi = (2. * lo).min(lo.midpoint(ceiling));
             }
-            if !bracketed
-                && let Ok(fh) = residual(max_safe)
-                && fh >= 0.0
-            {
-                hi = max_safe;
-                bracketed = true;
-            }
-            if !bracketed {
-                return Err(CreditError::Solver(
-                    "default density root not bracketed before survival exhaustion".into(),
-                ));
-            }
-            brent_solve(|p| residual(p).unwrap_or(f64::NAN), lo, hi, 1e-15, 300)
-                .map_err(|e| CreditError::Solver(e.to_string()))
+            // Near exhaustion, one ULP of density can represent a large
+            // fraction of the remaining survival. Resolve the local offset.
+            (0., hi - lo, lo)
         }
-    }
+    };
+    brent_solve(
+        |x| residual(offset + x).unwrap_or(f64::NAN),
+        lo,
+        hi,
+        0.,
+        300,
+    )
+    .map(|x| offset + x)
+    .map_err(|e| CreditError::Solver(e.to_string()))
 }
 
 impl<T: Real> DefaultProbabilityTermStructure<T> for PiecewiseDefaultCurve<T> {
     fn reference_date(&self) -> Date {
         self.reference_date
     }
-
     fn survival_probability(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        if t <= 0.0 {
-            return T::one();
-        }
-        eval_survival_from_nodes(self.target, &self.pillar_times, &self.nodes, t)
-            .unwrap_or_else(|_| T::from_f64(f64::NAN))
+        self.node_view().survival_probability(t)
     }
-
     fn hazard_rate(&self, t: f64) -> T {
-        if t.is_nan() || t < 0.0 {
-            return T::from_f64(f64::NAN);
-        }
-        let n = self.nodes.len();
-        match self.target {
-            DefaultCurveTarget::BackwardFlatHazard => {
-                let idx = self.pillar_times.partition_point(|&tau| tau < t).min(n - 1);
-                self.nodes[idx]
-            }
-            DefaultCurveTarget::LinearHazard => {
-                if t == 0.0 || t <= self.pillar_times[0] {
-                    return self.nodes[0];
-                }
-                if t >= self.pillar_times[n - 1] {
-                    return self.nodes[n - 1];
-                }
-                let idx = self
-                    .pillar_times
-                    .partition_point(|&tau| tau < t)
-                    .clamp(1, n - 1);
-                let t0 = self.pillar_times[idx - 1];
-                let t1 = self.pillar_times[idx];
-                let w = (t - t0) / (t1 - t0);
-                self.nodes[idx - 1] + (self.nodes[idx] - self.nodes[idx - 1]) * w
-            }
-            DefaultCurveTarget::LogLinearSurvival => {
-                let idx = self.pillar_times.partition_point(|&tau| tau < t).min(n - 1);
-                let s_prev = if idx == 0 {
-                    T::one()
-                } else {
-                    self.nodes[idx - 1]
-                };
-                let s_cur = self.nodes[idx];
-                let dt = self.pillar_times[idx]
-                    - if idx == 0 {
-                        0.0
-                    } else {
-                        self.pillar_times[idx - 1]
-                    };
-                let log_ratio = if (s_cur.val() - s_prev.val()).abs() <= 0.5 * s_prev.val() {
-                    ((s_cur - s_prev) / s_prev).ln_1p()
-                } else {
-                    s_cur.ln() - s_prev.ln()
-                };
-                -log_ratio / dt
-            }
-            DefaultCurveTarget::BackwardFlatDefaultDensity
-            | DefaultCurveTarget::LinearDefaultDensity => {
-                let s = self.survival_probability(t);
-                if !s.all_lanes_finite() || s.val() <= 0.0 {
-                    return T::from_f64(f64::NAN);
-                }
-                self.default_density(t) / s
-            }
-        }
+        self.node_view().hazard_rate(t)
     }
-
     fn default_density(&self, t: f64) -> T {
-        if t.is_nan() || t < 0.0 {
-            return T::from_f64(f64::NAN);
-        }
-        let n = self.nodes.len();
-        match self.target {
-            DefaultCurveTarget::BackwardFlatDefaultDensity => {
-                if t == 0.0 {
-                    return self.nodes[0];
-                }
-                let idx = self.pillar_times.partition_point(|&tau| tau < t).min(n - 1);
-                self.nodes[idx]
-            }
-            DefaultCurveTarget::LinearDefaultDensity => {
-                if t <= self.pillar_times[0] {
-                    return self.nodes[0];
-                }
-                if t >= self.pillar_times[n - 1] {
-                    return self.nodes[n - 1];
-                }
-                let idx = self
-                    .pillar_times
-                    .partition_point(|&tau| tau < t)
-                    .clamp(1, n - 1);
-                let t0 = self.pillar_times[idx - 1];
-                let t1 = self.pillar_times[idx];
-                let w = (t - t0) / (t1 - t0);
-                self.nodes[idx - 1] + (self.nodes[idx] - self.nodes[idx - 1]) * w
-            }
-            _ => self.survival_probability(t) * self.hazard_rate(t),
-        }
+        self.node_view().default_density(t)
     }
-
     fn default_probability(&self, t1: f64, t2: f64) -> T {
-        if t1.is_nan() || t2.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        let lo = t1.min(t2).max(0.0);
-        let hi = t1.max(t2).max(0.0);
-        if lo == hi {
-            return T::zero();
-        }
-        let s_lo = self.survival_probability(lo);
-        let s_hi = self.survival_probability(hi);
-        let diff = s_lo - s_hi;
-        if t1 > t2 { -diff } else { diff }
+        self.node_view().default_probability(t1, t2)
     }
-
     fn conditional_default_probability(&self, lo: f64, hi: f64) -> T {
-        if lo < 0.0 || hi < lo || lo.is_nan() || hi.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        if hi == lo {
-            return T::zero();
-        }
-        let s_lo = self.survival_probability(lo);
-        let s_hi = self.survival_probability(hi);
-        if !s_lo.all_lanes_finite() || !s_hi.all_lanes_finite() || s_lo.val() <= 0.0 {
-            return T::from_f64(f64::NAN);
-        }
-        (s_lo - s_hi) / s_lo
+        self.node_view().conditional_default_probability(lo, hi)
     }
 }
 
@@ -2429,21 +1686,16 @@ pub fn dated_discount_curve_from_dates<T: Real>(
 ) -> Result<DiscountCurve<T>, CreditError> {
     if dates.len() < 2
         || dates.len() != dfs.len()
+        || !dfs[0].all_lanes_finite()
         || (dfs[0].val() - 1.0).abs() > 1e-14
         || dates.windows(2).any(|w| w[1] <= w[0])
     {
         return Err(CreditError::InvalidInput);
     }
     let origin = dates[0];
-    let mut times = Vec::with_capacity(dates.len() - 1);
-    let mut discounts = Vec::with_capacity(dates.len() - 1);
-    for (&d, &df) in dates[1..].iter().zip(&dfs[1..]) {
-        let yf = day_counter.year_fraction(origin, d, None, None);
-        if !yf.is_finite() || yf <= 0.0 || !df.all_lanes_finite() || df.val() <= 0.0 {
-            return Err(CreditError::InvalidInput);
-        }
-        times.push(yf);
-        discounts.push(df);
-    }
-    Ok(DiscountCurve::new(origin, times, discounts))
+    let times = dates[1..]
+        .iter()
+        .map(|&d| day_counter.year_fraction(origin, d, None, None))
+        .collect();
+    DiscountCurve::try_new(origin, times, dfs[1..].to_vec()).map_err(|_| CreditError::InvalidInput)
 }

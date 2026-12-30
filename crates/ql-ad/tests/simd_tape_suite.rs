@@ -59,6 +59,116 @@ where
 }
 
 #[test]
+fn proportional_quotient_retains_independent_cash_risk() {
+    let values = [0.1, -0.95, 1e-8, 1e-10, 1e-15, 1e-20, -1e-110, 1e-200];
+    for scale in [0.5, 2., -4.] {
+        let _guard = SimdTapeScope::guard();
+        let x = SimdTapeScope::input_lanes(F64x8::from_array(values));
+        let out = (x * scale) / x;
+        let dx = SimdTapeScope::gradient_from(out).gradient(x);
+        assert_eq!(dx.to_array(), [0.; 8]);
+    }
+    for x0 in values {
+        let guard = TapeScope::guard_with_hessian();
+        let (x, k) = TapeScope::with_active(|t| (t.input(x0), t.input(2.)));
+        let y = x * k / x;
+        let tape = guard.stop().unwrap();
+        let (value, g, h) = tape.value_grad_and_hessian(&y, &[x, k]);
+        assert_eq!(value, 2.);
+        assert_eq!(g[0], 0., "{x0:e}");
+        assert!((g[1] - 1.).abs() < 5e-16);
+        assert_eq!(h, [[0.; 2]; 2], "{x0:e}");
+    }
+}
+
+#[test]
+fn taped_ratio_cancels_mixed_derivatives_of_shared_inputs() {
+    for level in [0.95, 1e-8, -1e-15, 1e-20, 1e-100] {
+        let guard = TapeScope::guard_with_hessian();
+        let (x, y, z) = TapeScope::with_active(|t| (t.input(level), t.input(level), t.input(0.)));
+        let fraction = x / (x + y);
+        let product = z * y / y;
+        let affine = (x + z) / (x - z);
+        let tape = guard.stop().unwrap();
+        let (_, _, h) = tape.value_grad_and_hessian(&fraction, &[x, y]);
+        assert_eq!(h[0][1], 0., "{level:e} share");
+        assert!((h[0][0] * level * level + 0.25).abs() < 5e-16);
+        let (_, _, h) = tape.value_grad_and_hessian(&product, &[z, y]);
+        assert_eq!(h, [[0.; 2]; 2], "{level:e} product");
+        let (_, g, h) = tape.value_grad_and_hessian(&affine, &[x, z]);
+        assert_eq!(g[0], 0., "{level:e} affine");
+        assert_eq!(h[0][0], 0., "{level:e} affine");
+        assert!((h[0][1] * level * level + 2.).abs() < 2e-15);
+    }
+}
+
+#[test]
+fn taped_quotient_of_nearby_marks_keeps_the_spread() {
+    for a in [0.1_f64, 1e-8, -1e-20, 1e-110] {
+        let gap = a.next_up() - a;
+        let guard = TapeScope::guard_with_hessian();
+        let x = TapeScope::with_active(|t| t.input(a));
+        let y = (x + gap) / x;
+        let tape = guard.stop().unwrap();
+        let (_, g, h) = tape.value_grad_and_hessian(&y, &[x]);
+        let d = -(gap / a) / a;
+        assert!((g[0] / d - 1.).abs() < 1e-15, "{a:e}: {g:?} vs {d:e}");
+        assert!((h[0][0] / (-2. * d / a) - 1.).abs() < 1e-15);
+    }
+}
+
+#[test]
+fn opposing_lane_weights_cancel_before_touching_shared_adjoint() {
+    let _scope = SimdTapeScope::guard();
+    let x =
+        SimdTapeScope::input_lanes(F64x8::from_array([0., -1., 1., 0.5, 1.3, 1e-18, 1e308, 2.]));
+    let other = x;
+    for out in [
+        x + (x - other) * 1e17,
+        x + x.smooth_heaviside_c2(other, 1e-17),
+    ] {
+        assert_eq!(
+            SimdTapeScope::gradient_from(out).gradient(x).to_array(),
+            [1.; 8]
+        );
+    }
+
+    let mut tape = ArenaTape::<F64x8>::new();
+    let x = tape.input_splat(1.);
+    let left = F64x8::from_array([1e17, 2., -1e17, 3., -7., 4., 1., -1e17]);
+    let right = F64x8::from_array([-1e17, 3., 1e17, -5., 7., 0., 1., 1e17]);
+    let one = F64x8::splat(1.);
+    let z = tape.record_binary(x.0, x.0, F64x8::splat(0.), left, right);
+    let out = tape.record_binary(x.0, z, one, one, one);
+    assert_eq!(tape.gradient_from(out).gradient(x), one + (left + right));
+}
+
+#[test]
+fn division_by_the_same_variable_masks_only_finite_nonzero_lanes() {
+    let _g = SimdTapeScope::guard();
+    let x = SimdTapeScope::input_lanes(F64x8::from_array([
+        0.1,
+        -0.95,
+        1e-40,
+        f64::from_bits(1),
+        f64::MAX,
+        0.,
+        f64::INFINITY,
+        f64::NAN,
+    ]));
+    let y = x;
+    let q = x / y;
+    let d = SimdTapeScope::gradient_from(q).gradient(x);
+    for i in 0..5 {
+        assert_eq!(q.val[i], 1.);
+        assert_eq!(d[i], 0.);
+    }
+    for i in 5..8 {
+        assert!(q.val[i].is_nan() && d[i].is_nan());
+    }
+}
+
+#[test]
 fn division_preserves_representable_partials_when_denominator_square_is_extreme() {
     let _guard = SimdTapeScope::guard();
     let scales = F64x8::from_array([1e-200, -1e-200, 1e-160, 1e200, -1e200, 2.0, -4.0, 0.5]);
@@ -152,6 +262,72 @@ fn arithmetic_powi_abs_min_max_bit_exact_lane_parity() {
         pure_adj.gradient(z).to_array(),
         pure_ref_grads[2],
     );
+}
+
+#[test]
+fn simd_mul_add_matches_fused_primal_and_all_three_partials() {
+    let xs = [-1. / 3., f64::MAX, -f64::MAX, 1., -2., 3., 0., 0.125];
+    let ys = [3., 2., 2., 0., -0.5, 1., -1., 8.];
+    let zs = [1., -f64::MAX, f64::MAX, 3., 0., -1., 5., -1.];
+    let expected = std::array::from_fn(|i| xs[i].mul_add(ys[i], zs[i]));
+    let [a, b, c] = [xs, ys, zs].map(TapeVar8::from_array);
+    assert_lane_bit_exact("constant fma", a.mul_add(b, c).to_array(), expected);
+    let _guard = SimdTapeScope::guard();
+    let [x, y, z] = [xs, ys, zs].map(|v| SimdTapeScope::input_lanes(F64x8::from_array(v)));
+    let result = x.mul_add(y, z);
+    let adjoints = SimdTapeScope::gradient_from(result);
+    assert_lane_bit_exact("active fma", result.to_array(), expected);
+    assert_eq!(adjoints.gradient(x).to_array(), ys);
+    assert_eq!(adjoints.gradient(y).to_array(), xs);
+    assert_eq!(adjoints.gradient(z).to_array(), [1.; 8]);
+}
+
+#[test]
+fn integer_power_keeps_representable_reciprocals_and_partials() {
+    let _guard = SimdTapeScope::guard();
+    let x = SimdTapeScope::input_lanes(F64x8::from_array([2., -2., 1., -1., 2., -2., 1., -1.]));
+    for n in [-1024, -1025] {
+        let y = x.powi(n);
+        let dy = SimdTapeScope::gradient_from(y).gradient(x).to_array();
+        for (i, v) in x.to_array().into_iter().enumerate() {
+            let expected = v.powf(n.into());
+            assert_eq!(y.to_array()[i], expected);
+            assert_eq!(dy[i], f64::from(n) * expected / v);
+        }
+    }
+    // The local power alone rounds to zero before multiplication by n.
+    for (v, n, expected) in [
+        (0.5, 1076, f64::from_bits(538)),
+        (-0.5, 1076, -f64::from_bits(538)),
+        (2.0_f64.powi(77), -13, -f64::from_bits(1)),
+        (-2.0_f64.powi(-538), 3, f64::from_bits(1)),
+    ] {
+        let x = SimdTapeScope::input_splat(v);
+        let p = SimdTapeScope::input_splat(f64::from(n));
+        for y in [x.powi(n), x.powf(f64::from(n)), x.pow(p)] {
+            let dy = SimdTapeScope::gradient_from(y).gradient(x);
+            assert_eq!(dy, F64x8::splat(expected));
+        }
+    }
+}
+
+#[test]
+fn power_tails_preserve_exponent_risk_and_nonreal_lanes() {
+    let _guard = SimdTapeScope::guard();
+    let t = 2_f64.powi(-538);
+    let x = SimdTapeScope::input_lanes(F64x8::from_array([t, -t, -0.5, -2., 2., 1., 0., -0.]));
+    let p = SimdTapeScope::input_lanes(F64x8::from_array([2., 3., 1076., 0.5, 2., 4., 2., 3.]));
+    let y = x.pow(p);
+    let a = SimdTapeScope::gradient_from(y);
+    let dx = a.gradient(x).to_array();
+    let dp = a.gradient(p).to_array();
+    assert_eq!(dp[0], (t.ln() * t) * t);
+    assert_eq!(dx[1], f64::from_bits(1));
+    assert_eq!(dx[2], -f64::from_bits(538));
+    assert!(dp[1..4].iter().all(|v| v.is_nan()));
+    assert!(y.to_array()[3].is_nan() && dx[3].is_nan());
+    assert_eq!(&dx[4..], &[4., 4., 0., 0.]);
+    assert_eq!(&dp[4..], &[4. * 2_f64.ln(), 0., 0., 0.]);
 }
 
 #[test]
@@ -526,6 +702,72 @@ fn prefix_checkpointing_constant_memory_across_10000_batches_matches_scalar_aad(
             "{name} mismatch over 80k paths: simd={sg:.15e} scalar={refg:.15e} diff={diff:.3e}"
         );
     }
+}
+
+#[test]
+fn generic_simd_checkpoint_sweeps_mask_inactive_lanes() {
+    let mut tape = ArenaTape::<F64x8>::new();
+    let one = F64x8::splat(1.);
+    let x = tape.input_splat(1.);
+    let p = tape.record_unary(
+        x.raw(),
+        one,
+        F64x8::from_array([f64::INFINITY, 3., 0., 4., 5., 1., 0., 6.]),
+    );
+    tape.set_mark();
+    let q = tape.record_unary(
+        p,
+        one,
+        F64x8::from_array([0., 2., f64::INFINITY, 0., 0., 1., f64::NAN, 1.]),
+    );
+    let out = tape.record_binary(x.raw(), q, one, one, one);
+    let expected = tape.gradient_from(out).gradient(x);
+    assert_eq!(expected.to_array(), [1., 7., 1., 1., 1., 2., 1., 7.]);
+    let mut split = vec![F64x8::splat(0.); tape.len()];
+    split[out.idx as usize] = one;
+    tape.propagate_to_mark(&mut split);
+    tape.propagate_mark_to_start(&mut split);
+    assert_eq!(split[x.idx as usize], expected);
+}
+
+#[test]
+fn rejected_simd_output_leaves_the_accumulator_reusable() {
+    let mut first = ArenaTape::<F64x8>::new();
+    let x = first.input_splat(1.);
+    first.set_mark();
+    let stale = first.input_splat(0.);
+    first.rewind_to_mark();
+
+    let mut second = ArenaTape::<F64x8>::new();
+    let y = second.input_splat(3.);
+    second.set_mark();
+    let mut acc = SimdAdjointAccumulator::new();
+    let seed = F64x8::splat(1.);
+    for invalid in [stale, y] {
+        assert!(
+            acc.try_propagate_to_mark_with_seed(&first, invalid, seed)
+                .is_err()
+        );
+        assert_eq!(acc, SimdAdjointAccumulator::new());
+    }
+    first.mark = first.len() + 1;
+    assert!(
+        acc.try_propagate_to_mark_with_seed(&first, x, seed)
+            .is_err()
+    );
+    assert_eq!(acc, SimdAdjointAccumulator::new());
+    acc.try_propagate_to_mark_with_seed(&second, y, seed)
+        .unwrap();
+    assert_eq!(acc.gradient(y), seed);
+
+    let _scope = SimdTapeScope::guard();
+    let z = SimdTapeScope::input_splat(1.);
+    SimdTapeScope::set_mark();
+    SimdTapeScope::propagate_to_mark(z);
+    SimdTapeScope::with_active(|tape| tape.mark = tape.len() + 1);
+    assert!(SimdTapeScope::try_propagate_to_mark_with_seed(z, seed).is_err());
+    SimdTapeScope::with_active(|tape| tape.mark = tape.len());
+    assert_eq!(SimdTapeScope::adjoint_lanes(z.idx), seed);
 }
 
 #[test]
@@ -1018,6 +1260,43 @@ fn simd_min_max_match_ieee754_nan_symmetry_without_bleed() {
     assert_eq!((mx_da[2], mx_db[2]), (1.0, 0.0));
     assert_eq!((mn_da[3], mn_db[3]), (0.0, 1.0));
     assert_eq!((mx_da[3], mx_db[3]), (0.0, 1.0));
+}
+
+#[test]
+fn simd_c2_step_preserves_small_tails_and_opposite_threshold_risk() {
+    let _guard = SimdTapeScope::guard();
+    for width in [0.1_f64, 1., 1e-310] {
+        let d = width * (1. - 2f64.powi(-30));
+        let xs = [
+            -width,
+            -width.next_down(),
+            -d,
+            0.,
+            d,
+            width.next_down(),
+            width,
+            width * 2.,
+        ];
+        let x = SimdTapeScope::input_lanes(F64x8::from_array(xs));
+        let b = SimdTapeScope::input_splat(0.);
+        let y = x.smooth_heaviside_c2(b, width);
+        let g = SimdTapeScope::gradient_from(y);
+        for (i, a) in xs.into_iter().enumerate() {
+            let t = ((width - a.abs()) / width * 0.5).max(0.);
+            let p = t.powi(3) * (10. - 15. * t + 6. * t * t);
+            let slope = 15. * t.powi(2) * (1. - t).powi(2) / width;
+            for (got, want) in [
+                (y.to_array()[i], if a < 0. { p } else { 1. - p }),
+                (g.gradient(x).to_array()[i], slope),
+                (g.gradient(b).to_array()[i], -slope),
+            ] {
+                assert!(
+                    got == want || (got / want - 1.).abs() < 5e-14,
+                    "lane {i}, width={width:e}, {got:e} != {want:e}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

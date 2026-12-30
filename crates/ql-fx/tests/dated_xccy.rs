@@ -636,3 +636,71 @@ fn short_stub_uses_schedule_roll_and_spread_only_coupons_need_no_rate_history() 
         (-1e6, None, None)
     );
 }
+
+#[test]
+fn dated_par_legs_resolve_sub_ulp_coupons_and_curve_spreads() {
+    let t = d(2024, 5, 15);
+    let dates = SwapValuationDates {
+        include_settlement_payments: true,
+        ..SwapValuationDates::at(t)
+    };
+    for reset in [None, Some(XccyLeg::Base), Some(XccyLeg::Quote)] {
+        let deal = deal(true, reset, XccyLeg::Base, 0, 0);
+        let h = deal.prints(None, None);
+        for [bf, bd] in [
+            [1e-20, 0.],
+            [0., 1e-20],
+            [1e-20, 1e-20],
+            [1e-14, 0.],
+            [0., 1e-14],
+        ] {
+            let v = deal
+                .val(
+                    t,
+                    t,
+                    dates,
+                    &h,
+                    TodayFixing::Forecast,
+                    [bf, 0., bd, 0., 1.12],
+                    [0., 0.],
+                )
+                .unwrap();
+            // Unit year, aligned clocks. The quadratic remainder is below 1e-27.
+            let e = bf - bd;
+            close(v.npv / 1.12e6, e, 1e-27);
+            close(v.fair_base_spread.unwrap(), -e, 1e-27);
+            close(v.fair_quote_spread.unwrap(), e, 1e-27);
+        }
+    }
+}
+
+#[test]
+fn fair_base_spread_survives_extreme_spot_scales() {
+    let t = d(2024, 5, 15);
+    let dates = SwapValuationDates {
+        include_settlement_payments: true,
+        ..SwapValuationDates::at(t)
+    };
+    let deal = deal(true, None, XccyLeg::Base, 0, 0);
+    let h = deal.prints(None, None);
+    let fair = |rate, spot| {
+        deal.val(
+            t,
+            t,
+            dates,
+            &h,
+            TodayFixing::Forecast,
+            [rate, 0., 0., 0., spot],
+            [0., 0.],
+        )
+        .unwrap()
+        .fair_base_spread
+        .unwrap()
+    };
+    for rate in [1e-5, 1e-10] {
+        let expected = fair(rate, 1.);
+        for spot in [1e-320, 1e305] {
+            close(fair(rate, spot), expected, rate * 1e-13);
+        }
+    }
+}

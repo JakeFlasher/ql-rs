@@ -29,6 +29,15 @@ fn ix() -> Arc<RateIndex> {
     Arc::new(RateIndex::euribor(Period::Months(3)).unwrap())
 }
 fn swap(index: Arc<RateIndex>, start: Date, payer: bool, dc: Dc) -> DatedIborSwap {
+    swap_with_notional(index, start, payer, dc, 1e6)
+}
+fn swap_with_notional(
+    index: Arc<RateIndex>,
+    start: Date,
+    payer: bool,
+    dc: Dc,
+    notional: f64,
+) -> DatedIborSwap {
     let cal = Arc::new(BitsetCalendar::target());
     let end = d(2027, 9, 2);
     let leg = |n| {
@@ -52,7 +61,7 @@ fn swap(index: Arc<RateIndex>, start: Date, payer: bool, dc: Dc) -> DatedIborSwa
             } else {
                 SwapType::Receiver
             },
-            notional: 1e6,
+            notional,
             index,
             fixed_tenor: Period::Months(6),
             float_tenor: Period::Months(3),
@@ -374,4 +383,396 @@ fn negative_rate_short_underlier_keeps_the_one_month_smile_floor() {
         ),
         Err(DatedSwaptionError::InvalidDates)
     ));
+}
+
+#[test]
+fn a_volatility_reference_on_exercise_has_no_remaining_time_even_if_the_clock_includes_today() {
+    let i = ix();
+    let h = IndexFixings::empty(&i);
+    let f = FlatForwardCurve::new(now(), 0.05);
+    let m = IndexMarket {
+        as_of: now(),
+        policy: Default::default(),
+        history: &h,
+        forward: &f,
+        curve_clock: &Dc::Act365Fixed,
+    };
+    let o = DatedEuropeanSwaption::new(
+        swap(i, d(2024, 10, 17), true, Dc::Act360),
+        exercise(),
+        0.04,
+        0.,
+        Settle::Physical,
+    )
+    .unwrap();
+    let v = o
+        .price(
+            &m,
+            &f,
+            &Dc::Act365Fixed,
+            exercise(),
+            &Dc::Act360IncludeLast,
+            false,
+            |_| panic!("expired smile"),
+        )
+        .unwrap();
+    let details = v.details.unwrap();
+    assert_eq!(details.expiry_time, 0.);
+    assert_eq!(details.implied_volatility, None);
+    near(
+        v.npv,
+        (details.forward - details.strike) * details.annuity,
+        1e-10,
+    );
+}
+
+#[test]
+fn the_dated_swaption_scales_a_rare_tail_and_its_risks_in_cash_units() {
+    let i = ix();
+    let h = IndexFixings::empty(&i);
+    let f = FlatForwardCurve::new(now(), 0.);
+    let m = IndexMarket {
+        as_of: now(),
+        policy: Default::default(),
+        history: &h,
+        forward: &f,
+        curve_clock: &Dc::Act365Fixed,
+    };
+    for payer in [true, false] {
+        let k = if payer { 38.6 } else { -38.6 };
+        let o = DatedEuropeanSwaption::new(
+            swap(i.clone(), d(2024, 10, 17), payer, Dc::Act360),
+            exercise(),
+            k,
+            0.,
+            Settle::Physical,
+        )
+        .unwrap();
+        let v = o
+            .price(
+                &m,
+                &f,
+                &Dc::Act365Fixed,
+                exercise().add_days(-365),
+                &Dc::Act365Fixed,
+                false,
+                |_| {
+                    Ok(SwaptionVolQuote {
+                        model: OptionletModel::Normal,
+                        volatility: 1.,
+                    })
+                },
+            )
+            .unwrap();
+        let info = v.details.unwrap();
+        let reference = ql_vol::bachelier_greeks(0., k, 1., 1., info.annuity, payer);
+        assert!(reference.0 > 0.);
+        near(v.npv / reference.0, 1., 1e-8);
+        near(info.delta.unwrap() / reference.1, 1., 1e-8);
+        near(info.vega / reference.3, 1., 1e-8);
+    }
+}
+
+#[test]
+fn sabr_cube_nodes_reproduce_valid_smile_parameters_without_optimizer_bounds() {
+    use ql_rates::{SwaptionSabrCube, SwaptionSabrNode};
+    let c = Dual::<1>::from_value;
+    let node = SwaptionSabrNode {
+        expiry: 1.,
+        swap_tenor: 3.,
+        forward: c(0.03),
+        alpha: Dual::variable(1e-10, 0),
+        beta: 0.,
+        rho: c(0.9998),
+        nu: c(0.),
+    };
+    let cube = SwaptionSabrCube {
+        expiries: vec![1.],
+        swap_tenors: vec![3.],
+        beta: 0.,
+        nodes: vec![vec![node]],
+        use_normal_vol: true,
+    };
+    let params = cube.interpolate_params(1., 3.);
+    assert_eq!(
+        [params.0, params.1, params.2].map(|v| v.into_parts()),
+        [node.alpha, node.rho, node.nu].map(|v| v.into_parts())
+    );
+    let v = cube.implied_vol(1., 3., node.forward, node.forward);
+    near(v.val / node.alpha.val, 1., 1e-14);
+    near(v.d[0], 1., 1e-14);
+}
+
+#[test]
+fn calibrated_sabr_cube_requires_a_quote_strip_per_ordered_expiry_and_tenor() {
+    use ql_rates::CalibratedSwaptionSabrCube;
+    let beta = 0.5;
+    let params = (0.04, -0.2, 0.3);
+    let forward = 0.03;
+    let smile = ql_vol::AdSabrSmile::new(forward, 1., params.0, beta, params.1, params.2);
+    let strip = [0.02, 0.03, 0.04].map(|strike| ql_vol::SmileStrikeQuote {
+        strike,
+        market_vol: smile.vol(strike),
+        weight: 1.,
+    });
+    let row = vec![(forward, strip.to_vec())];
+    let fit = |times, tenors, rows: &[Vec<(f64, Vec<ql_vol::SmileStrikeQuote>)>]| {
+        CalibratedSwaptionSabrCube::calibrate(times, tenors, beta, params, rows)
+    };
+    let v = fit(vec![1.], vec![3.], std::slice::from_ref(&row)).unwrap();
+    let (atm, risk) = v.vol_and_quote_vega(1., 3., forward, forward);
+    near(atm, strip[1].market_vol, 1e-14);
+    for (dv, target) in risk.into_iter().zip([0., 1., 0.]) {
+        near(dv, target, 1e-12);
+    }
+    assert!(fit(vec![], vec![], &[]).is_err());
+    assert!(fit(vec![1.], vec![f64::NAN], std::slice::from_ref(&row)).is_err());
+    assert!(fit(vec![1., 1.], vec![3.], &[row.clone(), row.clone()]).is_err());
+    assert!(fit(vec![1.], vec![3.], &[row.clone(), row]).is_err());
+}
+
+#[test]
+fn a_spread_below_the_strike_tick_remains_in_intrinsic_premium_and_greeks() {
+    use ql_ad::Dual2;
+    type J = Dual2<1>;
+    let c = J::from_value;
+    let i = ix();
+    let f = FlatForwardCurve::new(now(), c(0.05));
+    let discount = FlatForwardCurve::new(now(), c(0.));
+    let dc = Dc::Act365Fixed;
+    let m = IndexMarket {
+        as_of: now(),
+        policy: Default::default(),
+        history: &IndexFixings::empty(&i),
+        forward: &f,
+        curve_clock: &dc,
+    };
+    for payer in [true, false] {
+        let underlier =
+            swap_with_notional(i.clone(), d(2026, 9, 2), payer, Dc::Act365Fixed, 1_048_576.);
+        let u = underlier
+            .price(
+                &m,
+                &discount,
+                &dc,
+                ql_instruments::SwapValuationDates::at(now()),
+                c(0.),
+                c(1.),
+                c(0.),
+            )
+            .unwrap();
+        let k = u.fair_fixed_rate.unwrap();
+        let ratio = u.floating_annuity.val / u.fixed_annuity.val;
+        let sign = if payer { 1. } else { -1. };
+        let spread = J::variable(sign * 1e-20, 0);
+        for settle in [
+            Settle::Physical,
+            Settle::ParYield(CashAnnuityModel::DiscountCurve),
+        ] {
+            let opt = DatedEuropeanSwaption::new(underlier.clone(), exercise(), k, spread, settle)
+                .unwrap();
+            // A unit displaced level at tiny Black width has the same
+            // leading price and sensitivities as the normal law.
+            let black = OptionletModel::ShiftedLognormal { shift: c(1.) - k };
+            for model in [OptionletModel::Normal, black] {
+                for (days, sigma) in [(365, 1e-20), (365, 0.), (0, 0.)] {
+                    let v = opt
+                        .price(
+                            &m,
+                            &discount,
+                            &dc,
+                            exercise().add_days(-days),
+                            &dc,
+                            false,
+                            |q| {
+                                assert_ne!(days, 0);
+                                assert_eq!(q.forward.val, q.strike.val);
+                                Ok(SwaptionVolQuote {
+                                    model,
+                                    volatility: c(sigma),
+                                })
+                            },
+                        )
+                        .unwrap();
+                    let info = v.details.unwrap();
+                    let a = info.annuity.val;
+                    // In coupon units the signed gap is the spread times
+                    // the floating-to-fixed annuity ratio. The quote rounds to ATM.
+                    let d = sign * spread.val * ratio;
+                    let (exercise_prob, density, gamma) = if days == 0 || sigma == 0. {
+                        (1., 0., 0.)
+                    } else {
+                        let z = d / sigma;
+                        (
+                            z.norm_cdf(),
+                            z.norm_pdf(),
+                            a * ratio * ratio * z.norm_pdf() / sigma,
+                        )
+                    };
+                    let close = |x: f64, y: f64| near(x, y, 2e-12 * y.abs());
+                    close(v.npv.val, a * (d * exercise_prob + sigma * density));
+                    close(v.npv.d1[0], sign * a * ratio * exercise_prob);
+                    close(v.npv.d2[0][0], gamma);
+                    close(info.delta.unwrap(), sign * a * exercise_prob);
+                    close(info.vega, a * density);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn finite_cash_gamma_survives_an_unrepresentable_unit_gamma() {
+    type J = ql_ad::Dual2<1>;
+    let c = J::from_value;
+    let index = ix();
+    let flat = FlatForwardCurve::new(now(), c(0.));
+    let m = IndexMarket {
+        as_of: now(),
+        forward: &flat,
+        history: &IndexFixings::empty(&index),
+        policy: Default::default(),
+        curve_clock: &Dc::Act365Fixed,
+    };
+    let s = swap_with_notional(index, d(2024, 10, 17), true, Dc::Act360, 1e-10);
+    let trade =
+        DatedEuropeanSwaption::new(s, exercise(), J::variable(0., 0), c(0.), Settle::Physical)
+            .unwrap();
+    let sigma = 1e-310;
+    let v = trade
+        .price(
+            &m,
+            &flat,
+            &Dc::Act365Fixed,
+            exercise().add_days(-365),
+            &Dc::Act365Fixed,
+            false,
+            |_| {
+                Ok(SwaptionVolQuote {
+                    model: OptionletModel::Normal,
+                    volatility: c(sigma),
+                })
+            },
+        )
+        .unwrap();
+    let a = v.details.unwrap().annuity.val;
+    assert!(v.npv.val > 0.);
+    near(v.npv.d1[0] / a, -0.5, 1e-14);
+    near(v.npv.d2[0][0] * sigma / a, 0_f64.norm_pdf(), 1e-14);
+}
+
+#[test]
+fn active_atm_kink_restores_the_tape_but_a_fixed_strike_has_right_vega() {
+    use ql_ad::{TapeScope, TapeVar};
+    let scope = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(0.));
+    let zero = TapeVar::from_f64(0.);
+    let index = ix();
+    let flat = FlatForwardCurve::new(now(), zero);
+    let m = IndexMarket {
+        as_of: now(),
+        forward: &flat,
+        history: &IndexFixings::empty(&index),
+        policy: Default::default(),
+        curve_clock: &Dc::Act365Fixed,
+    };
+    let underlier = swap(index, d(2024, 10, 17), true, Dc::Act360);
+    let price = |strike, days| {
+        DatedEuropeanSwaption::new(
+            underlier.clone(),
+            exercise(),
+            strike,
+            zero,
+            Settle::Physical,
+        )
+        .unwrap()
+        .price(
+            &m,
+            &flat,
+            &Dc::Act365Fixed,
+            exercise().add_days(days),
+            &Dc::Act365Fixed,
+            false,
+            |_| {
+                Ok(SwaptionVolQuote {
+                    model: OptionletModel::Normal,
+                    volatility: x,
+                })
+            },
+        )
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    for days in [-365, 0] {
+        assert!(matches!(
+            price(x, days),
+            Err(DatedSwaptionError::UndefinedRisk)
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    }
+    assert!(matches!(
+        price(TapeVar::from_f64(-1e307), -365),
+        Err(DatedSwaptionError::InvalidValue)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let v = price(zero, -365).unwrap();
+    let info = v.details.unwrap();
+    let gradient = scope.stop().unwrap().gradient_from(v.npv).gradient(x);
+    assert!(info.delta.is_none());
+    near(info.vega / info.annuity.val, 0_f64.norm_pdf(), 1e-14);
+    near(gradient / info.vega, 1., 1e-14);
+}
+
+#[test]
+fn near_par_exercise_uses_contractual_cash_across_different_leg_clocks() {
+    let index = ix();
+    let dc = Dc::Act365Fixed;
+    let discount = FlatForwardCurve::new(now(), 0.);
+    for projection in [0., 0.035] {
+        let f = FlatForwardCurve::new(now(), projection);
+        let m = IndexMarket {
+            as_of: now(),
+            forward: &f,
+            history: &IndexFixings::empty(&index),
+            policy: Default::default(),
+            curve_clock: &dc,
+        };
+        for payer in [true, false] {
+            let swap = swap_with_notional(index.clone(), d(2024, 10, 17), payer, dc.clone(), 1e20);
+            let pv = |k, s| {
+                swap.price(
+                    &m,
+                    &discount,
+                    &dc,
+                    ql_instruments::SwapValuationDates::at(now()),
+                    k,
+                    1.,
+                    s,
+                )
+                .unwrap()
+            };
+            let base = pv(0., 0.);
+            let forward = base.fair_fixed_rate.unwrap();
+            for s in [-0.03, 0.01] {
+                let k = forward + s * (base.floating_annuity / base.fixed_annuity);
+                let actual = pv(k, s).npv;
+                for settlement in [
+                    Settle::Physical,
+                    Settle::CollateralizedCashPrice,
+                    Settle::ParYield(CashAnnuityModel::DiscountCurve),
+                    Settle::ParYield(CashAnnuityModel::SwapRate),
+                ] {
+                    let v = DatedEuropeanSwaption::new(swap.clone(), exercise(), k, s, settlement)
+                        .unwrap()
+                        .price(&m, &discount, &dc, exercise(), &dc, false, |_| {
+                            panic!("no time value")
+                        })
+                        .unwrap();
+                    let info = v.details.unwrap();
+                    assert_eq!(info.forward, forward);
+                    let expected = actual.max(0.) * info.annuity / base.fixed_annuity;
+                    near(v.npv, expected, expected.abs() * 1e-14);
+                }
+            }
+        }
+    }
 }

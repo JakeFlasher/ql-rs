@@ -1543,6 +1543,126 @@ fn indexed_swing_and_monotone_cubic_ad_plus_t0_and_odd_path_edge_cases() {
 }
 
 #[test]
+fn swing_keeps_a_small_binding_minimum_beside_a_loose_cap() {
+    let times = vec![0.5, 1.];
+    let curve = flat_zero_seasonal_curve(&times, &[4., 3.]);
+    let swing = Swing2fSpec {
+        decision_times: times,
+        strike: SwingStrike::Fixed(5.),
+        option_type: OptionType::Call,
+        q_min: 0.,
+        q_max: 1.,
+        v_min: 1e-12,
+        v_max: 2.,
+        take_or_pay_penalty: TakeOrPayPenalty::HardConstraint,
+        discount_rate: 0.,
+    };
+    // Both dates lose money. Take exactly the required volume on the cheaper first date.
+    for substeps in [1, 3] {
+        let pv = price_swing_2f_intrinsic(&swing, &curve, substeps).unwrap();
+        assert!((pv / swing.v_min + 1.).abs() < 1e-12, "{pv}");
+    }
+}
+
+#[test]
+fn swing_feasibility_and_fractional_takes_do_not_depend_on_volume_units() {
+    let times = vec![0.5, 1.];
+    let curve = flat_zero_seasonal_curve(&times, &[4., 5.]);
+    for scale in [1., 1e-12, 1e-16, 1e60] {
+        let mut swing = Swing2fSpec {
+            decision_times: times.clone(),
+            strike: SwingStrike::Fixed(3.),
+            option_type: OptionType::Call,
+            q_min: 0.,
+            q_max: scale,
+            v_min: 0.,
+            v_max: 1.5 * scale,
+            take_or_pay_penalty: TakeOrPayPenalty::HardConstraint,
+            discount_rate: 0.,
+        };
+        for substeps in [1, 3] {
+            let pv = price_swing_2f_intrinsic(&swing, &curve, substeps).unwrap();
+            assert!(
+                (pv / scale - 2.5).abs() < 1e-12,
+                "scale {scale}, swing {pv}"
+            );
+        }
+        swing.q_min = scale;
+        assert!(matches!(
+            swing.validate(),
+            Err(StorageSwing2fError::InfeasibleConstraint(_))
+        ));
+        swing.q_min = 0.;
+        swing.v_max = 1e100;
+        swing.v_min = scale * 3.;
+        assert!(matches!(
+            swing.validate(),
+            Err(StorageSwing2fError::InfeasibleConstraint(_))
+        ));
+    }
+}
+
+#[test]
+fn swing_keeps_a_fractional_cap_near_a_whole_number_of_takes() {
+    let times = vec![1., 2.];
+    let curve = flat_zero_seasonal_curve(&times, &[1., 1.]);
+    let mut swing = Swing2fSpec {
+        decision_times: times,
+        strike: SwingStrike::Schedule(vec![-9., 11.]),
+        option_type: OptionType::Call,
+        q_min: 0.,
+        q_max: 1e10,
+        v_min: 2e10 - 0.5,
+        v_max: 2e10 - 0.5,
+        take_or_pay_penalty: TakeOrPayPenalty::HardConstraint,
+        discount_rate: 0.,
+    };
+    // Take the full amount at +10 and half a unit less at -10.
+    for substeps in [1, 2, 3] {
+        assert_eq!(
+            price_swing_2f_intrinsic(&swing, &curve, substeps).unwrap(),
+            5.
+        );
+    }
+    swing.q_min = swing.q_max;
+    assert!(matches!(
+        swing.validate(),
+        Err(StorageSwing2fError::InfeasibleConstraint(_))
+    ));
+}
+
+#[test]
+fn storage_decisions_are_independent_of_inventory_units() {
+    let curve = flat_zero_seasonal_curve(&[0.5, 1.], &[4., 5.]);
+    for scale in [1., 1e-16, 1e60] {
+        let storage = Storage2fSpec {
+            decision_times: vec![0.5, 1.],
+            max_capacity: scale,
+            initial_inventory: 0.,
+            max_injection: scale,
+            max_withdrawal: scale,
+            ratchets: None,
+            injection_loss: 0.,
+            withdrawal_loss: 0.,
+            injection_fee: 0.,
+            withdrawal_fee: 0.,
+            discount_rate: 0.,
+            terminal_rule: TerminalInventoryRule::ZeroSalvage,
+        };
+        for interp in [
+            InventoryInterpolation::Linear,
+            InventoryInterpolation::MonotoneCubic,
+        ] {
+            let pv = price_storage_2f_intrinsic(&storage, &curve, 5, interp).unwrap();
+            assert!(
+                (pv / scale - 1.).abs() < 1e-12,
+                "scale {scale}, storage {pv}"
+            );
+        }
+    }
+}
+
+#[test]
 fn adversarial_regressions_fractional_swing_caps_work_caps_share_measure_and_dt0_ad() {
     // 1. HIGH-1: Fractional global swing bounds (v_max = 1.5, HardConstraint v_min = 1.5)
     //    achieve exact bang-bang optimality and valid Rogers dual upper bound at substeps = 1.
@@ -2011,4 +2131,148 @@ fn swing_pde_cell_cap_ift_validation_and_sigma_xi_zero_ad_parity() {
         calibrated_schwartz_smith_ift_pullback(&nan_lu, &[0.5, 1.0], noop),
         Err(StorageSwing2fError::NumericalFailure(_))
     ));
+}
+
+#[test]
+fn off_grid_inventory_respects_daily_limits_and_terminal_targets() {
+    let curve = flat_zero_seasonal_curve(&[1., 2., 3.], &[100., 100., 100.]);
+    let spec = Storage2fSpec {
+        decision_times: vec![1., 2., 3.],
+        max_capacity: 10.,
+        initial_inventory: 3.,
+        max_injection: 0.,
+        max_withdrawal: 1.,
+        ratchets: None,
+        injection_loss: 0.,
+        withdrawal_loss: 0.,
+        injection_fee: 0.,
+        withdrawal_fee: 0.,
+        discount_rate: 0.,
+        terminal_rule: TerminalInventoryRule::ZeroSalvage,
+    };
+    let model = SchwartzSmith2fParams {
+        kappa_chi: 0.,
+        sigma_chi: 0.,
+        mu_xi_star: 0.,
+        sigma_xi: 0.,
+        rho: 0.,
+    };
+    let cfg = Pde2fConfig {
+        n_chi: 11,
+        n_xi: 11,
+        steps_per_interval: 4,
+        inventory_grid_points: 3,
+        ..Default::default()
+    };
+    for sigma in [0., 1e-5] {
+        let p = price_storage_2f_pde(
+            &SchwartzSmith2fParams {
+                sigma_chi: sigma,
+                ..model
+            },
+            &curve,
+            &spec,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(p.inventory_grid, vec![0., 5., 10.]);
+        assert_eq!(p.initial_value_profile.len(), 3);
+        assert!((p.intrinsic_value - 300.).abs() < 1e-10);
+        assert!((p.total_value - 300.).abs() < 1e-7);
+    }
+
+    // One trade can reach the target between uniform nodes. Buying one
+    // unit costs less than missing the target and incurs no excess penalty.
+    let mut target = Storage2fSpec {
+        decision_times: vec![1.],
+        max_injection: 1.75,
+        max_withdrawal: 0.,
+        initial_inventory: 2.,
+        terminal_rule: TerminalInventoryRule::TargetPenalty {
+            target_inventory: 3.,
+            shortfall_penalty_per_unit: 125.,
+            shortfall_spot_multiplier: 0.,
+            excess_penalty_per_unit: 30.,
+            excess_spot_multiplier: 0.,
+        },
+        ..spec
+    };
+    for interp in [
+        InventoryInterpolation::Linear,
+        InventoryInterpolation::MonotoneCubic,
+    ] {
+        for (initial, expected) in [(2., -100.), (3., 0.), (4., -30.), (0., -331.25)] {
+            target.initial_inventory = initial;
+            let v = price_storage_2f_intrinsic(&target, &curve, 2, interp).unwrap();
+            assert!(
+                (v - expected).abs() < 1e-10,
+                "{interp:?} from {initial} got {v}"
+            );
+            let lcfg = Lsmc2fConfig {
+                inventory_grid_points: 2,
+                inventory_interpolation: interp,
+                ..Default::default()
+            };
+            let lsmc = price_storage_2f_lsmc(&model, &curve, &target, &lcfg).unwrap();
+            assert_eq!(lsmc.primal_lower, v);
+            assert_eq!(lsmc.dual_upper, v);
+        }
+    }
+}
+
+#[test]
+fn lsmc_preserves_draw_order_and_pair_uncertainty_across_cash_scales() {
+    use ql_math::sample_moments::AntitheticStats;
+    let model = SchwartzSmith2fParams {
+        kappa_chi: 0.,
+        sigma_chi: 0.02,
+        mu_xi_star: 0.,
+        sigma_xi: 0.,
+        rho: 0.,
+    };
+    let s = Swing2fSpec {
+        decision_times: vec![1.],
+        strike: SwingStrike::Fixed(0.),
+        option_type: OptionType::Call,
+        q_min: 1.,
+        q_max: 1.,
+        v_min: 1.,
+        v_max: 1.,
+        take_or_pay_penalty: TakeOrPayPenalty::HardConstraint,
+        discount_rate: 0.,
+    };
+    for f in [1., 1e-200, 1e200, 1e308] {
+        let curve = flat_zero_seasonal_curve(&[1.], &[f]);
+        for n in [2, 3, 5, 6, 17] {
+            let cfg = Lsmc2fConfig {
+                n_train_paths: 16,
+                n_eval_paths: n,
+                n_dual_paths: n,
+                n_inner_dual: 4,
+                seed: 42,
+                inventory_grid_points: 3,
+                ..Default::default()
+            };
+            let p = price_swing_2f_lsmc(&model, &curve, &s, &cfg).unwrap();
+            // The one mandatory take is a single lognormal with known
+            // drift, independent of the regression and dual control.
+            let rng = PhiloxRng::new(42 ^ 0x9E37_79B9_7F4A_7C15);
+            let scale = curve.futures_price(1.) * (-0.0002_f64).exp();
+            let mut stats = AntitheticStats::new(true);
+            let mut sum = 0.;
+            for j in 0..n {
+                let z = rng.normal4((j / 2) as u64, 0)[0] * if j % 2 == 0 { 1. } else { -1. };
+                let x = scale * (0.02 * z).exp();
+                stats.push(x).unwrap();
+                sum += x;
+            }
+            let (mean, se) = stats.finish().unwrap();
+            if sum.is_finite() {
+                assert_eq!(p.primal_lower, sum * (1. / n as f64));
+            }
+            assert!((p.primal_lower / mean - 1.).abs() < 2e-15);
+            assert!((p.primal_std_error / f - se / f).abs() < 2e-15);
+            assert!(p.dual_upper.is_finite() && p.dual_std_error.is_finite());
+        }
+    }
 }

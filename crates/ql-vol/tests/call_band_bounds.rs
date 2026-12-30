@@ -60,6 +60,55 @@ fn forward_call_ranges_over_original_bands_and_hedges_every_path() {
 }
 
 #[test]
+fn adding_cash_preserves_call_band_extrema_and_hedges() {
+    let first = atm(1., 1., 0.0625, 0.125);
+    let last = atm(2., 1., 0.1875, 0.25);
+    let grid = [0., 0.5, 1., 1.5, 2.];
+    // Zero is absorbing. Its first-date probability is at most the ATM put ask.
+    // The maximum is realized on 0,1,2. A first law on 1/2,1,3/2 attains zero.
+    for cash in [1e11, -1e11, 1e14, -1e14] {
+        let claim = |x, y| cash + f64::from(x == 0. && y == 0.);
+        let r = first.payoff_bounds(&last, &grid, claim).unwrap();
+        for (opt, value, sign) in [(r.lower, 0., -1.), (r.upper, 0.125, 1.)] {
+            close(opt.value - cash, value);
+            close(opt.coupling[0][0], value);
+            for (i, &x) in grid.iter().enumerate() {
+                for &y in &grid {
+                    let hedge = opt.cash
+                        + opt.initial_delta * (x - 1.)
+                        + opt.delta[i] * (y - x)
+                        + opt.earlier_calls[0] * (x - 1.).max(0.)
+                        + opt.later_calls[0] * (y - 1.).max(0.);
+                    assert!(sign * (hedge - claim(x, y)) >= 0.);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn primal_payoff_probes_leave_the_callers_tape_untouched() {
+    use ql_ad::{Real, TapeScope};
+    let first = atm(1., 1., 0.0625, 0.125);
+    let last = atm(2., 1., 0.1875, 0.25);
+    let fit = repair_call_quotes(&[first.clone(), last.clone()], 2.).unwrap();
+    let _guard = TapeScope::guard_with_capacity(128);
+    let x = TapeScope::with_active(|t| t.input(1.));
+    let size = || TapeScope::with_active(|t| t.ops.len());
+    let before = size();
+    for c in [1., f64::NAN] {
+        let payoff = |s: f64, t: f64| (x * (s + t)).val() * c;
+        let bounds = first.payoff_bounds(&last, &[0., 1., 2.], payoff);
+        assert_eq!(bounds.is_ok(), c.is_finite());
+        assert_eq!(size(), before);
+        let fixed = fit.slices[0].payoff_bounds(&fit.slices[1], payoff);
+        assert_eq!(fixed.is_ok(), c.is_finite());
+        assert_eq!(size(), before);
+    }
+    assert_eq!(TapeScope::gradient_from(x * x).gradient(x), 2.);
+}
+
+#[test]
 fn exact_strips_match_fixed_law_and_enlarging_grid_can_widen_bounds() {
     let first = atm(1., 1., 0.125, 0.125);
     let last = atm(2., 1., 0.25, 0.25);

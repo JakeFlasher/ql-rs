@@ -1,4 +1,6 @@
-use super::{BitsetCalendar, BusinessDayConvention, Date, Weekday, easter_sunday};
+use super::{
+    BitsetCalendar, BusinessDayConvention, Date, Weekday, easter_sunday, weekday_on_or_after,
+};
 use std::sync::Arc;
 
 fn market(name: &'static str, mut year: impl FnMut(&mut BitsetCalendar, i32)) -> BitsetCalendar {
@@ -36,7 +38,7 @@ impl BitsetCalendar {
                 c.nth_weekday(y, 2, Weekday::Monday, 3);
             }
             c.add_easter(y, -2);
-            weekday_dates(c, y, 5, &[18, 19, 20, 21, 22, 23, 24], Weekday::Monday);
+            c.set(weekday_on_or_after(y, 5, 18, Weekday::Monday), false);
             c.observe_on_monday(y, 7, 1);
             c.nth_weekday(y, 8, Weekday::Monday, 1);
             c.nth_weekday(y, 9, Weekday::Monday, 1);
@@ -55,21 +57,35 @@ impl BitsetCalendar {
     /// inauguration closure on October 1 from 2024.
     pub fn mexico_bmv() -> Self {
         market("Mexican stock exchange", |c, y| {
-            for (m, d) in [(1, 1), (5, 1), (9, 16), (11, 2), (12, 12), (12, 25)] {
+            for (m, d) in [(1, 1), (5, 1), (9, 16), (12, 12), (12, 25)] {
                 c.add_fixed(y, m, d);
             }
+            // CNBV annual closures and the January 25, 2006 amendment.
+            if !(2001..=2005).contains(&y) {
+                c.add_fixed(y, 11, 2);
+            }
             if y < 2006 {
-                for (m, d) in [(2, 5), (3, 21), (11, 20)] {
-                    c.add_fixed(y, m, d);
-                }
+                c.add_fixed(y, 2, 5);
+                c.add_fixed(y, 11, 20);
             } else {
-                for (m, n) in [(2, 1), (3, 3), (11, 3)] {
-                    c.nth_weekday(y, m, Weekday::Monday, n);
-                }
+                c.nth_weekday(y, 2, Weekday::Monday, 1);
+                c.nth_weekday(y, 11, Weekday::Monday, 3);
+            }
+            if y <= 2006 {
+                c.add_fixed(y, 3, 21);
+            } else {
+                c.nth_weekday(y, 3, Weekday::Monday, 3);
             }
             c.add_easter(y, -3);
             c.add_easter(y, -2);
-            if y >= 2024 && (y - 2024) % 6 == 0 {
+            if y == 2000 {
+                c.add_fixed(y, 5, 5);
+            } else if y == 2010 {
+                c.add_fixed(y, 9, 17); // CNBV resolution 5159251, bicentennial.
+            }
+            if matches!(y, 2000 | 2006 | 2012 | 2018) {
+                c.add_fixed(y, 12, 1);
+            } else if y >= 2024 && (y - 2024) % 6 == 0 {
                 c.add_fixed(y, 10, 1);
             }
         })
@@ -101,13 +117,19 @@ impl BitsetCalendar {
             for k in [-48, -47, -2, 60] {
                 c.set(easter.add_days(k), false);
             }
-            if y >= 2024 || exchange && (2007..=2021).contains(&y) {
+            // B3 circular 072/2020-PRE kept July 9 and November 20 open.
+            if y >= 2024 || exchange && matches!(y, 2006..=2019 | 2021) {
                 c.add_fixed(y, 11, 20);
             }
             if exchange {
                 if y < 2022 {
                     c.add_fixed(y, 1, 25);
-                    c.add_fixed(y, 7, 9);
+                    if y != 2020 {
+                        c.add_fixed(y, 7, 9);
+                    }
+                }
+                if y == 2014 {
+                    c.add_fixed(y, 6, 12); // World Cup opening in São Paulo.
                 }
                 c.add_fixed(y, 12, 24);
                 let last = c.adjust(
@@ -143,7 +165,6 @@ impl BitsetCalendar {
                 (1, 1),
                 (5, 1),
                 (5, 21),
-                (7, 16),
                 (8, 15),
                 (9, 18),
                 (9, 19),
@@ -154,10 +175,21 @@ impl BitsetCalendar {
             ] {
                 c.add_fixed(y, m, d);
             }
+            // Laws 19.668 and 20.148. The Virgin of Carmen holiday
+            // replaced the Monday preceding Corpus Christi in 2007.
+            if (2000..=2006).contains(&y) {
+                c.add_easter(y, 57);
+            } else {
+                c.add_fixed(y, 7, 16);
+            }
             if y > 2016 {
                 weekday_dates(c, y, 1, &[2], Weekday::Monday);
             }
             match y {
+                2010 => {
+                    c.add_fixed(y, 9, 17); // Bicentennial, law 20.450.
+                    c.add_fixed(y, 9, 20);
+                }
                 2017 => c.add_fixed(y, 4, 19),
                 2018 => c.add_fixed(y, 1, 16),
                 2022 => c.add_fixed(y, 9, 16),

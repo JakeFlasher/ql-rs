@@ -471,3 +471,252 @@ fn fd_g2_modified_craig_sneyd_second_order_and_delegate_tape_rollback() {
     let mut tape: ArenaTape = guard.stop().unwrap();
     tape.clear();
 }
+
+fn fd_vol_price<T: Real>(
+    sigma: T,
+    eta: Option<f64>,
+    r: T,
+    strike: T,
+    n: usize,
+) -> Result<T, FdSwaptionError> {
+    let origin = ymd(2024, 6, 14);
+    let clock = DayCounter::Act365Fixed;
+    let idx = clean_ibor_6m();
+    let fix = IndexFixings::empty(&idx);
+    let swap = build_swap(idx);
+    let curve = FlatForwardCurve::new(origin, r);
+    let m = IndexMarket {
+        as_of: origin,
+        history: &fix,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &clock,
+    };
+    let exercise = FdSwaptionExercise::European(ymd(2025, 6, 14));
+    if let Some(eta) = eta {
+        let fd = FdG2SwaptionEngine::new(32, n, n, 2, 1e-5, FdSwaptionScheme::Hundsdorfer);
+        fd.price(
+            &swap,
+            &exercise,
+            strike,
+            T::one(),
+            T::zero(),
+            &G2PlusPlus {
+                a: T::from_f64(0.05),
+                sigma,
+                b: T::from_f64(0.12),
+                eta: T::from_f64(eta),
+                rho: T::from_f64(-0.65),
+            },
+            &m,
+            &curve,
+            &clock,
+            &clock,
+        )
+    } else {
+        let fd = FdHullWhiteSwaptionEngine::new(32, n, 2, 1e-5, FdSwaptionScheme::CrankNicolson);
+        fd.price(
+            &swap,
+            &exercise,
+            strike,
+            T::one(),
+            T::zero(),
+            &HullWhite1F {
+                a: T::from_f64(0.05),
+                sigma,
+            },
+            &m,
+            &curve,
+            &clock,
+            &clock,
+        )
+    }
+}
+
+#[test]
+fn fd_vegas_include_the_motion_of_the_gaussian_grid() {
+    for eta in [None, Some(0.), Some(0.007)] {
+        let v = |sigma| fd_vol_price(sigma, eta, 0.03, 0.031, 21).unwrap();
+        let jet = fd_vol_price(
+            Dual::<1>::variable(0.009, 0),
+            eta,
+            Dual::from_value(0.03),
+            Dual::from_value(0.031),
+            21,
+        )
+        .unwrap();
+        let h = 1e-6;
+        near(jet.val, v(0.009), 1e-12);
+        near(jet.d[0], (v(0.009 + h) - v(0.009 - h)) / (2. * h), 1e-5);
+        assert!(matches!(
+            fd_vol_price(0.009, eta, 0.03, 0.031, usize::MAX),
+            Err(FdSwaptionError::InvalidTerms)
+        ));
+    }
+}
+
+#[test]
+fn fd_tiny_atm_swaption_tracks_the_bond_option_limit() {
+    let t = (ymd(2029, 6, 14) - ymd(2025, 6, 14)) as f64 / 365.;
+    let b = |a: f64, t: f64| -(-a * t).exp_m1() / a;
+    let limit = 1000. * b(0.05, t) * b(0.1, 1.).sqrt() * 0_f64.norm_pdf();
+    let origin = ymd(2024, 6, 14);
+    let expiry = ymd(2025, 6, 14);
+    let clock = DayCounter::Act365Fixed;
+    let swap = build_swap(clean_ibor_6m());
+    let curve = FlatForwardCurve::new(origin, 0.);
+    let sigma = 1e-200;
+    let model = DatedGsrModel::new(
+        origin,
+        clock.clone(),
+        vec![origin.add_days(180)],
+        vec![sigma, sigma],
+        vec![0.05],
+        20.,
+    )
+    .unwrap();
+    let jam = ql_rates::Gaussian1dJamshidianSwaptionEngine::default()
+        .price(&swap, expiry, 0., &model, &curve, &clock)
+        .unwrap();
+    near(jam / sigma, limit, 1e-10);
+    for eta in [None, Some(0.)] {
+        for s in [1e-12, 1e-200] {
+            let price = fd_vol_price(s, eta, 0., 0., 31).unwrap();
+            assert!(
+                (price / s / limit - 1.).abs() < 0.02,
+                "{price} vs {}",
+                s * limit
+            );
+        }
+    }
+}
+
+#[test]
+fn fd_gsr_steps_preserve_integrated_variance_across_parameter_jumps() {
+    let expiry = ymd(2025, 6, 14);
+    let origin = expiry.add_days(-364);
+    let clock = DayCounter::Act365Fixed;
+    let index = clean_ibor_6m();
+    let history = IndexFixings::empty(&index);
+    let curve = FlatForwardCurve::new(origin, 0.03);
+    let swap = build_swap(index);
+    let market = IndexMarket {
+        as_of: origin,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &clock,
+    };
+    let exercise = FdSwaptionExercise::European(expiry);
+    let price = |vols| {
+        let model = DatedGsrModel::new(
+            origin,
+            clock.clone(),
+            vec![origin.add_days(91), origin.add_days(273)],
+            vols,
+            vec![0.],
+            15.,
+        )
+        .unwrap();
+        FdHullWhiteSwaptionEngine::new(1, 41, 0, 1e-5, FdSwaptionScheme::ImplicitEuler)
+            .price_gsr(
+                &swap, &exercise, 0.03, 1., 0., &model, &market, &curve, &clock,
+            )
+            .unwrap()
+    };
+    // Symmetry preserves both the variance and its first time moment.
+    // The volatility at the midpoint alone gives a different operator.
+    let base = price(vec![0.01; 3]);
+    let low = 0.01 * 0.5_f64.sqrt();
+    let high = 0.01 * 1.5_f64.sqrt();
+    near(base, price(vec![low, high, low]), 1e-10);
+}
+
+#[test]
+fn fd_coincident_business_times_keep_all_exercise_rights() {
+    let origin = ymd(2025, 1, 3);
+    let clock = DayCounter::Act365Fixed;
+    let business = DayCounter::Business252(Arc::new(BitsetCalendar::weekends_only()));
+    let index = clean_ibor_6m();
+    let history = IndexFixings::empty(&index);
+    let curve = FlatForwardCurve::new(origin, 0.03);
+    let swap = build_swap(index);
+    let market = IndexMarket {
+        as_of: origin,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &clock,
+    };
+    let rights = [ymd(2025, 6, 14), ymd(2025, 12, 14), ymd(2026, 6, 14)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, effective)| HwExerciseRight {
+            notice: origin.add_days(i as i32 + 1),
+            effective,
+        })
+        .collect::<Vec<_>>();
+    // Saturday, Sunday and Monday have the same model time. The middle
+    // right takes in an extra floating coupon before the fixed leg starts.
+    let price = |rs: &[HwExerciseRight]| {
+        let b = DatedBermudanSwaption::new(swap.clone(), rs.to_vec(), 0.032, 1., 0.).unwrap();
+        FdHullWhiteSwaptionEngine::new(8, 21, 0, 1e-5, FdSwaptionScheme::ImplicitEuler)
+            .price_bermudan(
+                &b,
+                &HullWhite1F {
+                    a: 0.05,
+                    sigma: 0.00001,
+                },
+                &market,
+                &curve,
+                &clock,
+                &business,
+            )
+            .unwrap()
+    };
+    let mid = price(&rights[1..2]);
+    assert!(mid > 1.);
+    assert!(price(&rights) >= mid - 1e-9);
+}
+
+#[test]
+fn fd_offsetting_g2_factors_match_zero_volatility() {
+    let origin = ymd(2024, 6, 14);
+    let clock = DayCounter::Act365Fixed;
+    let index = clean_ibor_6m();
+    let history = IndexFixings::empty(&index);
+    let curve = FlatForwardCurve::new(origin, 0.);
+    let swap = build_swap(index);
+    let market = IndexMarket {
+        as_of: origin,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &clock,
+    };
+    let expiry = ymd(2025, 6, 14);
+    let exercise = FdSwaptionExercise::European(expiry);
+    let fd = FdG2SwaptionEngine::new(32, 21, 21, 2, 1e-5, FdSwaptionScheme::Hundsdorfer);
+    let price = |s: f64| {
+        fd.price(
+            &swap,
+            &exercise,
+            0.,
+            1.,
+            0.,
+            &G2PlusPlus {
+                a: 0.05,
+                sigma: s,
+                b: 0.05,
+                eta: s,
+                rho: -1.,
+            },
+            &market,
+            &curve,
+            &clock,
+            &clock,
+        )
+        .unwrap()
+    };
+    near(price(0.01), price(0.), 1e-14);
+}

@@ -109,7 +109,7 @@ fn hull_white_convexity_matches_ho_lee_limit_and_exact_ad_across_zero_mean_rever
     .unwrap();
     close(c_comp_0, ho_lee_comp, 1e-16, "Ho-Lee compounded convexity");
 
-    // 2. Continuity across a -> 0 and across |a * t| = 0.25 branch switch
+    // 2. Continuity across zero and the OU moment series thresholds.
     for &a_tiny in &[-1e-11, -1e-9, 1e-9, 1e-11] {
         let ca = OvernightFutureConvexity::HullWhite {
             mean_reversion: a_tiny,
@@ -127,24 +127,25 @@ fn hull_white_convexity_matches_ho_lee_limit_and_exact_ad_across_zero_mean_rever
         close(cc, ho_lee_comp, 1e-13, "near-zero compounded continuity");
     }
 
-    let a_switch = 0.25 / t1; // right on the Horner / closed-form threshold a * t1 = 0.25
-    for avg in [
-        OvernightAveraging::Arithmetic,
-        OvernightAveraging::Compounded,
-    ] {
-        let left = OvernightFutureConvexity::HullWhite {
-            mean_reversion: a_switch * (1.0 - 1e-12),
-            sigma,
+    for a_switch in [0.25 / t1, 0.5 / t1, 0.5 / delta, 2. / delta] {
+        for avg in [
+            OvernightAveraging::Arithmetic,
+            OvernightAveraging::Compounded,
+        ] {
+            let left = OvernightFutureConvexity::HullWhite {
+                mean_reversion: a_switch * (1.0 - 1e-12),
+                sigma,
+            }
+            .rate_adjustment(t1, t2, tau, fwd, avg)
+            .unwrap();
+            let right = OvernightFutureConvexity::HullWhite {
+                mean_reversion: a_switch * (1.0 + 1e-12),
+                sigma,
+            }
+            .rate_adjustment(t1, t2, tau, fwd, avg)
+            .unwrap();
+            close(left, right, 1e-15, "switch-point continuity");
         }
-        .rate_adjustment(t1, t2, tau, fwd, avg)
-        .unwrap();
-        let right = OvernightFutureConvexity::HullWhite {
-            mean_reversion: a_switch * (1.0 + 1e-12),
-            sigma,
-        }
-        .rate_adjustment(t1, t2, tau, fwd, avg)
-        .unwrap();
-        close(left, right, 1e-15, "switch-point continuity");
     }
 
     // 3. Dual<1>, Dual2<2>, and TapeVar<f64> first & second derivatives at BOTH a = 0.0 and a = 0.12
@@ -555,6 +556,100 @@ fn sofr_strip_bootstraps_1m_3m_futures_and_ois_across_all_curve_systems_with_exa
 }
 
 #[test]
+fn hull_white_convexity_excludes_the_whole_known_weekend_reset() {
+    let friday = d(2025, 4, 4);
+    let monday = d(2025, 4, 7);
+    let tuesday = d(2025, 4, 8);
+    let index = Arc::new(RateIndex::sofr());
+    let history = Arc::new(IndexFixings::try_new(&index, vec![(friday, 0.03)]).unwrap());
+    let curve = FlatForwardCurve::new(friday, 0.);
+    let sigma = 0.1;
+    let hw = OvernightFutureConvexity::HullWhite {
+        mean_reversion: 0.,
+        sigma,
+    };
+    for avg in [
+        OvernightAveraging::Arithmetic,
+        OvernightAveraging::Compounded,
+    ] {
+        let helper = |end, policy, clock| {
+            DatedOvernightFutureRateHelper::try_with_policy(
+                DatedOvernightFuture::try_new(index.clone(), friday, end, avg).unwrap(),
+                friday,
+                history.clone(),
+                policy,
+                clock,
+                97.,
+                hw,
+            )
+            .unwrap()
+        };
+        let fixed = helper(monday, FixingPolicy::default(), DayCounter::Act365Fixed);
+        let known = fixed.forward_rate(&curve).unwrap();
+        close(known, 0.03, 1e-16, "Friday fixing covers three days");
+        assert_eq!(fixed.implied_futures_rate(&curve, hw).unwrap(), known);
+        assert_eq!(
+            fixed
+                .implied_futures_rate(&curve, OvernightFutureConvexity::Constant(0.001))
+                .unwrap(),
+            known + 0.001
+        );
+
+        // Only Monday carries stochastic risk. The Ho-Lee integral is
+        // annualized by the full four-day contractual span.
+        let mixed = helper(tuesday, FixingPolicy::default(), DayCounter::Act365Fixed);
+        let fwd = 0.03 * 3. / 4.;
+        let tau = 4. / 360.;
+        let t1: f64 = 3. / 365.;
+        let t2: f64 = 4. / 365.;
+        let dt = t2 - t1;
+        let adj = match avg {
+            OvernightAveraging::Arithmetic => {
+                sigma * sigma * (t2.powi(3) - t1.powi(3)) / (6. * tau)
+            }
+            OvernightAveraging::Compounded => {
+                let gamma = sigma * sigma * dt * (t1 * t1 / 2. + dt * t1 + dt * dt / 3.);
+                (1. + fwd * tau) * gamma.exp_m1() / tau
+            }
+        };
+        close(
+            mixed.implied_futures_rate(&curve, hw).unwrap(),
+            fwd + adj,
+            2e-16,
+            "seasoned rate",
+        );
+
+        // Friday is unpublished until Monday. A stored print must not
+        // shorten the future's uncertainty window under this policy.
+        for (dc, end_time) in [
+            (DayCounter::Act365Fixed, t2),
+            (DayCounter::Act360IncludeLast, 5. / 360.),
+        ] {
+            let unpublished = helper(
+                tuesday,
+                FixingPolicy {
+                    basis: ql_curves::FixingBasis::PublicationDate,
+                    ..Default::default()
+                },
+                dc,
+            );
+            close(
+                unpublished.implied_futures_rate(&curve, hw).unwrap(),
+                hw.rate_adjustment(0., end_time, tau, 0., avg).unwrap(),
+                1e-18,
+                "unpublished fixing",
+            );
+        }
+        for bad in [-0.5, 200.] {
+            assert_eq!(
+                mixed.residual_generic(&curve, bad),
+                Err(OvernightFutureError::InvalidQuote)
+            );
+        }
+    }
+}
+
+#[test]
 fn seasoned_future_today_fixing_and_tape_rollback_on_error() {
     let sofr = Arc::new(RateIndex::sofr());
     let fut = DatedOvernightFuture::sofr(2026, 3, SofrFutureTenor::Monthly).unwrap();
@@ -725,6 +820,18 @@ fn seasoned_future_today_fixing_and_tape_rollback_on_error() {
 
     let mut tape = guard.stop().unwrap();
     tape.clear();
+}
+
+#[test]
+fn time_basket_treats_reference_date_cash_as_immediate() {
+    let today = Date::EPOCH;
+    let end = today.add_days(29);
+    let dc = DayCounter::Act360IncludeLast;
+    let basket = TimeBasket::try_from_entries([(today, 100.)]).unwrap();
+    let curve = DiscountCurve::new(today, vec![30. / 360.], vec![0.95]);
+    assert_eq!(basket.present_value(&curve, &dc).unwrap(), 100.);
+    let rolled = basket.pv_redistribute(&[end], &curve, &dc).unwrap();
+    assert_eq!(rolled.amount_at(end), 100. / 0.95);
 }
 
 #[test]
@@ -1022,4 +1129,88 @@ fn time_basket_conserves_cash_first_moment_exact_pv_and_ad_sensitivities() {
     assert_eq!(TapeScope::with_active(|t| t.ops.len()), ops_before);
     let mut tape = guard.stop().unwrap();
     tape.clear();
+}
+
+#[test]
+fn pillar_cash_is_invariant_to_its_own_discount_and_preserves_signed_offsets() {
+    let a = d(2021, 1, 1);
+    let b = d(2022, 1, 1);
+    let c = d(2023, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    for (cash, rate) in [(1e-200, 200.), (1e250, -100.)] {
+        let curve = FlatForwardCurve::new(a, Dual2::<1>::variable(rate, 0));
+        let v = Dual2::from_value(cash);
+        let x = TimeBasket::try_from_entries([(c, v)]).unwrap();
+        let y = x.pv_redistribute(&[a, b, c], &curve, &dc).unwrap();
+        assert_eq!(y.amount_at(c).into_parts(), v.into_parts());
+    }
+    let basket = TimeBasket::try_from_entries([(a, 1e16), (b, -0.5), (c, -1e16)]).unwrap();
+    let unit = FlatForwardCurve::new(a, 0.);
+    assert_eq!(basket.total_amount(), -0.5);
+    assert_eq!(basket.present_value(&unit, &dc).unwrap(), -0.5);
+    assert_eq!(basket.redistribute(&[a], &dc).unwrap().amount_at(a), -0.5);
+}
+
+#[test]
+fn same_day_basket_construction_nets_signed_observations_in_order() {
+    let when = d(2021, 7, 1);
+    let tiny = Dual2::<1>::variable(-0.5, 0);
+    let rows = [
+        (when, Dual2::from_value(1e16)),
+        (when, tiny),
+        (when, Dual2::from_value(-1e16)),
+    ];
+    for basket in [
+        TimeBasket::try_from_entries(rows),
+        TimeBasket::from_swap_payments(&rows),
+    ] {
+        assert_eq!(
+            basket.unwrap().amount_at(when).into_parts(),
+            tiny.into_parts()
+        );
+    }
+}
+
+#[test]
+fn a_small_source_keeps_its_forward_cash_on_a_distant_pillar() {
+    let a = d(2021, 1, 1);
+    let b = d(2022, 1, 1);
+    let c = d(2023, 1, 1);
+    let dc = DayCounter::Act365Fixed;
+    let rate = 330.;
+    let cash = f64::from_bits(1);
+    let basket = TimeBasket::try_from_entries([(b, cash)]).unwrap();
+    let curve = FlatForwardCurve::new(a, rate);
+    let result = basket.pv_redistribute(&[a, c], &curve, &dc).unwrap();
+    close(
+        result.amount_at(c) / (cash * rate.exp() * 0.5),
+        1.,
+        2e-15,
+        "cash on second date",
+    );
+}
+
+#[test]
+fn coupon_and_principal_fit_after_applying_the_payment_frequency() {
+    let a = d(2021, 1, 1);
+    let b = d(2021, 4, 1);
+    let dc = DayCounter::Act365Fixed;
+    let spec = FixedRateBondSpec::new(
+        a,
+        b,
+        2.,
+        Frequency::Quarterly,
+        1e308,
+        Arc::new(BitsetCalendar::null_calendar()),
+        BusinessDayConvention::Unadjusted,
+        dc.clone(),
+    );
+    let resolved = spec.resolve(a);
+    let basket = TimeBasket::<f64>::from_fixed_rate_bond(a, &dc, &resolved).unwrap();
+    close(
+        basket.amount_at(b) / 1e308,
+        1.5,
+        2e-15,
+        "quarterly coupon and principal",
+    );
 }

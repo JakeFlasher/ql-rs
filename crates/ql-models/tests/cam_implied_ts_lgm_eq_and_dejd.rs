@@ -1,4 +1,4 @@
-use ql_ad::{Dual, Real, TapeScope, TapeVar};
+use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_curves::{FlatForwardCurve, YieldTermStructure, ZeroCurve};
 use ql_math::PhiloxRng;
 use ql_math::quadrature::gauss_legendre;
@@ -2544,5 +2544,563 @@ fn conditional_equity_rejects_nonrepresentable_states() {
                 )
                 .is_err()
         );
+    }
+}
+
+fn dejd_strip_risk<T: Real>(
+    q: T,
+    c: T,
+    unit: f64,
+    two: bool,
+    numerical: bool,
+) -> Result<[T; 2], DejdError> {
+    let v = T::from_f64;
+    let rc = FlatForwardCurve::new(Date(0), v(0.032));
+    let ds = DividendYieldSpec::Flat(v(0.01));
+    let mut quotes = vec![DejdMarketPoint::from_call_price(1., q, c * unit, None)];
+    if two {
+        quotes.push(DejdMarketPoint::from_call_price(
+            1.5,
+            v(0.95),
+            v(13.5 * unit),
+            None,
+        ));
+    }
+    let cfg = DejdGridConfig {
+        space_steps: 41,
+        time_steps_per_year: 8,
+        force_fokker_planck: numerical,
+        tolerance: 1e-11,
+        log_spot_bounds: Some((-2., 2.)),
+        ..Default::default()
+    };
+    let result = DefaultableEquityJumpDiffusion::calibrate(
+        v(100. * unit),
+        &rc,
+        &ds,
+        v(if numerical { 1.2 } else { 0. }),
+        v(1.),
+        &quotes,
+        DejdBootstrapMode::Simultaneous,
+        &cfg,
+    )?;
+    let i = usize::from(two);
+    assert_eq!(result.model.spot0().val(), 100. * unit);
+    Ok([
+        result.model.h0_pillars()[i],
+        result.model.sigma_pillars()[i],
+    ])
+}
+
+#[test]
+fn dejd_calibration_preserves_call_units_in_both_solvers() {
+    for numerical in [false, true] {
+        let fit = |unit| dejd_strip_risk(0.975, 10.4, unit, true, numerical).unwrap();
+        let base = fit(1.);
+        for unit in [1e-18, 1e-150, 1e100] {
+            for (p, reference) in fit(unit).into_iter().zip(base) {
+                assert!(
+                    (p - reference).abs() < 1e-12,
+                    "scale={unit}, {p} vs {reference}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn dejd_fokker_planck_ift_retains_quote_curvature_through_the_next_strip() {
+    let (q, c) = (0.975, 10.4);
+    let (hq, hc) = (1e-4, 1e-2);
+    for two in [false, true] {
+        let jet = dejd_strip_risk(
+            Dual2::<2>::variable(q, 0),
+            Dual2::variable(c, 1),
+            1.,
+            two,
+            true,
+        )
+        .unwrap();
+        let f =
+            |dq: f64, dc: f64| dejd_strip_risk(q + hq * dq, c + hc * dc, 1., two, true).unwrap();
+        let (base, up, down, high, low) = (f(0., 0.), f(1., 0.), f(-1., 0.), f(0., 1.), f(0., -1.));
+        let (hh, hl, lh, ll) = (f(1., 1.), f(1., -1.), f(-1., 1.), f(-1., -1.));
+        let guard = TapeScope::guard_with_hessian();
+        let vars = TapeScope::with_active(|t| [t.input(q), t.input(c)]);
+        let reversed = dejd_strip_risk(vars[0], vars[1], 1., two, true).unwrap();
+        let mut tape = guard.stop().unwrap();
+        for (i, y) in jet.into_iter().enumerate() {
+            let (value, gradient, hessian) = tape.value_grad_and_hessian(&reversed[i], &vars);
+            assert!((value - y.val).abs() < 1e-12);
+            for j in 0..2 {
+                assert!((gradient[j] - y.d1[j]).abs() < 1e-10);
+                for k in 0..2 {
+                    assert!((hessian[j][k] - y.d2[j][k]).abs() < 1e-8);
+                }
+            }
+            let qq = (up[i] - 2. * base[i] + down[i]) / (hq * hq);
+            let cc = (high[i] - 2. * base[i] + low[i]) / (hc * hc);
+            let qc = (hh[i] - hl[i] - lh[i] + ll[i]) / (4. * hq * hc);
+            for (expected, actual) in [
+                (qq, y.d2[0][0]),
+                (qc, y.d2[0][1]),
+                (qc, y.d2[1][0]),
+                (cc, y.d2[1][1]),
+            ] {
+                assert!(
+                    (expected - actual).abs() < 2e-5 * expected.abs().max(1e-3),
+                    "two={two}, index={i}, {actual} vs {expected}"
+                );
+            }
+        }
+        tape.clear();
+    }
+}
+
+#[test]
+fn dejd_rejects_survival_arbitrage_at_small_probability_scales() {
+    let curve = FlatForwardCurve::new(Date(0), 0.);
+    let div = DividendYieldSpec::Flat(0.);
+    let points = [
+        DejdMarketPoint::from_call_price(1., 1e-16, 6., None),
+        DejdMarketPoint::from_call_price(2., 1e-15, 9., None),
+    ];
+    let got = DefaultableEquityJumpDiffusion::calibrate(
+        100.,
+        &curve,
+        &div,
+        0.,
+        1.,
+        &points,
+        DejdBootstrapMode::Simultaneous,
+        &DejdGridConfig::default(),
+    );
+    assert!(
+        matches!(got, Err(DejdError::CalendarArbitrage { step: 1, .. })),
+        "{got:?}"
+    );
+    assert!(
+        DejdMarketPoint::from_atm_black_vol(1., 1_f64.next_up(), 100., &curve, &div, 0.2).is_err()
+    );
+}
+
+#[test]
+fn dejd_and_cirpp_retain_one_ulp_hazard_in_forward_interval() {
+    let curve = FlatForwardCurve::new(Date(0), 0.);
+    let div = DividendYieldSpec::Flat(0.);
+    let q0 = 0.6_f64;
+    let q1 = q0.next_down();
+    let points = [
+        DejdMarketPoint::from_call_price(1., q0, 45., None),
+        DejdMarketPoint::from_call_price(2., q1, 50., None),
+    ];
+    let got = DefaultableEquityJumpDiffusion::calibrate(
+        100.,
+        &curve,
+        &div,
+        0.,
+        1.,
+        &points,
+        DejdBootstrapMode::Simultaneous,
+        &DejdGridConfig::default(),
+    )
+    .unwrap();
+    let cir = CrCirppComponent::try_new(0.5, 0.03, 0.1, 0.02, vec![1., 2.], vec![q0, q1]).unwrap();
+    let expected = (q0 - q1) / q0;
+    for h in [
+        got.model.h0_pillars()[1],
+        cir.market_hazard_rate(1.5).unwrap(),
+    ] {
+        assert!((h / expected - 1.).abs() < 1e-14, "{h} vs {expected}");
+    }
+}
+
+#[test]
+fn dejd_total_loss_limit_matches_default_time_integration_and_mass() {
+    // At constant p=0, conditional spot forwards are exp(η h T) on
+    // survival and (1−η) exp(η h t) on default at t. Integrate their
+    // Black(σ sqrt(T)) premiums against h exp(−h t) dt and the atom.
+    let curve = FlatForwardCurve::new(Date(0), 0.);
+    let div = DividendYieldSpec::Flat(0.);
+    let cfg = DejdGridConfig {
+        space_steps: 241,
+        time_steps_per_year: 96,
+        ..Default::default()
+    };
+    for (eta, reference) in [
+        (0.5, 0.120_074_090_404_466_08),
+        (0.95, 0.187_753_699_107_821_7),
+        (0.99999, 0.196_297_142_348_444_7),
+        (1., 0.196_298_871_012_415_6),
+    ] {
+        let model = DefaultableEquityJumpDiffusion::constant(1., 0.2, 0.2, 0., eta).unwrap();
+        let d = model.fokker_planck_density(&curve, &div, 1., &cfg).unwrap();
+        let mean = d.log_spots.iter().enumerate().fold(0., |sum, (i, &x)| {
+            sum + x.exp() * (d.surviving_masses[i] + (1. - eta) * d.post_default_masses[i])
+        });
+        assert!((mean - 1.).abs() < 1e-5, "eta={eta} mean={mean}");
+        if eta < 1. {
+            let post: f64 = d.post_default_masses.iter().sum();
+            assert!((post - d.default_absorbed_mass).abs() < 2e-13);
+        }
+        for call in [true, false] {
+            let fp = d.european_option_price(1., 1., 1., eta, call).unwrap();
+            let pde = model
+                .european_option_price_pde(&curve, &div, 1., 1., call, &cfg)
+                .unwrap();
+            assert!((fp - reference).abs() < 2e-5, "eta={eta} fp={fp}");
+            assert!((pde - reference).abs() < 2e-5, "eta={eta} pde={pde}");
+        }
+    }
+    let c = Dual2::<1>::from_value;
+    let dc = FlatForwardCurve::new(Date(0), c(0.));
+    let dy = DividendYieldSpec::Flat(c(0.));
+    let put = |eta| {
+        DefaultableEquityJumpDiffusion::constant(c(1.), c(0.2), c(0.2), c(0.), eta)
+            .unwrap()
+            .european_option_price_fp(&dc, &dy, c(1.), 1., false, &cfg)
+            .unwrap()
+    };
+    let active = put(Dual2::variable(1., 0));
+    assert_eq!(active.val, put(c(1.)).val);
+    // Left derivatives at total loss. At η=1 the default call has a
+    // vanishing jet, so only the surviving Black call contributes.
+    assert!(
+        (active.d1[0] - 0.172_866_787_810_723_46).abs() < 3e-5,
+        "{active:?}"
+    );
+    assert!(
+        (active.d2[0][0] - 0.078_143_792_968_654_8).abs() < 3e-5,
+        "{active:?}"
+    );
+}
+
+#[test]
+fn dejd_analytic_handles_tiny_hazard_width_and_extreme_notional() {
+    let curve = FlatForwardCurve::new(Date(0), 0.);
+    let div = DividendYieldSpec::Flat(0.);
+    let p = |r, q, h, v, call| {
+        DefaultableEquityJumpDiffusion::constant(1., h, v, 0., 1.)
+            .unwrap()
+            .analytic_option_price_p0_eta1(
+                &FlatForwardCurve::new(Date(0), r),
+                &DividendYieldSpec::Flat(q),
+                1.,
+                1.,
+                call,
+            )
+            .unwrap()
+    };
+    for call in [true, false] {
+        assert!((p(0., 0., 1e-18, 0., call) / 1e-18 - 1.).abs() < 1e-14);
+        assert!(
+            (p(0., 0., 0., 1e-200, call) / 1e-200 - 1. / std::f64::consts::TAU.sqrt()).abs()
+                < 1e-14
+        );
+    }
+    assert_eq!(p(1e-18, 0., 0., 0., true), 1e-18);
+    assert_eq!(p(0., 1e-18, 0., 0., false), 1e-18);
+    let c = Dual2::<1>::from_value;
+    let m = DefaultableEquityJumpDiffusion::constant(
+        c(1.),
+        c(0.),
+        Dual2::variable(0., 0),
+        c(0.),
+        c(1.),
+    )
+    .unwrap();
+    let price = m
+        .analytic_option_price_p0_eta1(
+            &FlatForwardCurve::new(Date(0), c(0.)),
+            &DividendYieldSpec::Flat(c(0.)),
+            c(1.),
+            1.,
+            true,
+        )
+        .unwrap();
+    assert!((price.d1[0] - 1. / std::f64::consts::TAU.sqrt()).abs() < 1e-14);
+    for (spot, rate) in [(1e200, 700.), (1e-200, -700.)] {
+        let rc = FlatForwardCurve::new(Date(0), rate);
+        let point = DejdMarketPoint::from_atm_black_vol(1., 1., spot, &rc, &div, 0.2).unwrap();
+        assert!((point.call_price / spot - 0.079_655_674_554_057_96).abs() < 1e-14);
+        let m = DefaultableEquityJumpDiffusion::constant(spot, 0., 0.2, 0., 1.).unwrap();
+        let call = m
+            .analytic_option_price_p0_eta1(&rc, &div, spot, 1., true)
+            .unwrap();
+        assert!((call / spot - if rate > 0. { 1. } else { 0. }).abs() < 1e-14);
+    }
+    let model = DefaultableEquityJumpDiffusion::constant(1e-200, 0.1, 0.2, 0.001, 1.).unwrap();
+    let h = model.hazard_rate(1., 1e200).unwrap();
+    assert!((h - 0.039_810_717_055_349_72).abs() < 1e-15);
+    let almost =
+        DefaultableEquityJumpDiffusion::constant(1., 0.1, 0., 0., 1f64.next_down()).unwrap();
+    assert!(
+        almost
+            .analytic_option_price_p0_eta1(&curve, &div, 1., 1., false)
+            .is_err()
+    );
+}
+
+#[test]
+fn dejd_strips_and_cell_averages_distinguish_neighboring_nodes() {
+    let model = DefaultableEquityJumpDiffusion::try_new(
+        1.,
+        vec![1., 2.],
+        vec![0.1, 0.2],
+        vec![0.2, 0.3],
+        0.,
+        1.,
+    )
+    .unwrap();
+    assert_eq!(model.h0_at(1.), 0.1);
+    assert_eq!(model.h0_at(1f64.next_up()), 0.2);
+    assert_eq!(model.sigma_at(1f64.next_up()), 0.3);
+    let curve = FlatForwardCurve::new(Date(0), 0.);
+    let div = DividendYieldSpec::Flat(0.);
+    let model = DefaultableEquityJumpDiffusion::constant(1., 0., 0., 0., 1.).unwrap();
+    // With no motion the discretized payoff at the kink is the exact
+    // cell average (exp(dx/2)−1−dx/2)/dx for the call, and its put dual.
+    for dx in [1e-10, 1e-15] {
+        let cfg = DejdGridConfig {
+            space_steps: 21,
+            log_spot_bounds: Some((-10. * dx, 10. * dx)),
+            ..Default::default()
+        };
+        for call in [true, false] {
+            let fp = model
+                .european_option_price_fp(&curve, &div, 1., 1., call, &cfg)
+                .unwrap();
+            let pde = model
+                .european_option_price_pde(&curve, &div, 1., 1., call, &cfg)
+                .unwrap();
+            let target = 1. / 8. + if call { dx / 48. } else { -dx / 48. };
+            assert!((fp / dx - target).abs() < 1e-15 && (pde / dx - target).abs() < 1e-15);
+        }
+    }
+}
+
+#[test]
+fn dejd_implicit_steps_preserve_exponential_moment_and_nonnegative_mass() {
+    // All 32 steps use two implicit Rannacher half-steps. With zero
+    // killing the expected spot is an eigenfunction of the generator.
+    let cfg = DejdGridConfig {
+        space_steps: 61,
+        time_steps_per_year: 32,
+        rannacher_steps: 64,
+        log_spot_bounds: Some((-2., 2.)),
+        ..Default::default()
+    };
+    let c = Dual2::<1>::from_value;
+    let div = DividendYieldSpec::Flat(c(0.));
+    for r in [-0.1, -1e-18, 0., 1e-18, 0.1] {
+        let curve = FlatForwardCurve::new(Date(0), Dual2::variable(r, 0));
+        for v in [0., 1e-9, 0.05, 0.2] {
+            let model =
+                DefaultableEquityJumpDiffusion::constant(c(1.), c(0.), c(v), c(0.), c(1.)).unwrap();
+            let d = model.fokker_planck_density(&curve, &div, 1., &cfg).unwrap();
+            let mut first = c(0.);
+            for (&x, &mass) in d.log_spots.iter().zip(&d.surviving_masses) {
+                assert!(mass.val >= 0.);
+                first += mass * x.exp();
+            }
+            let z = 1. - r / 64.;
+            let expected = z.powi(-64);
+            assert!((first.val - expected).abs() < 2e-13);
+            assert!((first.d1[0] - expected / z).abs() < 2e-12);
+            assert!(
+                (first.d2[0][0] - expected * 65. / (64. * z * z)).abs() < 5e-11,
+                "r={r} v={v} {first:?}"
+            );
+        }
+    }
+    // A fine mesh resolves diffusion at exactly the same low variance.
+    let model = DefaultableEquityJumpDiffusion::constant(1., 0., 1e-9, 0., 1.).unwrap();
+    let fine = DejdGridConfig {
+        log_spot_bounds: Some((-1e-8, 1e-8)),
+        ..cfg
+    };
+    let d = model
+        .fokker_planck_density(
+            &FlatForwardCurve::new(Date(0), 0.),
+            &DividendYieldSpec::Flat(0.),
+            1.,
+            &fine,
+        )
+        .unwrap();
+    let var = d
+        .log_spots
+        .iter()
+        .zip(&d.surviving_masses)
+        .map(|(&x, &q)| q * x * x)
+        .sum::<f64>();
+    assert!((var / 1e-18 - 1.).abs() < 1e-12);
+}
+
+#[test]
+fn shared_fx_equity_variance_keeps_exact_knot_sensitivities_and_scaled_widths() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    // Two half-intervals at σ and 2σ have total variance 2.5 σ² T.
+    for (s, t, total) in [(1e160, 1e-40, 1e280), (1e-170, 1e40, 1e-300)] {
+        let knot = t * 0.5;
+        let vols = vec![D::variable(1., 0) * s, D::variable(2., 1) * s];
+        let fx = FxBsComponent::piecewise(c(1.), vec![knot], vols.clone()).unwrap();
+        let eq = EqBsComponent::piecewise(
+            0,
+            c(1.),
+            DividendYieldSpec::Flat(c(0.)),
+            vec![knot],
+            vols.clone(),
+        )
+        .unwrap();
+        let scale = FxHestonComponent::try_with_vol_scale(
+            c(1.),
+            c(0.04),
+            c(1.),
+            c(0.04),
+            c(0.2),
+            vec![knot],
+            vols,
+        )
+        .unwrap();
+        let model = CrossAssetModel::try_new(
+            vec![ir.clone(), ir.clone()],
+            vec![fx],
+            vec![],
+            vec![],
+            vec![eq],
+            vec![],
+            CrossAssetModel::identity_correlation(4),
+        )
+        .unwrap();
+        let engine = AnalyticCrossAssetLgmEqEngine::try_native(model.clone(), 0).unwrap();
+        let check = |v: D, first: bool, second: bool| {
+            let x = v / total;
+            let (a, b) = (f64::from(first), f64::from(second));
+            assert!(
+                (x.val - 0.5 * a - 2. * b).abs() < 2e-13
+                    && (x.d1[0] - a).abs() < 2e-13
+                    && (x.d1[1] - 2. * b).abs() < 2e-13
+                    && (x.d2[0][0] - a).abs() < 2e-13
+                    && (x.d2[1][1] - b).abs() < 2e-13
+                    && x.d2[0][1].abs() < 2e-13,
+                "{s} {t} {x:?}"
+            );
+        };
+        for time in [knot, t] {
+            check(model.eq[0].variance(time), true, time == t);
+            check(scale.integrated_scale_sq(time), true, time == t);
+        }
+        for (start, end) in [(0., knot), (knot, t), (0., t)] {
+            let fx = CamImpliedFxVol::try_new(&model, 0, start).unwrap();
+            let eq = CamImpliedEqVol::try_new(&model, 0, start).unwrap();
+            for var in [
+                fx.forward_variance(end).unwrap(),
+                eq.forward_variance(end).unwrap(),
+                engine.composite_variance(start, end).unwrap(),
+            ] {
+                check(var, start == 0., end == t);
+            }
+            for vol in [
+                fx.implied_vol(end).unwrap(),
+                eq.implied_vol(end).unwrap(),
+                engine
+                    .implied_volatility(start, end, CrossAssetLgmEqPayoffMode::Native)
+                    .unwrap(),
+            ] {
+                let w = vol * (end - start).sqrt();
+                check(w * w, start == 0., end == t);
+            }
+        }
+        let curves = [
+            &FlatForwardCurve::new(Date(0), c(0.)),
+            &FlatForwardCurve::new(Date(0), c(0.)),
+        ];
+        let value = engine
+            .valuation(&curves, t, c(1.), true, CrossAssetLgmEqPayoffMode::Native)
+            .unwrap();
+        check(value.total_variance, true, true);
+    }
+}
+
+#[test]
+fn rate_shocks_at_zero_keep_both_cross_terms_in_conditional_asset_variance() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let foreign = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.)).unwrap();
+    for level in [0., 0.01] {
+        let alpha = D::variable(level, 0);
+        let domestic = IrLgm1fParametrization::from_lgm_constant(c(0.), alpha).unwrap();
+        let fx = FxBsComponent::constant(c(1.), c(0.2)).unwrap();
+        let eq = EqBsComponent::constant(0, c(1.), c(0.), c(0.2)).unwrap();
+        let mut corr = CrossAssetModel::identity_correlation(4);
+        for i in [2, 3] {
+            corr[0][i] = c(0.5);
+            corr[i][0] = c(0.5);
+        }
+        let model = CrossAssetModel::try_new(
+            vec![domestic, foreign.clone()],
+            vec![fx],
+            vec![],
+            vec![],
+            vec![eq],
+            vec![],
+            corr,
+        )
+        .unwrap();
+        let f = CamImpliedFxVol::try_new(&model, 0, 1.).unwrap();
+        let e = CamImpliedEqVol::try_new(&model, 0, 1.).unwrap();
+        let engine = AnalyticCcLgmFxOptionEngine::from_cam(&model, 0).unwrap();
+        // Integrate σ² + 2ρσα(2−u) + α²(2−u)² from u=1 to 2.
+        let exact = alpha * alpha / 3. + alpha * 0.1 + 0.04;
+        for v in [
+            f.forward_variance(2.).unwrap(),
+            e.forward_variance(2.).unwrap(),
+            engine.forward_implied_variance(1., 2.).unwrap(),
+            f.implied_vol(2.).unwrap().powf(2.),
+            e.implied_vol(2.).unwrap().powf(2.),
+        ] {
+            let err = v - exact;
+            assert!(
+                err.val.abs() < 1e-14 && err.d1[0].abs() < 1e-14 && err.d2[0][0].abs() < 1e-13,
+                "{level} {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn at_the_horizon_active_rates_preserve_the_instantaneous_asset_limit() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let ir = IrLgm1fParametrization::from_lgm_constant(c(0.), c(0.01)).unwrap();
+    for level in [0., 1e160] {
+        let v = D::variable(level, 0);
+        let fx = FxBsComponent::constant(c(1.), v).unwrap();
+        let eq = EqBsComponent::constant(0, c(1.), c(0.), v).unwrap();
+        let model = CrossAssetModel::try_new(
+            vec![ir.clone(), ir.clone()],
+            vec![fx],
+            vec![],
+            vec![],
+            vec![eq],
+            vec![],
+            CrossAssetModel::identity_correlation(4),
+        )
+        .unwrap();
+        let fx = CamImpliedFxVol::try_new(&model, 0, 1.).unwrap();
+        let eq = CamImpliedEqVol::try_new(&model, 0, 1.).unwrap();
+        for vol in [fx.implied_vol(1.).unwrap(), eq.implied_vol(1.).unwrap()] {
+            assert_eq!(vol.val, level);
+            assert_eq!(vol.d1, [1.]);
+        }
+        for var in [
+            fx.forward_variance(1.).unwrap(),
+            eq.forward_variance(1.).unwrap(),
+        ] {
+            assert_eq!(var.val, 0.);
+            assert_eq!(var.d1, [0.]);
+        }
     }
 }

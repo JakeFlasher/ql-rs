@@ -6,8 +6,12 @@
 //! use deterministic flat row-major buffers, which makes primal and reverse
 //! passes bit-for-bit reproducible.
 
-use crate::domain_passes::{CompiledMultiAssetScript, ScriptDomainError, smooth_step_c2_real};
-use ql_ad::{F64x8, Real, TapeScope};
+use crate::domain_passes::{
+    AmcTargetKind, CompiledAmcNode, CompiledMultiAssetScript, ScriptDomainError,
+    smooth_step_c2_real,
+};
+use crate::parser::normalize_zero;
+use ql_ad::{F64x8, Real, ScaledJetCoeff as Wide, TapeScope};
 use std::collections::HashMap;
 use std::ops::{Add, Div, Mul, Sub};
 use thiserror::Error;
@@ -314,9 +318,7 @@ impl SsaCompiler {
             ));
         }
         let mut c = CompileState {
-            instructions: Vec::new(),
-            memo: HashMap::new(),
-            limit: self.max_registers.min(u16::MAX as usize),
+            regs: SsaBuilder::new(self.max_registers),
             num_assets: 0,
             num_vars: 0,
             fixing_count: 0,
@@ -326,8 +328,8 @@ impl SsaCompiler {
             outputs.push(c.emit(expr, self)?);
         }
         Ok(SsaProgram {
-            registers: c.instructions.len(),
-            instructions: c.instructions,
+            registers: c.regs.instructions.len(),
+            instructions: c.regs.instructions,
             outputs,
             num_assets: c.num_assets,
             num_vars: c.num_vars,
@@ -351,7 +353,7 @@ pub fn compile_multi_asset(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum SsaKey {
+pub(crate) enum SsaKey {
     Const(u64),
     Asset(usize),
     Fixing {
@@ -381,35 +383,27 @@ enum SsaKey {
     },
 }
 
-#[inline]
-fn canonical_f64_bits(x: f64) -> u64 {
-    if x == 0.0 {
-        0.0_f64.to_bits()
-    } else if x.is_nan() {
-        f64::NAN.to_bits()
-    } else {
-        x.to_bits()
-    }
-}
-
-struct CompileState {
-    instructions: Vec<SsaOpcode>,
+// Shared by the expression and event compilers. Exercise nodes and their
+// cash prefixes need dedicated registers even for identical operands.
+pub(crate) struct SsaBuilder {
+    pub(crate) instructions: Vec<SsaOpcode>,
     memo: HashMap<SsaKey, u16>,
     limit: usize,
-    num_assets: usize,
-    num_vars: usize,
-    fixing_count: usize,
 }
 
-impl CompileState {
-    fn intern(
+impl SsaBuilder {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            instructions: Vec::new(),
+            memo: HashMap::new(),
+            limit: limit.min(u16::MAX as usize),
+        }
+    }
+
+    pub(crate) fn push_op(
         &mut self,
-        key: SsaKey,
         make: impl FnOnce(u16) -> SsaOpcode,
     ) -> Result<u16, ScriptingCompileError> {
-        if let Some(&r) = self.memo.get(&key) {
-            return Ok(r);
-        }
         let next = self.instructions.len();
         if next >= self.limit {
             return Err(ScriptingCompileError::RegisterOverflow {
@@ -419,10 +413,88 @@ impl CompileState {
         }
         let dst = next as u16;
         self.instructions.push(make(dst));
+        Ok(dst)
+    }
+
+    pub(crate) fn intern(
+        &mut self,
+        key: SsaKey,
+        make: impl FnOnce(u16) -> SsaOpcode,
+    ) -> Result<u16, ScriptingCompileError> {
+        if let Some(&reg) = self.memo.get(&key) {
+            return Ok(reg);
+        }
+        let dst = self.push_op(make)?;
         self.memo.insert(key, dst);
         Ok(dst)
     }
 
+    pub(crate) fn emit_const(&mut self, value: f64) -> Result<u16, ScriptingCompileError> {
+        if !value.is_finite() {
+            return Err(ScriptingCompileError::NonFinite("SSA constant"));
+        }
+        let v = normalize_zero(value);
+        self.intern(SsaKey::Const(v.to_bits()), |_| SsaOpcode::Const(v))
+    }
+
+    pub(crate) fn emit_asset(&mut self, slot: usize) -> Result<u16, ScriptingCompileError> {
+        self.intern(SsaKey::Asset(slot), |_| SsaOpcode::Asset(slot))
+    }
+
+    pub(crate) fn emit_barrier(
+        &mut self,
+        x: u16,
+        threshold: f64,
+        half_width: f64,
+    ) -> Result<u16, ScriptingCompileError> {
+        let threshold = normalize_zero(threshold);
+        let half_width = normalize_zero(half_width);
+        self.intern(
+            SsaKey::SmoothBarrier {
+                x,
+                threshold: threshold.to_bits(),
+                half_width: half_width.to_bits(),
+            },
+            |dst| SsaOpcode::SmoothBarrier {
+                dst,
+                x,
+                threshold,
+                half_width,
+            },
+        )
+    }
+
+    pub(crate) fn emit_step(
+        &mut self,
+        x: u16,
+        threshold: u16,
+        half_width: f64,
+    ) -> Result<u16, ScriptingCompileError> {
+        let half_width = normalize_zero(half_width);
+        self.intern(
+            SsaKey::SmoothStep {
+                x,
+                threshold,
+                half_width: half_width.to_bits(),
+            },
+            |dst| SsaOpcode::SmoothStep {
+                dst,
+                x,
+                threshold,
+                half_width,
+            },
+        )
+    }
+}
+
+struct CompileState {
+    regs: SsaBuilder,
+    num_assets: usize,
+    num_vars: usize,
+    fixing_count: usize,
+}
+
+impl CompileState {
     fn emit(
         &mut self,
         e: &MultiAssetExpr,
@@ -430,10 +502,7 @@ impl CompileState {
     ) -> Result<u16, ScriptingCompileError> {
         // Fold a known subtree into one register before emitting its operands.
         if let Some(value) = fold_constant(e, cfg) {
-            let value = if value == 0.0 { 0.0 } else { value };
-            return self.intern(SsaKey::Const(canonical_f64_bits(value)), |_| {
-                SsaOpcode::Const(value)
-            });
+            return self.regs.emit_const(value);
         }
         match e {
             MultiAssetExpr::Const(_) | MultiAssetExpr::Constant(_) => {
@@ -441,11 +510,11 @@ impl CompileState {
             }
             MultiAssetExpr::Spot => {
                 self.num_assets = self.num_assets.max(1);
-                self.intern(SsaKey::Asset(0), |_| SsaOpcode::Asset(0))
+                self.regs.emit_asset(0)
             }
             MultiAssetExpr::Asset(i) => {
                 self.num_assets = self.num_assets.max(slot_count(*i)?);
-                self.intern(SsaKey::Asset(*i), |_| SsaOpcode::Asset(*i))
+                self.regs.emit_asset(*i)
             }
             MultiAssetExpr::Fixing { asset, fixing } => {
                 if cfg.historical.get(*asset, *fixing).is_some() {
@@ -454,7 +523,7 @@ impl CompileState {
                 }
                 self.num_assets = self.num_assets.max(slot_count(*asset)?);
                 self.fixing_count = self.fixing_count.max(slot_count(*fixing)?);
-                self.intern(
+                self.regs.intern(
                     SsaKey::Fixing {
                         asset: *asset,
                         fixing: *fixing,
@@ -471,11 +540,11 @@ impl CompileState {
                 }
                 // Future observations use the live asset.
                 self.num_assets = self.num_assets.max(slot_count(*asset)?);
-                self.intern(SsaKey::Asset(*asset), |_| SsaOpcode::Asset(*asset))
+                self.regs.emit_asset(*asset)
             }
             MultiAssetExpr::Var(i) => {
                 self.num_vars = self.num_vars.max(slot_count(*i)?);
-                self.intern(SsaKey::Var(*i), |_| SsaOpcode::Var(*i))
+                self.regs.intern(SsaKey::Var(*i), |_| SsaOpcode::Var(*i))
             }
             MultiAssetExpr::Add(a, b) => self.bin(
                 a,
@@ -521,19 +590,23 @@ impl CompileState {
             ),
             MultiAssetExpr::Ln(x) => {
                 let rx = self.emit(x, cfg)?;
-                self.intern(SsaKey::Ln(rx), |dst| SsaOpcode::Ln { dst, x: rx })
+                self.regs
+                    .intern(SsaKey::Ln(rx), |dst| SsaOpcode::Ln { dst, x: rx })
             }
             MultiAssetExpr::Exp(x) => {
                 let rx = self.emit(x, cfg)?;
-                self.intern(SsaKey::Exp(rx), |dst| SsaOpcode::Exp { dst, x: rx })
+                self.regs
+                    .intern(SsaKey::Exp(rx), |dst| SsaOpcode::Exp { dst, x: rx })
             }
             MultiAssetExpr::Sqrt(x) => {
                 let rx = self.emit(x, cfg)?;
-                self.intern(SsaKey::Sqrt(rx), |dst| SsaOpcode::Sqrt { dst, x: rx })
+                self.regs
+                    .intern(SsaKey::Sqrt(rx), |dst| SsaOpcode::Sqrt { dst, x: rx })
             }
             MultiAssetExpr::Abs(x) => {
                 let rx = self.emit(x, cfg)?;
-                self.intern(SsaKey::Abs(rx), |dst| SsaOpcode::Abs { dst, x: rx })
+                self.regs
+                    .intern(SsaKey::Abs(rx), |dst| SsaOpcode::Abs { dst, x: rx })
             }
             MultiAssetExpr::Barrier {
                 x,
@@ -546,21 +619,7 @@ impl CompileState {
                     ));
                 }
                 let x = self.emit(x, cfg)?;
-                let threshold = if *threshold == 0.0 { 0.0 } else { *threshold };
-                let half_width = if *half_width == 0.0 { 0.0 } else { *half_width };
-                self.intern(
-                    SsaKey::SmoothBarrier {
-                        x,
-                        threshold: canonical_f64_bits(threshold),
-                        half_width: canonical_f64_bits(half_width),
-                    },
-                    |dst| SsaOpcode::SmoothBarrier {
-                        dst,
-                        x,
-                        threshold,
-                        half_width,
-                    },
-                )
+                self.regs.emit_barrier(x, *threshold, *half_width)
             }
             MultiAssetExpr::SmoothStep {
                 x,
@@ -572,20 +631,7 @@ impl CompileState {
                 }
                 let x = self.emit(x, cfg)?;
                 let th = self.emit(threshold, cfg)?;
-                let half_width = if *half_width == 0.0 { 0.0 } else { *half_width };
-                self.intern(
-                    SsaKey::SmoothStep {
-                        x,
-                        threshold: th,
-                        half_width: canonical_f64_bits(half_width),
-                    },
-                    |dst| SsaOpcode::SmoothStep {
-                        dst,
-                        x,
-                        threshold: th,
-                        half_width,
-                    },
-                )
+                self.regs.emit_step(x, th, *half_width)
             }
         }
     }
@@ -603,7 +649,7 @@ impl CompileState {
     {
         let ra = self.emit(a, cfg)?;
         let rb = self.emit(b, cfg)?;
-        self.intern(key(ra, rb), |dst| op(dst, ra, rb))
+        self.regs.intern(key(ra, rb), |dst| op(dst, ra, rb))
     }
 }
 
@@ -667,26 +713,191 @@ pub(crate) fn smooth_barrier<T: Real>(x: T, threshold: T, half_width: f64) -> T 
     smooth_step_c2_real(x, threshold, half_width, false)
 }
 
+// A rounded exercise weight may equal one before the end of the band.
+// Compute that small survival tail from the opposite direction.
 #[inline]
-pub(crate) fn smooth_barrier_grad(x: f64, threshold: f64, half_width: f64) -> f64 {
-    if half_width <= 0.0 {
-        return 0.0;
-    }
-    let u = (x - threshold) / half_width;
-    if u <= -1.0 || u >= 1.0 {
-        0.0
+pub(crate) fn survival_weight<T: Real>(diff: T, half_width: f64, exercise: T) -> T {
+    if half_width > 0. && diff.val() > 0.5 * half_width {
+        smooth_barrier(T::zero(), diff, half_width)
     } else {
-        let one_minus_u2 = 1.0 - u * u;
-        (15.0 / 16.0) * one_minus_u2 * one_minus_u2 / half_width
+        T::one() - exercise
+    }
+}
+
+#[inline]
+pub(crate) fn exercise_pair<T: Real>(diff: T, half_width: f64) -> (T, T) {
+    let w = smooth_barrier(diff, T::zero(), half_width);
+    (w, survival_weight(diff, half_width, w))
+}
+
+#[inline]
+fn smooth_barrier_slope(diff: f64, half_width: f64) -> f64 {
+    if diff.abs() >= half_width {
+        return 0.;
+    }
+    let t = (half_width - diff.abs()) / half_width * 0.5;
+    let z = t * (1. - t);
+    15. * z * z
+}
+
+#[inline]
+pub(crate) fn smooth_barrier_vjp(diff: f64, half_width: f64, seed: f64) -> f64 {
+    let slope = smooth_barrier_slope(diff, half_width);
+    if slope == 0. || seed == 0. {
+        return 0.;
+    }
+    let g = slope / half_width;
+    if g.is_normal() {
+        seed * g
+    } else {
+        (Wide::from_f64(slope) * seed / half_width).to_f64()
+    }
+}
+
+// Source registers are already validated. A single rounded addition
+// suffices for two contributions. Keep low parts only for shared parents.
+pub(crate) struct Adjoints<T> {
+    high: Vec<T>,
+    index: Vec<usize>,
+    low: Vec<T>,
+}
+impl<T: Copy + Default + Add<Output = T> + Sub<Output = T> + std::ops::AddAssign> Adjoints<T> {
+    pub(crate) fn new(script: &CompiledMultiAssetScript) -> Self {
+        let n = script.ssa.registers;
+        let mut uses = vec![0usize; n];
+        let mut bump = |reg: u16| uses[reg as usize] += 1;
+        use SsaOpcode::*;
+        for op in &script.ssa.instructions {
+            match *op {
+                Add { a, b, .. }
+                | Sub { a, b, .. }
+                | Mul { a, b, .. }
+                | Div { a, b, .. }
+                | Min { a, b, .. }
+                | Max { a, b, .. }
+                | SmoothStep {
+                    x: a, threshold: b, ..
+                }
+                | Exercise {
+                    intrinsic: a,
+                    continuation: b,
+                    ..
+                } => {
+                    bump(a);
+                    bump(b);
+                }
+                SmoothBarrier { x, .. }
+                | Ln { x, .. }
+                | Exp { x, .. }
+                | Abs { x, .. }
+                | Sqrt { x, .. } => bump(x),
+                _ => {}
+            }
+        }
+        // Basis registers receive both continuation and training seeds.
+        for node in &script.amc_nodes {
+            for &r in &node.basis_regs {
+                uses[r as usize] += 2;
+            }
+            if let AmcTargetKind::DirectReg(target) = node.target_kind {
+                uses[target as usize] += 1;
+            }
+            if let AmcTargetKind::ExerciseFuture {
+                alive_before_reg, ..
+            } = node.target_kind
+            {
+                uses[alive_before_reg as usize] += 1;
+            }
+        }
+        let mut active = 0;
+        for (i, u) in uses.iter_mut().enumerate() {
+            if *u > 2 && !matches!(script.ssa.instructions.get(i), Some(Const(_) | Var(_))) {
+                *u = active;
+                active += 1;
+            } else {
+                *u = usize::MAX;
+            }
+        }
+        Self {
+            high: vec![T::default(); n],
+            index: uses,
+            low: vec![T::default(); active],
+        }
+    }
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.high.fill(T::default());
+        self.low.fill(T::default());
+    }
+    #[inline]
+    pub(crate) fn value(&self, r: usize) -> T {
+        let k = self.index[r];
+        if k == usize::MAX {
+            self.high[r]
+        } else {
+            self.high[r] + self.low[k]
+        }
+    }
+    #[inline]
+    pub(crate) fn add(&mut self, r: usize, seed: T) {
+        let prior = self.high[r];
+        let total = prior + seed;
+        self.high[r] = total;
+        let k = self.index[r];
+        if k != usize::MAX {
+            let v = total - prior;
+            self.low[k] += (prior - (total - v)) + (seed - v);
+        }
     }
 }
 
 impl SsaProgram {
     pub fn validate(&self) -> Result<(), ScriptingCompileError> {
-        self.validate_with_continuations(0)
+        self.validate_with_continuations(0, None)
     }
 
-    fn validate_with_continuations(&self, external: usize) -> Result<(), ScriptingCompileError> {
+    fn valid_amc_target(&self, node: &CompiledAmcNode, defined: impl Fn(u16) -> bool) -> bool {
+        if !finite_nonnegative(node.half_width)
+            || node.basis_regs.is_empty()
+            || !node.basis_regs.iter().copied().all(&defined)
+        {
+            return false;
+        }
+        let AmcTargetKind::ExerciseFuture {
+            pv_before_reg,
+            alive_before_reg,
+            exercise_payoff_reg,
+            weight_reg,
+        } = node.target_kind
+        else {
+            return matches!(node.target_kind, AmcTargetKind::DirectReg(target) if defined(target));
+        };
+        // A mask must select this exercise's payoff-minus-continuation barrier.
+        let Some(SsaOpcode::SmoothBarrier {
+            dst,
+            x,
+            threshold: 0.,
+            half_width,
+        }) = self.instructions.get(weight_reg as usize)
+        else {
+            return false;
+        };
+        defined(pv_before_reg)
+            && matches!(self.instructions.get(pv_before_reg as usize), Some(SsaOpcode::Add { dst,.. }) if *dst == pv_before_reg)
+            && defined(alive_before_reg)
+            && defined(exercise_payoff_reg)
+            && weight_reg > node.dst_reg
+            && *dst == weight_reg
+            && *half_width == node.half_width
+            && matches!(self.instructions.get(*x as usize), Some(SsaOpcode::Sub { dst, a, b })
+                if dst == x && *a == exercise_payoff_reg && *b == node.dst_reg)
+    }
+
+    pub(crate) fn validate_with_continuations(
+        &self,
+        external: usize,
+        script: Option<&CompiledMultiAssetScript>,
+    ) -> Result<(), ScriptingCompileError> {
         if self.registers == 0 || self.outputs.is_empty() {
             return Err(ScriptingCompileError::InvalidInput(
                 "empty SSA program".into(),
@@ -697,6 +908,8 @@ impl SsaProgram {
                 "register count out of range".into(),
             ));
         }
+        let amc = script.filter(|s| s.has_amc_nodes());
+        let mut next_node = 0;
         let mut written = vec![false; self.registers];
         for (pc, op) in self.instructions.iter().enumerate() {
             let defined = |r: u16| written.get(r as usize) == Some(&true);
@@ -735,7 +948,25 @@ impl SsaProgram {
                     dst as usize,
                     defined(x) && defined(threshold) && finite_nonnegative(half_width),
                 ),
-                SsaOpcode::Continuation { dst, .. } => (dst as usize, true),
+                SsaOpcode::Continuation { dst, continuation } => {
+                    if let Some(script) = amc {
+                        // The coefficients and their pullbacks are indexed in declaration order.
+                        let valid = script.amc_nodes.get(next_node).is_some_and(|node| {
+                            node.id as usize == next_node
+                                && node.id == continuation
+                                && node.dst_reg == dst
+                                && node.event_idx < script.num_events
+                                && self.valid_amc_target(node, defined)
+                        });
+                        if !valid {
+                            return Err(ScriptingCompileError::InvalidInput(format!(
+                                "invalid AMC node at pc {pc}"
+                            )));
+                        }
+                        next_node += 1;
+                    }
+                    (dst as usize, true)
+                }
                 SsaOpcode::Exercise {
                     dst,
                     intrinsic,
@@ -754,6 +985,11 @@ impl SsaProgram {
                 )));
             }
             written[dst] = true;
+        }
+        if amc.is_some_and(|s| next_node != s.amc_nodes.len()) {
+            return Err(ScriptingCompileError::InvalidInput(
+                "unbound AMC node".into(),
+            ));
         }
         if self
             .outputs
@@ -785,7 +1021,7 @@ impl SsaProgram {
         continuation_vals: Option<&[f64]>,
         fixings: Option<&HistoricalFixings>,
     ) -> Result<Vec<Vec<f64>>, ScriptingCompileError> {
-        self.validate_with_continuations(continuation_vals.map_or(0, <[f64]>::len))?;
+        self.validate_with_continuations(continuation_vals.map_or(0, <[f64]>::len), None)?;
         let n = assets.first().map_or(0, |x| x.len());
         if n == 0 || assets.iter().any(|x| x.len() != n) {
             return Err(ScriptingCompileError::InvalidPath(
@@ -906,8 +1142,8 @@ impl SsaProgram {
                         let cv = continuation_vals
                             .and_then(|cont| cont.get(continuation as usize).copied())
                             .unwrap_or_else(|| regs[continuation as usize][i]);
-                        let w = smooth_barrier(iv - cv, 0.0, half_width);
-                        regs[dst as usize][i] = w * iv + (1.0 - w) * cv;
+                        let (w, survive) = exercise_pair(iv - cv, half_width);
+                        regs[dst as usize][i] = w * iv + survive * cv;
                     }
                 }
             }
@@ -960,14 +1196,219 @@ impl SsaProgram {
     }
 }
 
-/// Return the fitted coefficients and the lower Cholesky factor reused by the VJP.
+/// LDLᵀ solve in units X = phi / D and t = y / u. Keeping the solve
+/// in these units avoids re-expanding a possibly unrepresentable factor.
+pub(crate) struct RidgeFit<T> {
+    factor: Vec<T>,
+    beta: Vec<T>,
+    scales: Vec<f64>,
+    column: Option<Column>,
+    response_scale: f64,
+}
+
+fn regression_scale(peak: f64, rows: usize) -> f64 {
+    let square = peak * peak;
+    // An accepted pivot can be ε times a column's squared norm. Keep it
+    // normal so the ratio of a large off-diagonal to that pivot can fit.
+    if peak == 0.
+        || ((square * f64::EPSILON).is_normal() && (square * (rows as f64 + 1.)).is_finite())
+    {
+        1.
+    } else {
+        // A binary scale also preserves a one-tick difference between observations.
+        f64::from_bits(peak.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE)
+    }
+}
+
+// For one unregularized column, beta = x'y / x'x. The residual
+// y_i - x_i beta must survive even when x_i/x_p or beta would underflow.
+// Center it on the largest pivot via u_i = x_i/x_p, d_i = y_i - u_i y_p.
+// The residual is d_i - u_i (u'd / u'u).
+struct Column {
+    pivot: usize,
+    norm: Wide,
+    beta: Wide,
+    correction: Wide,
+}
+
+impl Column {
+    fn coordinates<T: Real>(x: &[T], y: &[T], i: usize, p: usize) -> (Wide, Wide) {
+        let (xi, t) = (x[i].val(), y[i].val());
+        let (xp, yp) = (x[p].val(), y[p].val());
+        if xi == xp {
+            return (Wide::from_f64(1.), Wide::from_f64(t) - Wide::from_f64(yp));
+        }
+        let det = Wide::from_f64(xp) * t - Wide::from_f64(xi) * yp;
+        (Wide::from_f64(xi) / xp, det / xp)
+    }
+
+    fn fit<T: Real>(phi: &[T], y: &[T], p: usize) -> Self {
+        let xp = phi[p].val();
+        let mut norm = Wide::ZERO;
+        let mut dot = Wide::ZERO;
+        let mut diff = Wide::ZERO;
+        for i in 0..phi.len() {
+            let (u, d) = Self::coordinates(phi, y, i, p);
+            norm = norm + u * u;
+            dot = dot + u * y[i].val();
+            diff = diff + u * d;
+        }
+        Self {
+            pivot: p,
+            norm: norm * xp * xp,
+            beta: dot / norm / xp,
+            correction: diff / norm,
+        }
+    }
+
+    fn residual(&self, x: &[f64], y: &[f64], i: usize) -> Wide {
+        let (u, d) = Self::coordinates(x, y, i, self.pivot);
+        d - u * self.correction
+    }
+
+    fn pullback(
+        &self,
+        phi: &[f64],
+        y: &[f64],
+        seed: RidgeSeed<'_>,
+    ) -> Result<(Vec<f64>, Vec<f64>), ScriptingCompileError> {
+        let (v, projected) = match seed {
+            RidgeSeed::Fitted(b) => {
+                let col = Self::fit(phi, b, self.pivot);
+                (col.beta, Some((col, b)))
+            }
+            RidgeSeed::ScaledCoefficients(b) => {
+                if b.len() != 1 || !b[0].is_finite() {
+                    return Err(ScriptingCompileError::NonFinite("ridge beta VJP adjoint"));
+                }
+                (Wide::from_f64(b[0]) * phi[self.pivot] / self.norm, None)
+            }
+        };
+        let mut dx = Vec::with_capacity(phi.len());
+        let mut dy = Vec::with_capacity(phi.len());
+        for (i, &x) in phi.iter().enumerate() {
+            let by = v * x;
+            let db = projected
+                .as_ref()
+                .map_or(-by, |(col, b)| col.residual(phi, b, i));
+            dx.push((db * self.beta + self.residual(phi, y, i) * v).to_f64());
+            dy.push(by.to_f64());
+        }
+        checked_pullback(dx, dy)
+    }
+}
+
+impl<T: Real> RidgeFit<T> {
+    fn fitted(&self, phi: &[T], y: &[T], row: usize, ridge: f64) -> T {
+        let k = self.beta.len();
+        if ridge == 0. && y.len() == k {
+            // After the rank check, the in-sample projector is the identity.
+            return y[row];
+        }
+        if let Some(col) = &self.column {
+            let scaled = (phi[row] / phi[col.pivot]) * self.beta[0];
+            return (scaled - scaled.val()) * self.response_scale
+                + (col.beta * phi[row].val()).to_f64();
+        }
+        let mut value = T::zero();
+        for j in 0..k {
+            let x = phi[row * k + j];
+            let u = if self.scales[j] == 1. {
+                x
+            } else {
+                x / self.scales[j]
+            };
+            value += u * self.beta[j];
+        }
+        if self.response_scale == 1. {
+            value
+        } else {
+            value * self.response_scale
+        }
+    }
+}
+
+impl RidgeFit<f64> {
+    pub(crate) fn coefficients(&self) -> Result<Vec<f64>, ScriptingCompileError> {
+        if let Some(col) = &self.column {
+            let b = col.beta.to_f64();
+            return b
+                .is_finite()
+                .then(|| vec![b])
+                .ok_or(ScriptingCompileError::NonFinite("regression solution"));
+        }
+        self.beta
+            .iter()
+            .zip(&self.scales)
+            .map(|(&b, &s)| {
+                let b = if s == self.response_scale {
+                    b
+                } else {
+                    let ratio = Wide::from_f64(self.response_scale) / Wide::from_f64(s);
+                    ql_ad::sum_products(&[(ratio, [b])])
+                };
+                b.all_lanes_finite()
+                    .then_some(b)
+                    .ok_or(ScriptingCompileError::NonFinite("regression solution"))
+            })
+            .collect()
+    }
+}
+
+// A small positive Gram determinant can come entirely from roundoff.
+// Test rank on the original columns by pivoted Gram-Schmidt. Keep this
+// primal-only check independent of the fit and its AD tape.
+fn check_design_rank<T: Real>(
+    phi: &[T],
+    scales: &[f64],
+    n: usize,
+) -> Result<(), ScriptingCompileError> {
+    let k = scales.len();
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    let mut q = Vec::<f64>::new();
+    q.try_reserve_exact(phi.len())
+        .map_err(|_| ScriptingCompileError::InvalidInput("ridge matrix too large".into()))?;
+    for (j, scale) in scales.iter().enumerate() {
+        q.extend(phi.chunks_exact(k).map(|row| row[j].val() / scale));
+    }
+    let mut cols: Vec<_> = q.chunks_exact_mut(n).collect();
+    for col in &mut cols {
+        let length = dot(col, col).sqrt();
+        for x in col.iter_mut() {
+            *x /= length;
+        }
+    }
+    while !cols.is_empty() {
+        let mut largest = 0.;
+        let mut pivot = 0;
+        for (i, col) in cols.iter().enumerate() {
+            let norm = dot(col, col);
+            if norm > largest {
+                largest = norm;
+                pivot = i;
+            }
+        }
+        if largest <= f64::EPSILON * k as f64 {
+            return Err(ScriptingCompileError::SingularRegression);
+        }
+        let u = cols.swap_remove(pivot);
+        for col in &mut cols {
+            let projection = dot(col, u) / largest;
+            for (x, y) in col.iter_mut().zip(u.iter()) {
+                *x -= projection * y;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn fit_ridge<T: Real>(
     phi: &[T],
     y: &[T],
     n_rows: usize,
     k: usize,
     ridge: f64,
-) -> Result<(Vec<T>, Vec<T>), ScriptingCompileError> {
+) -> Result<RidgeFit<T>, ScriptingCompileError> {
     if n_rows == 0
         || k == 0
         || n_rows.checked_mul(k) != Some(phi.len())
@@ -981,43 +1422,123 @@ pub(crate) fn fit_ridge<T: Real>(
     if phi.iter().chain(y).any(|p| !p.all_lanes_finite()) {
         return Err(ScriptingCompileError::NonFinite("regression input"));
     }
+    if ridge == 0. && k > n_rows {
+        return Err(ScriptingCompileError::SingularRegression);
+    }
+    let peak = y.iter().fold(0_f64, |m, v| m.max(v.val().abs()));
+    let response_scale = regression_scale(peak, n_rows);
+    if k == 1 && ridge == 0. {
+        let p = (1..n_rows).fold(0, |p, i| {
+            if phi[i].val().abs() > phi[p].val().abs() {
+                i
+            } else {
+                p
+            }
+        });
+        if phi[p].val() == 0. {
+            return Err(ScriptingCompileError::SingularRegression);
+        }
+        let col = Column::fit(phi, y, p);
+        // Keep active variables in relative units: rescaling every entry of
+        // a constant column cannot move (or differentiate) the fit.
+        let mut norm = T::zero();
+        let mut dot = T::zero();
+        for (&x, &t) in phi.iter().zip(y) {
+            let u = x / phi[p];
+            norm += u * u;
+            dot += u * (t / response_scale);
+        }
+        let scaled = dot / norm;
+        let beta = (scaled - scaled.val()) + (col.beta * phi[p].val() / response_scale).to_f64();
+        if !beta.all_lanes_finite() {
+            return Err(ScriptingCompileError::NonFinite("regression solution"));
+        }
+        return Ok(RidgeFit {
+            factor: Vec::new(),
+            beta: vec![beta],
+            scales: vec![phi[p].val()],
+            column: Some(col),
+            response_scale,
+        });
+    }
     let too_large = || ScriptingCompileError::InvalidInput("ridge matrix too large".into());
     let len = k.checked_mul(k).ok_or_else(too_large)?;
-    let mut lower = Vec::new();
-    lower.try_reserve_exact(len).map_err(|_| too_large())?;
-    lower.resize(len, T::zero());
+    let mut factor = Vec::new();
+    factor.try_reserve_exact(len).map_err(|_| too_large())?;
+    factor.resize(len, T::zero());
+    // Leave headroom for all accepted pivots and sums of squares.
+    let mut scales = vec![ridge.sqrt(); k];
+    for row in phi.chunks_exact(k) {
+        for (scale, value) in scales.iter_mut().zip(row) {
+            *scale = scale.max(value.val().abs());
+        }
+    }
+    for scale in &mut scales {
+        *scale = regression_scale(*scale, n_rows);
+    }
     let mut rhs = vec![T::zero(); k];
+    let mut scaled = vec![T::zero(); k];
     for (row, &target) in phi.chunks_exact(k).zip(y) {
+        let target = if response_scale == 1. {
+            target
+        } else {
+            target / response_scale
+        };
         for i in 0..k {
-            rhs[i] += row[i] * target;
+            scaled[i] = if scales[i] == 1. {
+                row[i]
+            } else {
+                row[i] / scales[i]
+            };
+            rhs[i] += scaled[i] * target;
             for j in 0..=i {
-                lower[i * k + j] += row[i] * row[j];
+                factor[i * k + j] += scaled[i] * scaled[j];
             }
         }
     }
     for i in 0..k {
-        lower[i * k + i] += T::from_f64(ridge);
+        factor[i * k + i] += T::from_f64(ridge / scales[i] / scales[i]);
     }
 
-    // Cholesky needs only the lower triangle and can overwrite it in place.
+    // Factor X'X + λD⁻² as L U with U = diag(pivots) Lᵀ. Store L below
+    // the diagonal and U on and above it. Keeping the original pivots
+    // avoids a square root and two rounded divisions at an exercise tie.
+    let mut normalized_det = 1.;
     for i in 0..k {
         for j in 0..=i {
-            let mut s = lower[i * k + j];
+            let mut s = factor[i * k + j];
             for m in 0..j {
-                s -= lower[i * k + m] * lower[j * k + m];
+                s -= factor[i * k + m] * factor[m * k + j];
             }
-            lower[i * k + j] = if i == j {
-                if !s.all_lanes_finite() || s.val() <= 1e-14 {
+            factor[i * k + j] = if i == j {
+                // Compare the residual to this column's original squared norm.
+                let original = factor[i * k + i].val();
+                let tol = f64::EPSILON * k as f64 * original;
+                if !s.all_lanes_finite() || s.val() <= tol {
                     return Err(ScriptingCompileError::SingularRegression);
                 }
-                s.sqrt()
+                normalized_det *= s.val() / original;
+                s
             } else {
-                s / lower[j * k + j]
+                factor[j * k + i] = s;
+                s / factor[j * k + j]
             };
         }
     }
-    let beta = cholesky_solve_from_factor(&lower, rhs)?;
-    Ok((beta, lower))
+    // Product of relative pivots = determinant of the normalized Gram
+    // matrix. An earlier small pivot can amplify errors in later ones.
+    let uncertain = (8. * f64::EPSILON) * (n_rows as f64 + k as f64) * (k as f64).powi(2);
+    if ridge == 0. && normalized_det <= uncertain {
+        check_design_rank(phi, &scales, n_rows)?;
+    }
+    let beta = solve_ridge_factor(&factor, rhs)?;
+    Ok(RidgeFit {
+        factor,
+        beta,
+        scales,
+        column: None,
+        response_scale,
+    })
 }
 
 /// Deterministic ridge least-squares solve. `phi` is row-major `n_rows × k`.
@@ -1028,7 +1549,7 @@ pub fn ridge_regression(
     k: usize,
     ridge: f64,
 ) -> Result<Vec<f64>, ScriptingCompileError> {
-    fit_ridge(phi, y, n_rows, k, ridge).map(|(beta, _)| beta)
+    fit_ridge(phi, y, n_rows, k, ridge)?.coefficients()
 }
 
 /// Reverse VJP for ridge regression. Returns `(bar_phi, bar_y)` for an
@@ -1049,85 +1570,127 @@ pub fn regression_vjp(
     if bar_fitted.iter().any(|v| !v.is_finite()) {
         return Err(ScriptingCompileError::NonFinite("regression VJP adjoint"));
     }
-    let (beta, lower) = fit_ridge(phi, y, n_rows, k, ridge)?;
-    let mut rhs = vec![0.0; k];
-    for (row, &bar) in phi.chunks_exact(k).zip(bar_fitted) {
-        for i in 0..k {
-            rhs[i] += row[i] * bar;
+    let fit = fit_ridge(phi, y, n_rows, k, ridge)?;
+    if ridge == 0. && n_rows == k {
+        return Ok((vec![0.; phi.len()], bar_fitted.to_vec()));
+    }
+    fit.pullback(phi, y, RidgeSeed::Fitted(bar_fitted))
+}
+
+pub(crate) enum RidgeSeed<'a> {
+    Fitted(&'a [f64]),
+    ScaledCoefficients(&'a [f64]),
+}
+
+impl RidgeFit<f64> {
+    /// Seed the coefficient pullback in the same basis as the cached factor.
+    pub(crate) fn coefficient_seed(&self, j: usize, bar: f64, feature: f64) -> f64 {
+        let scale = self.scales[j];
+        if scale == 1. {
+            return bar * feature;
+        }
+        let x = feature / scale;
+        if x.is_normal() {
+            bar * x
+        } else {
+            (Wide::from_f64(bar) * feature / scale).to_f64()
         }
     }
-    let v = cholesky_solve_from_factor(&lower, rhs)?;
-    let mut bar_phi = vec![0.0; phi.len()];
-    let mut bar_y = vec![0.0; n_rows];
-    for row in 0..n_rows {
-        let fitted = (0..k).map(|j| phi[row * k + j] * beta[j]).sum::<f64>();
-        let phiv = (0..k).map(|j| phi[row * k + j] * v[j]).sum::<f64>();
-        bar_y[row] += phiv;
-        for j in 0..k {
-            bar_phi[row * k + j] += (bar_fitted[row] - phiv) * beta[j] + (y[row] - fitted) * v[j];
+
+    pub(crate) fn pullback(
+        &self,
+        phi: &[f64],
+        y: &[f64],
+        seed: RidgeSeed<'_>,
+    ) -> Result<(Vec<f64>, Vec<f64>), ScriptingCompileError> {
+        if let Some(col) = &self.column {
+            return col.pullback(phi, y, seed);
         }
+        let k = self.beta.len();
+        let mut rhs = vec![0.; k];
+        let (bar_fitted, unit) = match seed {
+            RidgeSeed::Fitted(adj) => {
+                let peak = adj.iter().fold(0_f64, |m, b| m.max(b.abs()));
+                let unit = regression_scale(peak, y.len());
+                for (row, &bar) in phi.chunks_exact(k).zip(adj) {
+                    let b = bar / unit;
+                    for i in 0..k {
+                        rhs[i] += (row[i] / self.scales[i]) * b;
+                    }
+                }
+                (Some(adj), unit)
+            }
+            RidgeSeed::ScaledCoefficients(adj) => {
+                if adj.len() != k || adj.iter().any(|b| !b.is_finite()) {
+                    return Err(ScriptingCompileError::NonFinite("ridge beta VJP adjoint"));
+                }
+                let peak = adj.iter().fold(0_f64, |m, b| m.max(b.abs()));
+                let unit = regression_scale(peak, y.len());
+                for (b, a) in rhs.iter_mut().zip(adj) {
+                    *b = a / unit;
+                }
+                (None, unit)
+            }
+        };
+        // v = (X'X + ridge D^-2)^-1 rhs. The same implicit derivative
+        // applies to both seeds, with a direct X beta term for fitted values.
+        let v = solve_ridge_factor(&self.factor, rhs)?;
+        let mut bar_phi = vec![0.; phi.len()];
+        let mut bar_y = vec![0.; y.len()];
+        for (i, row) in phi.chunks_exact(k).enumerate() {
+            let mut fitted = 0.;
+            let mut phiv = 0.;
+            for j in 0..k {
+                let x = row[j] / self.scales[j];
+                fitted += x * self.beta[j];
+                phiv += x * v[j];
+            }
+            bar_y[i] = phiv * unit;
+            let direct = bar_fitted.map_or(0., |bar| bar[i] / unit);
+            let residual = y[i] / self.response_scale - fitted;
+            for j in 0..k {
+                let g = (direct - phiv) * self.beta[j] + residual * v[j];
+                bar_phi[i * k + j] = if self.response_scale == self.scales[j] {
+                    g * unit
+                } else {
+                    let scale =
+                        Wide::from_f64(self.response_scale) / Wide::from_f64(self.scales[j]);
+                    ql_ad::sum_products(&[(scale, [g, unit])])
+                };
+            }
+        }
+        checked_pullback(bar_phi, bar_y)
     }
-    if bar_phi.iter().any(|g| !g.is_finite()) || bar_y.iter().any(|g| !g.is_finite()) {
+}
+
+fn checked_pullback(
+    bar_phi: Vec<f64>,
+    bar_y: Vec<f64>,
+) -> Result<(Vec<f64>, Vec<f64>), ScriptingCompileError> {
+    if bar_phi.iter().chain(&bar_y).any(|g| !g.is_finite()) {
         return Err(ScriptingCompileError::NonFinite("regression VJP output"));
     }
     Ok((bar_phi, bar_y))
 }
 
-/// Reverse VJP for ridge regression with respect to an upstream adjoint `bar_beta`
-/// directly on the fitted regression vector `beta = (Phi^T Phi + ridge I)^{-1} Phi^T y`,
-/// reusing the cached Cholesky factor `lower`. Returns `(bar_phi, bar_y)`.
-pub(crate) fn ridge_beta_vjp(
-    phi: &[f64],
-    y: &[f64],
-    beta: &[f64],
-    lower: &[f64],
-    bar_beta: &[f64],
-    n_rows: usize,
-    k: usize,
-) -> Result<(Vec<f64>, Vec<f64>), ScriptingCompileError> {
-    if bar_beta.len() != k || beta.len() != k || n_rows * k != phi.len() || y.len() != n_rows {
-        return Err(ScriptingCompileError::InvalidInput(
-            "ridge beta VJP dimensions".into(),
-        ));
-    }
-    if bar_beta.iter().any(|v| !v.is_finite()) {
-        return Err(ScriptingCompileError::NonFinite("ridge beta VJP adjoint"));
-    }
-    let v = cholesky_solve_from_factor(lower, bar_beta.to_vec())?;
-    let mut bar_phi = vec![0.0; phi.len()];
-    let mut bar_y = vec![0.0; n_rows];
-    for row in 0..n_rows {
-        let fitted = (0..k).map(|j| phi[row * k + j] * beta[j]).sum::<f64>();
-        let phiv = (0..k).map(|j| phi[row * k + j] * v[j]).sum::<f64>();
-        bar_y[row] = phiv;
-        for j in 0..k {
-            bar_phi[row * k + j] = (y[row] - fitted) * v[j] - phiv * beta[j];
-        }
-    }
-    if bar_phi.iter().any(|g| !g.is_finite()) || bar_y.iter().any(|g| !g.is_finite()) {
-        return Err(ScriptingCompileError::NonFinite("ridge beta VJP output"));
-    }
-    Ok((bar_phi, bar_y))
-}
-
-fn cholesky_solve_from_factor<T: Real>(
-    l: &[T],
+fn solve_ridge_factor<T: Real>(
+    factor: &[T],
     mut x: Vec<T>,
 ) -> Result<Vec<T>, ScriptingCompileError> {
     let n = x.len();
     for i in 0..n {
         let mut s = x[i];
         for j in 0..i {
-            s -= l[i * n + j] * x[j];
+            s -= factor[i * n + j] * x[j];
         }
-        x[i] = s / l[i * n + i];
+        x[i] = s;
     }
     for i in (0..n).rev() {
         let mut s = x[i];
         for j in i + 1..n {
-            s -= l[j * n + i] * x[j];
+            s -= factor[i * n + j] * x[j];
         }
-        x[i] = s / l[i * n + i];
+        x[i] = s / factor[i * n + i];
         if !x[i].all_lanes_finite() {
             return Err(ScriptingCompileError::NonFinite("regression solution"));
         }
@@ -1148,9 +1711,9 @@ pub fn continuation_exercise_decision(
     continuation: f64,
     half_width: f64,
 ) -> (f64, AmcDecision) {
-    let w = smooth_barrier(intrinsic - continuation, 0.0, half_width);
+    let (w, survive) = exercise_pair(intrinsic - continuation, half_width);
     (
-        w * intrinsic + (1.0 - w) * continuation,
+        w * intrinsic + survive * continuation,
         if w >= 0.5 {
             AmcDecision::Exercise
         } else {
@@ -1214,17 +1777,16 @@ pub fn amc_lsmc_step_forward(
     if exercise_intrinsic.iter().any(|v| !v.is_finite()) {
         return Err(ScriptingCompileError::NonFinite("AMC intrinsic input"));
     }
-    let beta = ridge_regression(basis_phi, continuation_realized, n_paths, n_basis, ridge)?;
+    let fit = fit_ridge(basis_phi, continuation_realized, n_paths, n_basis, ridge)?;
+    let beta = fit.coefficients()?;
     let mut fitted_continuation = Vec::with_capacity(n_paths);
     let mut exercise_weights = Vec::with_capacity(n_paths);
     let mut values = Vec::with_capacity(n_paths);
     let mut decisions = Vec::with_capacity(n_paths);
     for row in 0..n_paths {
-        let fitted = (0..n_basis)
-            .map(|j| basis_phi[row * n_basis + j] * beta[j])
-            .sum::<f64>();
-        let w = smooth_barrier(exercise_intrinsic[row] - fitted, 0.0, half_width);
-        let val = w * exercise_intrinsic[row] + (1.0 - w) * continuation_realized[row];
+        let fitted = fit.fitted(basis_phi, continuation_realized, row, ridge);
+        let (w, survive) = exercise_pair(exercise_intrinsic[row] - fitted, half_width);
+        let val = w * exercise_intrinsic[row] + survive * continuation_realized[row];
         if !fitted.is_finite() || !val.is_finite() {
             return Err(ScriptingCompileError::NonFinite("AMC step value"));
         }
@@ -1280,12 +1842,27 @@ pub fn amc_lsmc_step_vjp(
     }
     if exercise_intrinsic.iter().any(|v| !v.is_finite())
         || continuation_realized.iter().any(|v| !v.is_finite())
+        || basis_phi.iter().any(|v| !v.is_finite())
         || bar_values.iter().any(|v| !v.is_finite())
         || step.fitted_continuation.iter().any(|v| !v.is_finite())
         || step.exercise_weights.iter().any(|v| !v.is_finite())
     {
         return Err(ScriptingCompileError::NonFinite("AMC VJP input"));
     }
+    if step
+        .exercise_weights
+        .iter()
+        .any(|w| !(0.0..=1.0).contains(w))
+    {
+        return Err(ScriptingCompileError::InvalidInput(
+            "AMC exercise weight outside [0,1]".into(),
+        ));
+    }
+
+    let survival = |i: usize| {
+        let diff = exercise_intrinsic[i] - step.fitted_continuation[i];
+        survival_weight(diff, half_width, step.exercise_weights[i])
+    };
 
     match mode {
         AmcAadMode::FrozenPolicyDanskin => {
@@ -1295,7 +1872,7 @@ pub fn amc_lsmc_step_vjp(
                 let w = step.exercise_weights[row];
                 let bv = bar_values[row];
                 bar_intrinsic.push(bv * w);
-                bar_continuation.push(bv * (1.0 - w));
+                bar_continuation.push(bv * survival(row));
             }
             if bar_intrinsic.iter().any(|v| !v.is_finite())
                 || bar_continuation.iter().any(|v| !v.is_finite())
@@ -1317,10 +1894,19 @@ pub fn amc_lsmc_step_vjp(
                 let c_hat = step.fitted_continuation[row];
                 let w = step.exercise_weights[row];
                 let bv = bar_values[row];
-                let dw = smooth_barrier_grad(h - c_hat, 0.0, half_width);
                 let bar_w = bv * (h - y);
-                bar_intrinsic.push(bv * w + bar_w * dw);
-                bar_fitted.push(-bar_w * dw);
+                let boundary = if bar_w.is_normal() {
+                    smooth_barrier_vjp(h - c_hat, half_width, bar_w)
+                } else {
+                    let slope = smooth_barrier_slope(h - c_hat, half_width);
+                    if slope == 0. || bv == 0. || h == y {
+                        0.
+                    } else {
+                        ((Wide::from_f64(h) - Wide::from_f64(y)) * bv * slope / half_width).to_f64()
+                    }
+                };
+                bar_intrinsic.push(bv * w + boundary);
+                bar_fitted.push(-boundary);
             }
             let (bar_basis_phi, bar_y_reg) = regression_vjp(
                 basis_phi,
@@ -1332,8 +1918,7 @@ pub fn amc_lsmc_step_vjp(
             )?;
             let mut bar_continuation = Vec::with_capacity(n_paths);
             for row in 0..n_paths {
-                let w = step.exercise_weights[row];
-                bar_continuation.push(bar_values[row] * (1.0 - w) + bar_y_reg[row]);
+                bar_continuation.push(bar_values[row] * survival(row) + bar_y_reg[row]);
             }
             if bar_intrinsic.iter().any(|v| !v.is_finite())
                 || bar_continuation.iter().any(|v| !v.is_finite())
@@ -1639,17 +2224,14 @@ pub fn eval_amc_lsmc_step_generic<T: Real>(
         if exercise_intrinsic.iter().any(|v| !v.all_lanes_finite()) {
             return Err(ScriptingCompileError::NonFinite("generic AMC LSMC input").into());
         }
-        let (beta, _) = fit_ridge(basis_phi, continuation_realized, n_paths, n_basis, ridge)?;
+        let fit = fit_ridge(basis_phi, continuation_realized, n_paths, n_basis, ridge)?;
         let mut values = Vec::with_capacity(n_paths);
         for row in 0..n_paths {
-            let mut fitted = T::zero();
-            for (j, &bj) in beta.iter().enumerate() {
-                fitted += basis_phi[row * n_basis + j] * bj;
-            }
+            let fitted = fit.fitted(basis_phi, continuation_realized, row, ridge);
             let h = exercise_intrinsic[row];
             let y = continuation_realized[row];
-            let w = smooth_barrier(h - fitted, T::zero(), half_width);
-            let val = w * h + (T::one() - w) * y;
+            let (w, survive) = exercise_pair(h - fitted, half_width);
+            let val = w * h + survive * y;
             if !fitted.all_lanes_finite() || !val.all_lanes_finite() {
                 return Err(ScriptDomainError::CompileError(
                     ScriptingCompileError::NonFinite("generic AMC step value"),

@@ -521,6 +521,71 @@ pub fn ah_connect_antidilution_price_v14(
     Ok(rounded)
 }
 
+impl AhConnectLoanV14 {
+    // HKEX Rules 14A16(2) and 14B16(2) apply to Northbound borrowing.
+    fn valid_term(&self) -> bool {
+        if self.route != AhConnectRouteV14::Northbound {
+            return true;
+        }
+        let start = self.start_at.date;
+        match self.purpose {
+            AhConnectLoanPurposeV14::PreTradeCheck => {
+                self.contractual_due_at.date <= start.add_days(1) && self.extension_due_at.is_none()
+            }
+            AhConnectLoanPurposeV14::CoveredShort => {
+                let next = start.add_months(1, false);
+                // Both endpoints count. Keep the final day when the next
+                // month lacks a corresponding civil date.
+                let within = |d: &InstitutionalInstant| {
+                    d.date < next || d.date == next && next.day() < start.day()
+                };
+                within(&self.contractual_due_at)
+                    && self.extension_due_at.as_ref().is_none_or(within)
+            }
+            AhConnectLoanPurposeV14::NativeMarket => true,
+        }
+    }
+
+    fn instruction_open(&self, n: &AhConnectNodeV14) -> bool {
+        match self.route {
+            AhConnectRouteV14::Northbound => has_clock(n, AhConnectClockV14::NorthboundInstruction),
+            AhConnectRouteV14::Southbound => has_clock(n, AhConnectClockV14::SouthboundInstruction),
+            _ => true,
+        }
+    }
+
+    fn uncommitted(&self, s: &AhConnectStateV14) -> Result<u64, CbPricingError> {
+        let open = self
+            .shares
+            .checked_sub(self.returned_shares)
+            .ok_or_else(|| ah_connect_input_error_v14("loan over-returned"))?;
+        s.pending_stock
+            .values()
+            .filter(|(lot, _)| lot.encumbrance_id.as_ref() == Some(&self.loan_id))
+            .try_fold(open, |remaining, (lot, _)| {
+                remaining
+                    .checked_sub(lot.shares)
+                    .ok_or_else(|| ah_connect_input_error_v14("buy-ins exceed outstanding loan"))
+            })
+    }
+}
+
+fn released_session(
+    c: &AhConnectConfigV14,
+    session: &AhConnectSessionV14,
+) -> Result<(), CbPricingError> {
+    if !c
+        .sessions
+        .iter()
+        .any(|x| x.at == session.at && x.open == session.open)
+    {
+        return Err(ah_connect_input_error_v14(
+            "A/H node is not backed by a released session row",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_config(c: &AhConnectConfigV14) -> Result<(), CbPricingError> {
     if c.sessions.is_empty() || c.max_actions_per_stage == 0 {
         return Err(ah_connect_input_error_v14(
@@ -648,6 +713,7 @@ fn validate_config(c: &AhConnectConfigV14) -> Result<(), CbPricingError> {
             || offer.start_at > offer.earliest_return_at
             || offer.recall_notice_at > offer.recall_due_at
             || offer.start_at > offer.contractual_due_at
+            || !offer.valid_term()
             || !c
                 .allowed_routes
                 .get(&offer.lender)
@@ -1012,6 +1078,7 @@ fn consume_stock_lots(
     route: AhConnectRouteV14,
     shares: u64,
     at: &InstitutionalInstant,
+    sale: bool,
 ) -> Result<(), CbPricingError> {
     let mut remaining = shares;
     let mut indices = s
@@ -1024,7 +1091,7 @@ fn consume_stock_lots(
                 && lot.route == route
                 && lot.shares > 0
                 && lot.sale_from <= *at
-                && lot.return_from <= *at
+                && (sale || lot.return_from <= *at)
                 && lot.encumbrance_id.is_none()
         })
         .map(|(index, lot)| (index, lot.lot_id.clone(), lot.shares))
@@ -1075,7 +1142,7 @@ fn settle_due(
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
     for id in stock_ids {
-        let (lot, value_at) = s
+        let (mut lot, value_at) = s
             .pending_stock
             .remove(&id)
             .ok_or_else(|| ah_connect_input_error_v14("pending stock disappeared"))?;
@@ -1090,19 +1157,17 @@ fn settle_due(
         if let Some(delivery) = s.deliveries.iter_mut().find(|x| x.delivery_id == id) {
             delivery.registered = true;
         }
-        if let Some(rest) = id.strip_prefix("buyin:")
-            && let Some(loan_id) = rest.split(':').next()
-            && let Some(index) = s.loans.iter().position(|loan| loan.loan_id == loan_id)
-        {
-            let delivered = lot.shares;
-            let next = s.loans[index]
-                .returned_shares
-                .checked_add(delivered)
-                .ok_or_else(|| ah_connect_input_error_v14("loan return overflow"))?;
-            s.loans[index].returned_shares = next;
-            if next == s.loans[index].shares {
-                release_completed_loan_escrow(s, index)?;
-            }
+        // A pending buy-in is encumbered by its loan until registration.
+        // The delivery ID is opaque and can contain arbitrary delimiters.
+        if let Some(loan_id) = lot.encumbrance_id.take() {
+            let index = s
+                .loans
+                .iter()
+                .position(|l| {
+                    l.loan_id == loan_id && l.line == lot.line && l.lender == lot.beneficial_owner
+                })
+                .ok_or_else(|| ah_connect_input_error_v14("unbound buy-in delivery"))?;
+            record_return(s, index, lot.shares)?;
         }
         s.stock.push(lot);
     }
@@ -1166,45 +1231,29 @@ fn enqueue_exact_cash_v14(
         .insert(id, (from.clone(), to.clone(), currency, amount, value_at));
     Ok(())
 }
-fn move_exact_cash(
-    s: &mut AhConnectStateV14,
-    from: &ActorIdV11,
-    to: &ActorIdV11,
-    currency: AhConnectCurrencyV14,
-    amount: &ExactRatio,
-) -> Result<(), CbPricingError> {
-    transfer_exact_cash(s, from, to, currency, amount)
-}
-fn release_completed_loan_escrow(
+fn record_return(
     s: &mut AhConnectStateV14,
     index: usize,
+    shares: u64,
 ) -> Result<(), CbPricingError> {
-    let (borrower, amount) = {
-        let loan = s
-            .loans
-            .get(index)
-            .ok_or_else(|| ah_connect_input_error_v14("loan disappeared"))?;
-        (
-            loan.borrower.clone(),
-            loan.restricted_proceeds_fen
-                .checked_add(loan.margin_fen)
-                .ok_or_else(|| ah_connect_input_error_v14("loan escrow overflow"))?,
-        )
-    };
-    if amount > 0 {
-        credit_exact_cash(
-            s,
-            &borrower,
-            AhConnectCurrencyV14::CnyFen,
-            &ExactRatio::integer(amount),
-        )?;
+    let loan = &mut s.loans[index];
+    loan.returned_shares = loan
+        .returned_shares
+        .checked_add(shares)
+        .filter(|&quantity| quantity <= loan.shares)
+        .ok_or_else(|| ah_connect_input_error_v14("loan return overflow"))?;
+    if loan.returned_shares == loan.shares {
+        let escrow = loan
+            .restricted_proceeds_fen
+            .checked_add(loan.margin_fen)
+            .ok_or_else(|| ah_connect_input_error_v14("loan escrow overflow"))?;
+        let owner = loan.borrower.clone();
+        loan.restricted_proceeds_fen = 0;
+        loan.margin_fen = 0;
+        if escrow > 0 {
+            credit_cash(s, &owner, AhConnectCurrencyV14::CnyFen, escrow)?;
+        }
     }
-    let loan = s
-        .loans
-        .get_mut(index)
-        .ok_or_else(|| ah_connect_input_error_v14("loan disappeared"))?;
-    loan.restricted_proceeds_fen = 0;
-    loan.margin_fen = 0;
     Ok(())
 }
 fn process_antidilution(
@@ -1305,7 +1354,7 @@ fn process_calls(
             let amount = call
                 .redemption_per_unit
                 .times(&ExactRatio::integer(units.into()))?;
-            move_exact_cash(
+            transfer_exact_cash(
                 s,
                 &x.issuer_cash_actor,
                 &holder,
@@ -1315,7 +1364,8 @@ fn process_calls(
             if let Some(active) = s.units.get_mut(&(series_id, holder)) {
                 *active = 0;
             }
-            *s.retired_units.entry(call.series_id.clone()).or_default() += units;
+            let retired = s.retired_units.entry(call.series_id.clone()).or_default();
+            *retired = retired.checked_add(units).ok_or_else(v11_numeric)?;
         }
     }
     Ok(())
@@ -1451,7 +1501,7 @@ fn apply_events(
                 .collect::<Vec<_>>();
             for i in indices {
                 let fruit = s.fruits[i].clone();
-                move_exact_cash(
+                transfer_exact_cash(
                     s,
                     &d.issuer_payer,
                     &d.tax_recipient,
@@ -1633,6 +1683,122 @@ fn apply_events(
     settle_due(c, s, n)?;
     Ok(())
 }
+// A buy-in uses the same executable quote and seller inventory as an
+// outright purchase. Its settlement returns title directly to the lender.
+fn execute_quote(
+    c: &AhConnectConfigV14,
+    s: &mut AhConnectStateV14,
+    n: &AhConnectNodeV14,
+    actor: &ActorIdV11,
+    quote_id: &str,
+    shares: u64,
+    buyin: Option<usize>,
+) -> Result<(), CbPricingError> {
+    let q = n
+        .quotes
+        .iter()
+        .find(|q| q.quote_id == quote_id)
+        .ok_or_else(|| action_error("unknown quote"))?;
+    let used = s.used_quote_shares.get(quote_id).copied().unwrap_or(0);
+    let allowed = |a: &ActorIdV11| {
+        c.allowed_routes
+            .get(a)
+            .is_some_and(|r| r.contains(&q.route))
+    };
+    if shares == 0
+        || shares > q.capacity_shares.saturating_sub(used)
+        || n.session.at < q.from
+        || n.session.at > q.through
+        || !route_open(c, n, q)
+        || !allowed(actor)
+        || !allowed(&q.counterparty)
+    {
+        return Err(action_error("quote route/capacity closed"));
+    }
+    let (buyer, seller) = if q.ask {
+        (actor, &q.counterparty)
+    } else {
+        (&q.counterparty, actor)
+    };
+    let (recipient, loan_id, delivery_id, cash_id) = if let Some(index) = buyin {
+        let loan = &s.loans[index];
+        if !q.ask || loan.line != q.line || !allowed(&loan.lender) {
+            return Err(action_error("wrong buy-in side, line or route"));
+        }
+        let id = &loan.loan_id;
+        (
+            loan.lender.clone(),
+            Some(id.clone()),
+            format!("buyin:{id}:{quote_id}:{used}"),
+            format!("buyin_cash:{id}:{quote_id}:{used}"),
+        )
+    } else {
+        (
+            buyer.clone(),
+            None,
+            format!("trade:{quote_id}:{used}"),
+            format!("cash:{quote_id}:{used}"),
+        )
+    };
+    if s.pending_stock.contains_key(&delivery_id)
+        || s.deliveries.iter().any(|d| d.delivery_id == delivery_id)
+    {
+        return Err(action_error("duplicate trade delivery"));
+    }
+    consume_stock_lots(s, seller, q.line, q.route, shares, &n.session.at, true)?;
+    let amount = q
+        .price_minor_per_share
+        .times(&ExactRatio::integer(shares.into()))?;
+    if let Some(index) = buyin
+        && q.currency == AhConnectCurrencyV14::CnyFen
+    {
+        let take = amount.floor()?.min(s.loans[index].restricted_proceeds_fen);
+        if take > 0 {
+            credit_cash(s, actor, AhConnectCurrencyV14::CnyFen, take)?;
+            s.loans[index].restricted_proceeds_fen -= take;
+        }
+    }
+    enqueue_exact_cash_v14(
+        s,
+        cash_id,
+        buyer,
+        seller,
+        q.currency,
+        &amount,
+        q.cash_value_at.clone(),
+    )?;
+    if let Some(index) = buyin {
+        let loan = &s.loans[index];
+        let fee = loan.buyin_charge_fen;
+        if fee > 0 && s.processed.insert(format!("buyin_charge:{}", loan.loan_id)) {
+            debit_cash(s, actor, AhConnectCurrencyV14::CnyFen, fee)?;
+            credit_cash(s, &recipient, AhConnectCurrencyV14::CnyFen, fee)?;
+        }
+    }
+    let delivery = AhConnectLotV14 {
+        lot_id: delivery_id.clone(),
+        line: q.line,
+        route: q.route,
+        registered_holder: recipient.clone(),
+        beneficial_owner: recipient,
+        shares,
+        registered_at: q.stock_value_at.clone(),
+        sale_from: q.stock_value_at.clone(),
+        return_from: q.stock_value_at.clone(),
+        encumbrance_id: loan_id,
+    };
+    s.pending_stock
+        .insert(delivery_id, (delivery, q.stock_value_at.clone()));
+    s.used_quote_shares
+        .insert(quote_id.to_owned(), used + shares);
+    if buyin.is_some()
+        && q.stock_value_at == n.session.at
+        && !clock_modeled(c, route_identity(q.route).2)
+    {
+        settle_due(c, s, n)?;
+    }
+    Ok(())
+}
 fn apply_action(
     c: &AhConnectConfigV14,
     s: &mut AhConnectStateV14,
@@ -1703,7 +1869,8 @@ fn apply_action(
                 return Err(action_error("duplicate delivery"));
             }
             *s.units.get_mut(&key).expect("checked units") -= *units;
-            *s.retired_units.entry(series_id.clone()).or_default() += *units;
+            let retired = s.retired_units.entry(series_id.clone()).or_default();
+            *retired = retired.checked_add(*units).ok_or_else(v11_numeric)?;
             let register_at = ah_connect_settlement_instant_v14(
                 &c.sessions,
                 &n.session.at,
@@ -1756,118 +1923,7 @@ fn apply_action(
             Ok(())
         }
         AhConnectActionV14::Trade { quote_id, shares } => {
-            let q = n
-                .quotes
-                .iter()
-                .find(|q| &q.quote_id == quote_id)
-                .ok_or_else(|| action_error("unknown quote"))?;
-            if *shares == 0
-                || *shares
-                    > q.capacity_shares
-                        .saturating_sub(s.used_quote_shares.get(quote_id).copied().unwrap_or(0))
-                || n.session.at < q.from
-                || n.session.at > q.through
-                || !route_open(c, n, q)
-                || !c
-                    .allowed_routes
-                    .get(actor)
-                    .is_some_and(|r| r.contains(&q.route))
-                || !c
-                    .allowed_routes
-                    .get(&q.counterparty)
-                    .is_some_and(|r| r.contains(&q.route))
-            {
-                return Err(action_error("quote route/capacity closed"));
-            }
-            let amount = q
-                .price_minor_per_share
-                .times(&ExactRatio::integer((*shares).into()))?;
-            let (payer, payee, source_owner, destination_owner) = if q.ask {
-                (
-                    actor.clone(),
-                    q.counterparty.clone(),
-                    q.counterparty.clone(),
-                    actor.clone(),
-                )
-            } else {
-                (
-                    q.counterparty.clone(),
-                    actor.clone(),
-                    actor.clone(),
-                    q.counterparty.clone(),
-                )
-            };
-            let mut remaining = *shares;
-            let mut source_indices = s
-                .stock
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| {
-                    l.beneficial_owner == source_owner
-                        && l.line == q.line
-                        && l.route == q.route
-                        && l.sale_from <= n.session.at
-                        && l.return_from <= n.session.at
-                        && l.encumbrance_id.is_none()
-                })
-                .map(|(i, l)| (i, l.lot_id.clone(), l.shares))
-                .collect::<Vec<_>>();
-            source_indices.sort_by(|a, b| a.1.cmp(&b.1));
-            let mut consumed = Vec::new();
-            for (index, _, available) in source_indices {
-                if remaining == 0 {
-                    break;
-                }
-                let take = available.min(remaining);
-                remaining -= take;
-                consumed.push((index, take));
-            }
-            if remaining != 0 {
-                return Err(action_error("stock line unavailable"));
-            }
-            for (index, take) in consumed {
-                s.stock[index].shares = s.stock[index]
-                    .shares
-                    .checked_sub(take)
-                    .ok_or_else(|| action_error("stock title underflow"))?;
-            }
-            let delivery_id = format!(
-                "trade:{quote_id}:{}",
-                s.used_quote_shares.get(quote_id).copied().unwrap_or(0)
-            );
-            if s.pending_stock.contains_key(&delivery_id)
-                || s.deliveries.iter().any(|d| d.delivery_id == delivery_id)
-            {
-                return Err(action_error("duplicate trade delivery"));
-            }
-            enqueue_exact_cash_v14(
-                s,
-                format!(
-                    "cash:{quote_id}:{}",
-                    s.used_quote_shares.get(quote_id).copied().unwrap_or(0)
-                ),
-                &payer,
-                &payee,
-                q.currency,
-                &amount,
-                q.cash_value_at.clone(),
-            )?;
-            let delivery = AhConnectLotV14 {
-                lot_id: delivery_id.clone(),
-                line: q.line,
-                route: q.route,
-                registered_holder: destination_owner.clone(),
-                beneficial_owner: destination_owner,
-                shares: *shares,
-                registered_at: q.stock_value_at.clone(),
-                sale_from: q.stock_value_at.clone(),
-                return_from: q.stock_value_at.clone(),
-                encumbrance_id: None,
-            };
-            s.pending_stock
-                .insert(delivery_id, (delivery, q.stock_value_at.clone()));
-            *s.used_quote_shares.entry(quote_id.clone()).or_default() += *shares;
-            Ok(())
+            execute_quote(c, s, n, actor, quote_id, *shares, None)
         }
         AhConnectActionV14::ConvertFx {
             fixing_id,
@@ -1961,7 +2017,10 @@ fn apply_action(
                 .iter()
                 .find(|l| &l.loan_id == loan_id)
                 .ok_or_else(|| action_error("unknown loan"))?;
-            if offer.borrower != *actor || s.loans.iter().any(|loan| loan.loan_id == *loan_id) {
+            if offer.borrower != *actor
+                || n.session.at > offer.contractual_due_at
+                || s.loans.iter().any(|loan| loan.loan_id == *loan_id)
+            {
                 return Err(action_error("unknown loan"));
             }
             s.processed.insert(format!("loan:{loan_id}"));
@@ -1980,20 +2039,11 @@ fn apply_action(
             {
                 return Err(action_error("loan acceptance unavailable"));
             }
-            if n.session.at < offer.start_at {
-                return Err(action_error("loan acceptance is premature"));
-            }
-            if offer.line == AhConnectLineV14::MainlandA
-                && offer.route == AhConnectRouteV14::Northbound
-                && !has_clock(n, AhConnectClockV14::NorthboundInstruction)
+            if n.session.at < offer.start_at
+                || n.session.at > offer.contractual_due_at
+                || !offer.instruction_open(n)
             {
-                return Err(action_error("northbound loan instruction closed"));
-            }
-            if offer.line == AhConnectLineV14::HongKongH
-                && offer.route == AhConnectRouteV14::Southbound
-                && !has_clock(n, AhConnectClockV14::SouthboundInstruction)
-            {
-                return Err(action_error("southbound loan instruction closed"));
+                return Err(action_error("loan acceptance window or instruction closed"));
             }
             consume_stock_lots(
                 s,
@@ -2002,6 +2052,7 @@ fn apply_action(
                 offer.route,
                 offer.shares,
                 &n.session.at,
+                false,
             )
             .map_err(|_| action_error("lender stock unavailable"))?;
             let escrow = offer
@@ -2055,7 +2106,10 @@ fn apply_action(
                 .iter_mut()
                 .find(|l| &l.loan_id == loan_id && l.borrower == *actor)
                 .ok_or_else(|| action_error("unknown borrower loan"))?;
-            if l.returned_shares >= l.shares || l.extension_due_at.is_none() {
+            if l.returned_shares >= l.shares
+                || l.extension_due_at.is_none()
+                || n.session.at > l.contractual_due_at
+            {
                 return Err(action_error("loan extension unavailable"));
             }
             l.extension_requested = true;
@@ -2069,6 +2123,7 @@ fn apply_action(
                 .ok_or_else(|| action_error("unknown lender loan"))?;
             let loan = s.loans[index].clone();
             if !loan.extension_requested
+                || n.session.at > loan.contractual_due_at
                 || loan.extension_accepted
                 || loan.returned_shares >= loan.shares
             {
@@ -2111,22 +2166,13 @@ fn apply_action(
                 .ok_or_else(|| action_error("unknown borrower loan"))?;
             let loan = s.loans[index].clone();
             if *shares == 0
-                || *shares > loan.shares.saturating_sub(loan.returned_shares)
+                || *shares > loan.uncommitted(s)?
                 || n.session.at < loan.earliest_return_at
             {
                 return Err(action_error("loan return not eligible"));
             }
-            if loan.line == AhConnectLineV14::MainlandA
-                && loan.route == AhConnectRouteV14::Northbound
-                && !has_clock(n, AhConnectClockV14::NorthboundInstruction)
-            {
-                return Err(action_error("northbound loan return instruction closed"));
-            }
-            if loan.line == AhConnectLineV14::HongKongH
-                && loan.route == AhConnectRouteV14::Southbound
-                && !has_clock(n, AhConnectClockV14::SouthboundInstruction)
-            {
-                return Err(action_error("southbound loan return instruction closed"));
+            if !loan.instruction_open(n) {
+                return Err(action_error("loan return instruction closed"));
             }
             consume_stock_lots(
                 s,
@@ -2135,12 +2181,11 @@ fn apply_action(
                 loan.route,
                 *shares,
                 &n.session.at,
+                false,
             )
             .map_err(|_| action_error("borrower stock unavailable"))?;
-            let next_returned = loan
-                .returned_shares
-                .checked_add(*shares)
-                .ok_or_else(|| ah_connect_input_error_v14("loan return overflow"))?;
+            record_return(s, index, *shares)?;
+            let next_returned = s.loans[index].returned_shares;
             s.stock.push(AhConnectLotV14 {
                 lot_id: format!("loan:{loan_id}:return:{next_returned}"),
                 line: loan.line,
@@ -2153,10 +2198,6 @@ fn apply_action(
                 return_from: n.session.at.clone(),
                 encumbrance_id: None,
             });
-            s.loans[index].returned_shares = next_returned;
-            if next_returned == loan.shares {
-                release_completed_loan_escrow(s, index)?;
-            }
             Ok(())
         }
         AhConnectActionV14::BuyToReturn {
@@ -2171,7 +2212,7 @@ fn apply_action(
                 .ok_or_else(|| action_error("unknown borrower loan"))?;
             let loan = s.loans[index].clone();
             if *shares == 0
-                || *shares > loan.shares.saturating_sub(loan.returned_shares)
+                || *shares > loan.uncommitted(s)?
                 || n.session.at < loan.earliest_return_at
                 || n.session.at < loan.recall_due_at
                 || (n.session.at < loan.contractual_due_at
@@ -2179,94 +2220,7 @@ fn apply_action(
             {
                 return Err(action_error("loan buy-in not eligible"));
             }
-            let q = n
-                .quotes
-                .iter()
-                .find(|q| &q.quote_id == quote_id && q.line == loan.line)
-                .ok_or_else(|| action_error("wrong-line buy-in quote"))?;
-            let used = s.used_quote_shares.get(quote_id).copied().unwrap_or(0);
-            if !q.ask
-                || *shares > q.capacity_shares.saturating_sub(used)
-                || n.session.at < q.from
-                || n.session.at > q.through
-                || !route_open(c, n, q)
-                || !c
-                    .allowed_routes
-                    .get(actor)
-                    .is_some_and(|routes| routes.contains(&q.route))
-                || !c
-                    .allowed_routes
-                    .get(&loan.lender)
-                    .is_some_and(|routes| routes.contains(&q.route))
-            {
-                return Err(action_error("buy-in quote route/capacity closed"));
-            }
-            consume_stock_lots(s, &q.counterparty, q.line, q.route, *shares, &n.session.at)
-                .map_err(|_| action_error("buy-in stock unavailable"))?;
-            let amount = q
-                .price_minor_per_share
-                .times(&ExactRatio::integer((*shares).into()))?;
-            let whole = ah_connect_split_cash_v14(&amount)?.0;
-            let delivery_id = format!("buyin:{loan_id}:{quote_id}:{used}");
-            if s.pending_stock.contains_key(&delivery_id)
-                || s.deliveries.iter().any(|d| d.delivery_id == delivery_id)
-            {
-                return Err(action_error("duplicate buy-in delivery"));
-            }
-            let cash_id = format!("buyin_cash:{loan_id}:{quote_id}:{used}");
-            if q.currency == AhConnectCurrencyV14::CnyFen {
-                let take = whole.min(s.loans[index].restricted_proceeds_fen);
-                if take > 0 {
-                    credit_cash(s, actor, AhConnectCurrencyV14::CnyFen, take)?;
-                    s.loans[index].restricted_proceeds_fen -= take;
-                }
-            }
-            enqueue_exact_cash_v14(
-                s,
-                cash_id,
-                actor,
-                &q.counterparty,
-                q.currency,
-                &amount,
-                q.cash_value_at.clone(),
-            )?;
-            if loan.buyin_charge_fen > 0 && s.processed.insert(format!("buyin_charge:{loan_id}")) {
-                debit_cash(
-                    s,
-                    actor,
-                    AhConnectCurrencyV14::CnyFen,
-                    loan.buyin_charge_fen,
-                )?;
-                credit_cash(
-                    s,
-                    &loan.lender,
-                    AhConnectCurrencyV14::CnyFen,
-                    loan.buyin_charge_fen,
-                )?;
-            }
-            s.pending_stock.insert(
-                delivery_id,
-                (
-                    AhConnectLotV14 {
-                        lot_id: format!("buyin:{loan_id}:{quote_id}:{used}"),
-                        line: q.line,
-                        route: q.route,
-                        registered_holder: loan.lender.clone(),
-                        beneficial_owner: loan.lender.clone(),
-                        shares: *shares,
-                        registered_at: q.stock_value_at.clone(),
-                        sale_from: q.stock_value_at.clone(),
-                        return_from: q.stock_value_at.clone(),
-                        encumbrance_id: None,
-                    },
-                    q.stock_value_at.clone(),
-                ),
-            );
-            *s.used_quote_shares.entry(quote_id.clone()).or_default() += *shares;
-            if q.stock_value_at == n.session.at && !clock_modeled(c, route_identity(q.route).2) {
-                settle_due(c, s, n)?;
-            }
-            Ok(())
+            execute_quote(c, s, n, actor, quote_id, *shares, Some(index))
         }
         AhConnectActionV14::AnnounceCall { call_id } => {
             if c.roles.get(&AhConnectRoleV14::IssuerBoard) != Some(actor) {
@@ -2703,7 +2657,9 @@ fn validate_ah_state(c: &AhConnectConfigV14, s: &AhConnectStateV14) -> Result<()
             ));
         }
     }
+    inst_unique(s.loans.iter().map(|l| l.loan_id.as_str()))?;
     for loan in &s.loans {
+        loan.uncommitted(s)?;
         for q in loan.manufactured_dividend_per_event.values() {
             q.checked()?;
         }
@@ -2718,6 +2674,7 @@ pub fn advance_ah_connect_governance_v14(
     choices: &[(ActorIdV11, AhConnectActionV14)],
 ) -> Result<AhConnectTransitionV14, CbPricingError> {
     validate_config(c)?;
+    released_session(c, &n.session)?;
     let mut s = input.clone();
     apply_events(c, &mut s, n)?;
     for (actor, action) in choices {
@@ -2941,17 +2898,7 @@ impl V11Game for AhGame<'_> {
         ah_actor_union(self.c, self.initial, self.nodes)
     }
     fn validate_node(&self, n: usize) -> Result<(), CbPricingError> {
-        let session = &self.nodes[n].session;
-        if !self
-            .c
-            .sessions
-            .iter()
-            .any(|x| x.at == session.at && x.open == session.open)
-        {
-            return Err(ah_connect_input_error_v14(
-                "A/H node is not backed by a released session row",
-            ));
-        }
+        released_session(self.c, &self.nodes[n].session)?;
         for stage in &self.nodes[n].stages {
             if !ah_actor_union(self.c, self.initial, self.nodes).contains(&stage.actor) {
                 return Err(ah_connect_input_error_v14("unknown A/H stage actor"));

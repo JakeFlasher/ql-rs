@@ -23,9 +23,18 @@ pub struct HestonQeStep {
     immigration: f64,
     decay_integral: f64,
     theta_integral: f64,
+    theta_sd: f64,
     zero_absorbs: bool,
     a_sigma: f64,
+    rho: f64,
     uncorrelated: f64,
+}
+
+#[derive(Copy, Clone)]
+enum EquityDriver {
+    Standalone,
+    LocalVol { loading: f64, leverage: f64 },
+    HullWhite(f64),
 }
 
 impl HestonQeStep {
@@ -65,8 +74,10 @@ impl HestonQeStep {
             immigration: p.theta * loss,
             decay_integral,
             theta_integral: (p.theta * complement) * dt,
+            theta_sd: p.theta.sqrt() * complement.sqrt() * dt.sqrt(),
             zero_absorbs: p.theta == 0. || p.kappa == 0.,
             a_sigma,
+            rho: p.rho,
             uncorrelated,
         };
         if ![out.decay_integral, out.theta_integral, out.a_sigma]
@@ -86,7 +97,70 @@ impl HestonQeStep {
         z_asset: f64,
         z_variance: f64,
     ) -> Result<(f64, f64), HestonQeError> {
-        if !v.is_finite() || v < 0. || !z_asset.is_finite() || !z_variance.is_finite() {
+        self.advance_inner(v, z_asset, z_variance, EquityDriver::Standalone)
+    }
+
+    // L is fixed at the start of the step. The correlated stock loading is
+    // rho*L and the orthogonal variance is multiplied by L².
+    pub(crate) fn advance_slv(
+        &self,
+        v: f64,
+        leverage: f64,
+        rho: f64,
+        z_asset: f64,
+        z_variance: f64,
+    ) -> Result<(f64, f64), HestonQeError> {
+        let mut step = *self;
+        step.a_sigma =
+            leverage * (self.a_sigma + 0.25 * (1. - leverage) * rho * rho * self.sigma * self.dt);
+        step.advance_inner(
+            v,
+            z_asset,
+            z_variance,
+            EquityDriver::LocalVol {
+                loading: rho * leverage,
+                leverage,
+            },
+        )
+    }
+
+    fn advance_inner(
+        &self,
+        v: f64,
+        z_asset: f64,
+        z_variance: f64,
+        driver: EquityDriver,
+    ) -> Result<(f64, f64), HestonQeError> {
+        if !z_asset.is_finite() {
+            return Err(HestonQeError::InvalidInput);
+        }
+        let (next, drift, sd) = self.conditional_return(v, z_variance, driver)?;
+        finish(sd.mul_add(z_asset, drift), next)
+    }
+
+    // The short-rate path and its control share the same variance draw.
+    pub(crate) fn advance_hhw(
+        &self,
+        v: f64,
+        z: f64,
+        rho: f64,
+    ) -> Result<(f64, f64, f64), HestonQeError> {
+        let (next, drift, sd) = self.conditional_return(v, z, EquityDriver::HullWhite(rho))?;
+        finish(drift, next)?;
+        if !sd.is_finite() {
+            return Err(HestonQeError::Numerical);
+        }
+        Ok((next, drift, sd))
+    }
+
+    // Return the next variance, log drift and residual stock volatility.
+    fn conditional_return(
+        &self,
+        v: f64,
+        z: f64,
+        driver: EquityDriver,
+    ) -> Result<(f64, f64, f64), HestonQeError> {
+        if !v.is_finite() || v < 0. || !z.is_finite() {
             return Err(HestonQeError::InvalidInput);
         }
         let start = v * self.decay;
@@ -94,18 +168,37 @@ impl HestonQeStep {
         if !m.is_finite() {
             return Err(HestonQeError::Numerical);
         }
-        if self.sigma == 0. {
+        let integrated = || {
             let integral = v.mul_add(self.decay_integral, self.theta_integral);
-            return finish(
-                integral
-                    .sqrt()
-                    .mul_add(z_asset, self.carry - 0.5 * integral),
-                m,
-            );
+            // A positive standard deviation can survive variance underflow.
+            let sd = if integral.is_normal() {
+                integral.sqrt()
+            } else {
+                (v.sqrt() * self.decay_integral.sqrt()).hypot(self.theta_sd)
+            };
+            (integral, sd)
+        };
+        let deterministic = |next| {
+            let (integral, sd) = integrated();
+            let drift = self.carry - 0.5 * integral;
+            if let EquityDriver::HullWhite(rho) = driver {
+                let orth = integral * self.uncorrelated;
+                let residual = if orth.is_normal() {
+                    orth.sqrt()
+                } else {
+                    sd * self.uncorrelated.sqrt()
+                };
+                (next, drift + rho * sd * z, residual)
+            } else {
+                (next, drift, sd)
+            }
+        };
+        if self.sigma == 0. && !matches!(driver, EquityDriver::LocalVol { .. }) {
+            return Ok(deterministic(m));
         }
         if m == 0. {
             return if v == 0. && self.zero_absorbs {
-                Ok((self.carry, 0.))
+                Ok((0., self.carry, 0.))
             } else {
                 Err(HestonQeError::Numerical)
             };
@@ -114,9 +207,29 @@ impl HestonQeStep {
         // square root lies in [1/2,1], normalize before multiplying by σ.
         let t = self.decay_integral.sqrt() * (0.5 + 0.5 * (start / m)).sqrt();
         let scaled_sd = self.sigma * t;
-        let z = z_variance;
         let cv = scaled_sd / m.sqrt();
-        let (next, excess) = if cv < 1.5_f64.sqrt() {
+        // HHW historically includes the psi = 1.5 contact and integrates
+        // the deterministic limit exactly for both stock shocks.
+        let hybrid = matches!(driver, EquityDriver::HullWhite(_));
+        let near_deterministic = hybrid && cv <= f64::EPSILON.sqrt();
+        if near_deterministic && self.sigma < 1e-12 {
+            return Ok(deterministic(m));
+        }
+        let quadratic = if hybrid && (scaled_sd * scaled_sd).is_normal() {
+            scaled_sd * scaled_sd / m <= 1.5
+        } else {
+            cv < 1.5_f64.sqrt()
+        };
+        // When psi² is below roundoff, transition smoothly to the known
+        // integrated variance. Projecting the CIR endpoint alone misses
+        // within-step variation even as vol of vol tends to zero.
+        let clock = (matches!(driver, EquityDriver::Standalone) && cv * cv < f64::EPSILON.sqrt())
+            .then(|| {
+                let mid = 0.5 * f64::EPSILON.sqrt();
+                let (iv, sd) = integrated();
+                (iv, sd, (cv * cv).smooth_heaviside_c2(mid, mid))
+            });
+        let (next, excess) = if quadratic {
             // V'=(μ+√a Z)². Centering in these variables retains the stock
             // leverage shock even if the variance draw rounds back to its mean.
             let r = (1. - 0.5 * cv * cv).sqrt();
@@ -125,7 +238,18 @@ impl HestonQeStep {
             let mu = m.sqrt() * r.sqrt();
             let amp = self.a_sigma * unit;
             let h = amp * sa;
-            let beta = amp * mu;
+            let driven = |loading: f64, sd: f64| {
+                let adjust = 0.25 * loading * self.dt * scaled_sd * m.sqrt();
+                loading * (sd - adjust) * (r / (2. * (1. + r))).sqrt()
+            };
+            let beta = if let EquityDriver::LocalVol { loading, .. } = driver {
+                driven(loading, (v.midpoint(m) * self.dt).sqrt())
+            } else if let Some((_, sd, w)) = clock {
+                let target = driven(self.rho, sd);
+                (amp * mu - target).mul_add(w, target)
+            } else {
+                amp * mu
+            };
             let den = (-2. * amp).mul_add(sa, 1.);
             if den <= 0. {
                 return Err(HestonQeError::MomentDoesNotExist);
@@ -137,7 +261,7 @@ impl HestonQeStep {
             };
             let draw = sa.mul_add(z, mu);
             (
-                draw * draw,
+                if self.sigma == 0. { m } else { draw * draw },
                 (beta * (z - beta / den)) * 2. + (h * z).mul_add(z, 0.5 * logden),
             )
         } else {
@@ -165,11 +289,29 @@ impl HestonQeStep {
             let log_mgf = (q * (relative / den)).ln_1p();
             (scale * draw, relative.mul_add(draw, -log_mgf))
         };
-        let iv = (self.dt * self.uncorrelated) * v.midpoint(next);
-        finish(
-            iv.sqrt().mul_add(z_asset, self.carry + excess - 0.5 * iv),
-            next,
-        )
+        if near_deterministic {
+            return Ok(deterministic(next));
+        }
+        let avg = v.midpoint(next);
+        let iv = if let EquityDriver::LocalVol { leverage, .. } = driver {
+            let orth = self.uncorrelated * (leverage * leverage);
+            if orth.is_normal() || leverage == 0. {
+                (self.dt * orth) * avg
+            } else {
+                // L² alone can overflow while L√V stays near the local vol.
+                self.dt * self.uncorrelated * ((avg * leverage) * leverage)
+            }
+        } else if let Some((expected, sd, w)) = clock {
+            let target = (expected + (next - m) * (0.5 * self.dt)).max(0.);
+            let integral = (self.dt * avg - target).mul_add(w, target);
+            if integral == 0. && w == 0. && expected == 0. {
+                return Ok((next, self.carry + excess, self.uncorrelated.sqrt() * sd));
+            }
+            self.uncorrelated * integral
+        } else {
+            (self.dt * self.uncorrelated) * avg
+        };
+        Ok((next, self.carry + excess - 0.5 * iv, iv.sqrt()))
     }
 }
 

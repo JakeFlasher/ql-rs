@@ -5,9 +5,9 @@ mod regression;
 mod risk;
 use super::{
     ForwardEvolution, ForwardScheme, MarketExerciseKind, MarketExerciseSwap, MarketModelDriver,
-    MarketModelError, MarketModelPath,
+    MarketModelError, MarketModelPath, exercise_cash::ExercisePvs,
 };
-use ql_math::PhiloxRng;
+use ql_math::{PhiloxRng, sample_moments::OrderedSum};
 use ql_mc::MonteCarloMoments;
 use regression::Regression;
 pub use risk::{MarketRiskEstimate, MarketStoppingRisk, MarketStoppingShock};
@@ -28,12 +28,78 @@ pub struct MarketMcEstimate {
     pub standard_error: f64,
 }
 impl MarketMcEstimate {
-    fn from_moments(stats: &MonteCarloMoments, base: f64) -> Result<Self> {
+    pub(super) fn from_moments(stats: &MonteCarloMoments) -> Result<Self> {
         let (mean, standard_error) = stats.estimate().map_err(|_| MarketModelError::Numerical)?;
         Ok(Self {
-            mean: finite(base + mean)?,
+            mean,
             standard_error,
         })
+    }
+}
+
+fn cancels(base: f64, value: f64) -> bool {
+    // Opposite signs within a factor of two give an exact high-part
+    // subtraction, so the two coupon remainders can be applied afterwards.
+    ((base < 0. && value > 0.) || (base > 0. && value < 0.))
+        && 0.5 * value.abs() <= base.abs()
+        && 0.5 * base.abs() <= value.abs()
+}
+
+// For close cancellations compare and difference the retained cash. Away
+// from cancellation, keep common base cash out of the sample dispersion.
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    incremental: f64,
+    retained: Option<f64>,
+}
+impl Mark {
+    fn adjusted(self, m: f64) -> Result<Self> {
+        Ok(Self {
+            incremental: finite(self.incremental - m)?,
+            retained: self.retained.map(|x| x - m),
+        })
+    }
+
+    fn difference(self, other: Self) -> f64 {
+        match (self.retained, other.retained) {
+            (Some(a), Some(b)) => a - b,
+            _ => self.incremental - other.incremental,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct MarkSamples {
+    incremental: MonteCarloMoments,
+    combined: MonteCarloMoments,
+}
+impl MarkSamples {
+    fn push(&mut self, mark: Mark, base: f64) -> Result<()> {
+        self.incremental
+            .push(mark.incremental)
+            .map_err(|_| MarketModelError::Numerical)?;
+        if base != 0. {
+            let full = mark.retained.unwrap_or(base + mark.incremental);
+            if !full.is_finite() {
+                return Ok(());
+            }
+            self.combined
+                .push(full)
+                .map_err(|_| MarketModelError::Numerical)?;
+        }
+        Ok(())
+    }
+
+    fn estimate(&self, base: f64) -> Result<MarketMcEstimate> {
+        let value = MarketMcEstimate::from_moments(&self.incremental)?;
+        if cancels(base, value.mean) && self.combined.count() == self.incremental.count() {
+            MarketMcEstimate::from_moments(&self.combined)
+        } else {
+            Ok(MarketMcEstimate {
+                mean: finite(base + value.mean)?,
+                ..value
+            })
+        }
     }
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +147,7 @@ pub struct MarketStoppingPolicy<'a> {
     nodes: Vec<usize>,
     counters: Vec<u32>,
     base: f64,
+    base_residual: f64,
 }
 impl<'a> MarketStoppingPolicy<'a> {
     /// Train backward only on the supplied training stream. Regression uses
@@ -175,6 +242,9 @@ impl<'a> MarketStoppingPolicy<'a> {
             })
             .collect::<Result<Vec<_>>>()?;
         let offsets = driver.philox_offsets(driver.grid().observations().len())?;
+        let mut base_coupons = contract.base_coupons(initial)?;
+        let base = finite(base_coupons.value())?;
+        base_coupons.add(-base);
         let mut policy = Self {
             initial: initial.clone(),
             driver,
@@ -183,7 +253,8 @@ impl<'a> MarketStoppingPolicy<'a> {
             models: vec![Regression::default(); rights.len()],
             nodes,
             counters: offsets,
-            base: contract.base_pv(initial)?,
+            base,
+            base_residual: finite(base_coupons.value())?,
         };
         if rights.len() <= 1 {
             return Ok(policy);
@@ -197,12 +268,13 @@ impl<'a> MarketStoppingPolicy<'a> {
                 .map_err(|_| MarketModelError::Shape)?;
         }
         let rng = PhiloxRng::new(seed);
+        let mut z = Vec::new();
         for p in 0..training_paths {
             let mut path = initial.clone();
             let mut begin = 0;
             for (j, right) in rights.iter().enumerate() {
                 let node = policy.nodes[right.notice];
-                policy.advance(&mut path, begin..node, &rng, p as u64)?;
+                policy.advance(&mut path, begin..node, &rng, p as u64, &mut z)?;
                 samples[j].push(policy.observe(&path, j)?);
                 begin = node;
             }
@@ -236,25 +308,44 @@ impl<'a> MarketStoppingPolicy<'a> {
         intervals: Range<usize>,
         rng: &PhiloxRng,
         stream: u64,
+        z: &mut Vec<f64>,
     ) -> Result<()> {
-        let mut z = Vec::new();
         for h in intervals {
             self.driver
-                .advance_philox(path, h, rng, stream, self.counters[h], &mut z)?;
+                .advance_philox(path, h, rng, stream, self.counters[h], z)?;
         }
         Ok(())
     }
     fn observe(&self, path: &MarketModelPath<'_, f64>, j: usize) -> Result<Observation> {
         Ok(Self::observation_components(self.contract, path, j)?.0)
     }
+    fn reward_mark(&self, election: ExercisePvs<f64>) -> Result<Mark> {
+        let incremental = election.net.max(0.);
+        let retained = if cancels(self.base, incremental) {
+            let mut sum = OrderedSum::default();
+            sum.add(self.base);
+            sum.add(election.gross);
+            sum.add(-election.fee);
+            sum.add(self.base_residual);
+            sum.add(election.cancellation_residual);
+            Some(finite(sum.value())?)
+        } else {
+            None
+        };
+        Ok(Mark {
+            incremental,
+            retained,
+        })
+    }
+
     fn observation_components(
         contract: &MarketExerciseSwap<f64>,
         path: &MarketModelPath<'_, f64>,
         j: usize,
-    ) -> Result<(Observation, (f64, f64))> {
+    ) -> Result<(Observation, ExercisePvs<f64>)> {
         let right = contract.rights().get(j).ok_or(MarketModelError::Index)?;
         let parts = contract.exercise_components(path, j)?;
-        let signed = finite(parts.0 - parts.1)?;
+        let signed = parts.net;
         let unit = path.cashflow_pv(right.notice, 1.)?;
         let end = contract.end_reset();
         Ok((
@@ -362,82 +453,120 @@ impl<'a> MarketStoppingPolicy<'a> {
             return Err(MarketModelError::Domain);
         }
         let rng = PhiloxRng::new(seed);
-        let mut stats = [MonteCarloMoments::default(); 5];
+        let mut z = Vec::new();
+        let mut stats = [MarkSamples::default(); 3];
+        let mut physical = MonteCarloMoments::default();
+        let mut gap = MonteCarloMoments::default();
         let mut probabilities = vec![0.; self.models.len()];
         for p in 0..paths {
             let mut path = self.initial.clone();
             let mut cash = self.contract.cash_state();
             let mut prev_node = 0;
-            let mut parent = self.initial.clone();
+            let mut parent = None;
             let mut parent_node = 0;
-            let mut lower = 0.;
+            let mut lower = Mark::default();
             let mut m = 0.;
-            let mut upper = f64::NEG_INFINITY;
-            let mut perfect = 0.0_f64;
+            let mut upper = Mark {
+                incremental: f64::NEG_INFINITY,
+                retained: None,
+            };
+            let mut perfect = Mark::default();
             for (i, &node) in self.nodes.iter().enumerate() {
-                self.advance(&mut path, prev_node..node, &rng, p as u64)?;
+                self.advance(&mut path, prev_node..node, &rng, p as u64, &mut z)?;
                 prev_node = node;
                 let mut exercise = false;
-                if let Some(j) = self.contract.right_at(i) {
-                    let o = self.observe(&path, j)?;
+                if (cash.election().is_none() || inner.is_some())
+                    && let Some(j) = self.contract.right_at(i)
+                {
+                    let (o, parts) = Self::observation_components(self.contract, &path, j)?;
                     let (elect, v) = Self::decision(&self.models[j], o)?;
                     exercise = cash.election().is_none() && elect;
+                    let reward = self.reward_mark(parts)?;
                     if exercise {
-                        lower = o.reward();
+                        lower = reward;
                         probabilities[j] += 1.;
                     }
                     if let Some((rep, subrng)) = inner {
                         if parent_node < node {
                             let first = (p * self.models.len() + j) * rep;
+                            // A common cash offset cancels in the martingale
+                            // increment. Shift both observations together when
+                            // the remaining swap would mask the innovation.
+                            let centered = if elect {
+                                reward.retained
+                            } else {
+                                cancels(self.base, v).then_some(self.base + v)
+                            };
                             let mut mean = 0.;
                             for l in 0..rep {
-                                let mut next = parent.clone();
+                                let mut next = parent.as_ref().unwrap_or(&self.initial).clone();
                                 self.advance(
                                     &mut next,
                                     parent_node..node,
                                     &subrng,
                                     (first + l) as u64,
+                                    &mut z,
                                 )?;
-                                let w = Self::decision(&self.models[j], self.observe(&next, j)?)?.1;
+                                let (observation, parts) =
+                                    Self::observation_components(self.contract, &next, j)?;
+                                let (take, w) = Self::decision(&self.models[j], observation)?;
+                                let w = if centered.is_none() {
+                                    w
+                                } else if take {
+                                    self.reward_mark(parts)?.retained.unwrap_or(self.base + w)
+                                } else {
+                                    self.base + w
+                                };
                                 mean = finite(mean + (w - mean) / ((l + 1) as f64))?;
                             }
-                            m = finite(m + (v - mean))?;
+                            m = finite(m + (centered.unwrap_or(v) - mean))?;
                         }
-                        upper = upper.max(finite(o.reward() - m)?);
-                        perfect = perfect.max(o.reward());
-                        parent = path.clone();
-                        parent_node = node;
+                        let candidate = reward.adjusted(m)?;
+                        if candidate.difference(upper) > 0. {
+                            upper = candidate;
+                        }
+                        if reward.difference(perfect) > 0. {
+                            perfect = reward;
+                        }
+                        if j + 1 < self.models.len() {
+                            parent = Some(path.clone());
+                            parent_node = node;
+                        }
                     }
                 }
                 cash.step(&path, i, exercise)?;
             }
-            let mut add =
-                |i: usize, v: f64| stats[i].push(v).map_err(|_| MarketModelError::Numerical);
-            add(0, lower)?;
-            add(1, cash.pv())?;
+            stats[0].push(lower, self.base)?;
+            physical
+                .push(cash.pv())
+                .map_err(|_| MarketModelError::Numerical)?;
             if inner.is_some() {
-                // Keep common large cancellation base cash out of the variance
-                // estimator and the paired gap. Never exercise is also admissible.
-                let high = upper.max(-m);
-                add(2, high)?;
-                add(3, finite(high - lower)?)?;
-                add(4, perfect)?;
+                // Never exercising is also admissible.
+                if -m > upper.incremental {
+                    upper = Mark {
+                        incremental: -m,
+                        retained: None,
+                    };
+                }
+                stats[1].push(upper, self.base)?;
+                gap.push(upper.difference(lower))
+                    .map_err(|_| MarketModelError::Numerical)?;
+                stats[2].push(perfect, self.base)?;
             }
         }
         for f in &mut probabilities {
             *f /= paths as f64;
         }
-        let estimate = |i: usize, base: f64| MarketMcEstimate::from_moments(&stats[i], base);
         let policy = MarketStoppingEstimate {
-            mark: estimate(0, self.base)?,
-            physical: estimate(1, 0.)?,
+            mark: stats[0].estimate(self.base)?,
+            physical: MarketMcEstimate::from_moments(&physical)?,
             exercise_probabilities: probabilities,
         };
         let bounds = if inner.is_some() {
             Some([
-                estimate(2, self.base)?,
-                estimate(3, 0.)?,
-                estimate(4, self.base)?,
+                stats[1].estimate(self.base)?,
+                MarketMcEstimate::from_moments(&gap)?,
+                stats[2].estimate(self.base)?,
             ])
         } else {
             None

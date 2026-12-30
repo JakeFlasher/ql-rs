@@ -77,3 +77,62 @@ fn validates_bank_assessment_property_and_collateral() {
         ))
     );
 }
+
+#[test]
+fn cre20_external_rating_takes_priority_over_a_stale_scra_grade() {
+    for short_term in [false, true] {
+        for (rating, grade, expected) in [
+            (CreditRating::BelowBb, BankGrade::A, 1.50),
+            (CreditRating::AaaToAa, BankGrade::C, 0.20),
+            (
+                CreditRating::Bb,
+                BankGrade::A,
+                if short_term { 0.50 } else { 1.0 },
+            ),
+            (
+                CreditRating::Unrated,
+                BankGrade::B,
+                if short_term { 0.50 } else { 0.75 },
+            ),
+        ] {
+            let mut bank = CreditExposure::new(CreditExposureClass::Bank, 100.);
+            bank.rating = rating;
+            bank.bank_grade = Some(grade);
+            bank.short_term = short_term;
+            let report =
+                try_evaluate_standardized_credit_risk(&StandardizedCreditRiskSpec::basel(vec![
+                    bank,
+                ]))
+                .unwrap();
+            assert_eq!(report.exposures[0].risk_weight, expected);
+        }
+    }
+}
+
+#[test]
+fn cre20_whole_loan_ltv_uses_gross_amount_and_inclusive_upper_bounds() {
+    for (cash_flow_dependent, weights) in [
+        (false, [0.20, 0.25, 0.30, 0.40, 0.50, 0.70]),
+        (true, [0.30, 0.35, 0.45, 0.60, 0.75, 1.05]),
+    ] {
+        for (i, ltv) in [0.5_f64, 0.6, 0.8, 0.9, 1.].into_iter().enumerate() {
+            for (amount, expected) in [
+                (ltv.next_down(), weights[i]),
+                (ltv, weights[i]),
+                (ltv.next_up(), weights[i + 1]),
+            ] {
+                let mut loan =
+                    CreditExposure::new(CreditExposureClass::ResidentialMortgage, amount);
+                loan.property_value = Some(1.);
+                loan.cash_flow_dependent = cash_flow_dependent;
+                loan.specific_provisions = 0.1;
+                loan.collateral = 0.05;
+                let report = try_evaluate_standardized_credit_risk(
+                    &StandardizedCreditRiskSpec::basel(vec![loan]),
+                )
+                .unwrap();
+                assert_eq!(report.exposures[0].risk_weight, expected);
+            }
+        }
+    }
+}

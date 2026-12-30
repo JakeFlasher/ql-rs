@@ -5,16 +5,17 @@ use super::fourier_cos::{
     price_tranche_from_cache, validate_schedule,
 };
 use super::{
-    BaselineOps, ComplexOps, HResult, HawkesComplex, HawkesContagionError, HawkesContagionParams,
-    HawkesJumpDistribution, HawkesRiccatiConfig, HawkesScalar, Jet1, JumpDistOps, ParamsOps,
-    PiecewiseBaselineIntensity, STATE_BLOWUP_LIMIT, adaptive_rk45_panel, build_tau_grid,
-    lookup_tau_idx, march_rk5_panel, solve_riccati_multi_horizon, zero_default_probs_multi,
+    BaselineOps, HResult, HawkesContagionError, HawkesContagionParams, HawkesJumpDistribution,
+    HawkesRiccatiConfig, HawkesScalar, Jet1, JumpDistOps, ParamsOps, PiecewiseBaselineIntensity,
+    STATE_BLOWUP_LIMIT, adaptive_rk45_panel, build_tau_grid, log_riccati_multi_horizon,
+    lookup_tau_idx, march_rk5_panel, zero_self_cumulants_multi,
 };
 use crate::ProtectionSide;
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Dual2, Real, TapeScope};
 use ql_math::PhiloxRng;
 use ql_math::quadrature::gauss_legendre;
+use ql_math::sample_moments::{AntitheticMean, AntitheticStats, SampleError};
 
 // ============================================================================
 // 6. Exact Ogata Thinning MC, Constituent Thinning & Contagion WWR-CVA
@@ -45,6 +46,7 @@ impl Default for HawkesMcConfig {
 }
 
 /// Summary statistics returned by [`simulate_hawkes_contagion_mc`].
+/// Conditional means are NaN for groups without observations.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HawkesMcReport {
     pub num_paths: usize,
@@ -184,12 +186,18 @@ pub fn simulate_hawkes_contagion_mc(
         params.ext_arrival_rate,
         params.ext_excitation,
     );
-    let (mut sum_lam, mut sum2_lam, mut sum_n, mut sum2_n, mut sum_l, mut sum2_l, mut sum_m) =
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    let (mut sum_lam_def, mut cnt_def, mut sum_lam_nodef, mut cnt_nodef) =
-        (0.0, 0usize, 0.0, 0usize);
-    let mut tr_sum = vec![0.0; cfg.tranches.len()];
-    let mut tr_sum2 = vec![0.0; cfg.tranches.len()];
+    let sample_error = |err: SampleError| {
+        HawkesContagionError::NonFiniteResult(format!("Ogata simulation: {err}"))
+    };
+    let mut intensity = AntitheticStats::default();
+    let mut count = AntitheticStats::default();
+    let mut losses = AntitheticStats::default();
+    let mut sum_m = 0.;
+    let mut lam_def = AntitheticMean::new(false);
+    let mut lam_nodef = AntitheticMean::new(false);
+    let mut tranches: Vec<_> = (0..cfg.tranches.len())
+        .map(|_| AntitheticStats::default())
+        .collect();
     let mut k_sum = vec![0.0; cfg.kth_orders.len()];
 
     for path in 0..cfg.num_paths as u64 {
@@ -198,11 +206,20 @@ pub fn simulate_hawkes_contagion_mc(
             (params.initial_intensity, 0usize, 0usize, 0.0, 0usize);
 
         for &(seg_a, seg_b, theta_c) in &segs {
-            let mut t = seg_a;
-            while t < seg_b {
+            let duration = seg_b - seg_a;
+            // Work in local time. Rejected proposals never reset the flow,
+            // so deterministic intensity paths are independent of their draws.
+            let mut t = 0.;
+            let mut last_jump = 0.;
+            let mut at_jump = lam;
+            let flow = |initial, dt| super::relax_intensity(initial, theta_c, kappa * dt);
+            while t < duration {
                 let rate_bar = lam.max(theta_c) + rho_ext;
+                if !rate_bar.is_finite() {
+                    return Err(sample_error(SampleError::NonFinite));
+                }
                 if rate_bar <= 0.0 {
-                    lam = theta_c + (lam - theta_c) * (-kappa * (seg_b - t)).exp();
+                    lam = flow(at_jump, duration - last_jump);
                     break;
                 }
                 proposals += 1;
@@ -212,45 +229,46 @@ pub fn simulate_hawkes_contagion_mc(
                     ));
                 }
                 let dt = -strm.next_u01().ln() / rate_bar;
-                if t + dt >= seg_b {
-                    lam = theta_c + (lam - theta_c) * (-kappa * (seg_b - t)).exp();
+                if t + dt >= duration {
+                    lam = flow(at_jump, duration - last_jump);
                     break;
                 }
                 t += dt;
-                lam = theta_c + (lam - theta_c) * (-kappa * dt).exp();
+                lam = flow(at_jump, t - last_jump);
                 let u_acc = strm.next_u01() * rate_bar;
-                if u_acc < lam {
+                let jump = if u_acc < lam {
                     let ell = params.loss_distribution.sample(&mut strm);
                     n_def += 1;
                     cum_loss += ell;
-                    lam += delta_self * ell;
+                    delta_self * ell
                 } else if u_acc < lam + rho_ext {
                     let y = params.ext_shock_distribution.sample(&mut strm);
                     m_ext += 1;
-                    lam += delta_ext * y;
+                    delta_ext * y
+                } else {
+                    0.
+                };
+                if jump != 0. {
+                    lam += jump;
+                    at_jump = lam;
+                    last_jump = t;
                 }
             }
         }
 
-        let nf = n_def as f64;
-        sum_lam += lam;
-        sum2_lam += lam * lam;
-        sum_n += nf;
-        sum2_n += nf * nf;
-        sum_l += cum_loss;
-        sum2_l += cum_loss * cum_loss;
+        intensity.push(lam).map_err(sample_error)?;
+        count.push(n_def as f64).map_err(sample_error)?;
+        losses.push(cum_loss).map_err(sample_error)?;
         sum_m += m_ext as f64;
         if n_def > 0 {
-            sum_lam_def += lam;
-            cnt_def += 1;
+            lam_def.push(lam);
         } else {
-            sum_lam_nodef += lam;
-            cnt_nodef += 1;
+            lam_nodef.push(lam);
         }
-        for (i, &(ka, kd)) in cfg.tranches.iter().enumerate() {
-            let tl = (cum_loss - ka).max(0.0).min(kd - ka);
-            tr_sum[i] += tl;
-            tr_sum2[i] += tl * tl;
+        for (samples, &(ka, kd)) in tranches.iter_mut().zip(&cfg.tranches) {
+            samples
+                .push((cum_loss - ka).max(0.0).min(kd - ka))
+                .map_err(sample_error)?;
         }
         for (i, &k) in cfg.kth_orders.iter().enumerate() {
             if n_def < k {
@@ -260,18 +278,21 @@ pub fn simulate_hawkes_contagion_mc(
     }
 
     let n = cfg.num_paths as f64;
-    let stats = |s: f64, s2: f64| -> (f64, f64, f64) {
-        let mean = s / n;
-        let var = if cfg.num_paths > 1 {
-            ((s2 - n * mean * mean) / (n - 1.0)).max(0.0)
-        } else {
-            0.0
-        };
-        (mean, var, (var / n).sqrt())
+    let stats = |samples: AntitheticStats| -> HResult<_> {
+        let (mean, se) = samples.finish().map_err(sample_error)?;
+        let variance = (n * se) * se;
+        if !variance.is_finite() {
+            return Err(sample_error(SampleError::Numerical));
+        }
+        Ok((mean, variance, se))
     };
-    let (mean_intensity, var_intensity, se_intensity) = stats(sum_lam, sum2_lam);
-    let (mean_default_count, var_default_count, se_default_count) = stats(sum_n, sum2_n);
-    let (mean_cumulative_loss, var_cumulative_loss, se_cumulative_loss) = stats(sum_l, sum2_l);
+    let conditional = |s: AntitheticMean<f64>| match s.finish() {
+        Err(SampleError::TooFew) => Ok(f64::NAN), // No paths in this group.
+        v => v.map_err(sample_error),
+    };
+    let (mean_intensity, var_intensity, se_intensity) = stats(intensity)?;
+    let (mean_default_count, var_default_count, se_default_count) = stats(count)?;
+    let (mean_cumulative_loss, var_cumulative_loss, se_cumulative_loss) = stats(losses)?;
 
     Ok(HawkesMcReport {
         num_paths: cfg.num_paths,
@@ -285,24 +306,13 @@ pub fn simulate_hawkes_contagion_mc(
         se_cumulative_loss,
         var_cumulative_loss,
         mean_ext_shock_count: sum_m / n,
-        conditional_intensity_given_default: if cnt_def > 0 {
-            sum_lam_def / cnt_def as f64
-        } else {
-            f64::NAN
-        },
-        conditional_intensity_given_no_default: if cnt_nodef > 0 {
-            sum_lam_nodef / cnt_nodef as f64
-        } else {
-            f64::NAN
-        },
-        tranche_expected_losses: tr_sum
-            .iter()
-            .zip(tr_sum2.iter())
-            .map(|(&s, &s2)| {
-                let (m, _, se) = stats(s, s2);
-                (m, se)
-            })
-            .collect(),
+        conditional_intensity_given_default: conditional(lam_def)?,
+        conditional_intensity_given_no_default: conditional(lam_nodef)?,
+        tranche_expected_losses: tranches
+            .into_iter()
+            .map(AntitheticStats::finish)
+            .collect::<Result<_, _>>()
+            .map_err(sample_error)?,
         kth_survival_probs: k_sum
             .iter()
             .map(|&s| {
@@ -341,6 +351,7 @@ pub fn thin_hawkes_to_constituents<T: Real>(
     cfg: HawkesRiccatiConfig,
 ) -> HResult<HawkesConstituentThinningReport<T>> {
     TapeScope::rollback_on_err(|| {
+        cfg.validate()?;
         params.validate_inner(cfg.enforce_subcritical)?;
         spec.discount.validate()?;
         if spec.constituent_weights.len() < 2
@@ -384,19 +395,31 @@ pub fn thin_hawkes_to_constituents<T: Real>(
         }
         let p_primal = params.primal();
 
-        let eval_surv = |prob: T, horizons: &[f64]| -> HResult<Vec<T>> {
+        let terminal = [spec.horizon];
+        let terminal_grid = build_tau_grid(&terminal, &params.baseline.knot_times);
+        let payment_grid = build_tau_grid(&spec.payment_times, &params.baseline.knot_times);
+        let shared = spec
+            .payment_times
+            .binary_search_by(|t| t.total_cmp(&spec.horizon))
+            .ok();
+        let poisson = params.deterministic_intensity();
+        let log_survival = |prob: T, horizons: &[f64], tau_grid: &[f64]| -> HResult<Vec<T>> {
             let one_m = T::one() - prob;
-            if one_m.val() <= 1e-15 {
-                return zero_default_probs_multi(params, horizons);
+            if poisson || (one_m.val() <= 0. && !one_m.has_nonzero_derivative_lanes()) {
+                let mut logs = zero_self_cumulants_multi(params, horizons, 0)?.log_p0_by_date;
+                if poisson {
+                    for x in &mut logs {
+                        *x *= prob;
+                    }
+                }
+                return Ok(logs);
             }
-            let tau_grid = build_tau_grid(horizons, &params.baseline.knot_times);
-            Ok(solve_riccati_multi_horizon(
+            Ok(log_riccati_multi_horizon(
                 params,
                 &p_primal,
                 horizons,
-                &tau_grid,
-                HawkesComplex::c_zero(),
-                HawkesComplex::c_real(one_m),
+                tau_grid,
+                super::MultiTransform::Thinned(prob),
                 cfg,
             )?
             .into_iter()
@@ -408,18 +431,30 @@ pub fn thin_hawkes_to_constituents<T: Real>(
         let mut spreads = Vec::new();
         let lgd = T::one() - spec.recovery_rate;
         for &zi in &z {
-            q_i.push(eval_surv(zi, &[spec.horizon])?[0]);
-            if !spec.payment_times.is_empty() {
-                let q_curve = eval_surv(zi, &spec.payment_times)?;
+            let q_curve = if spec.payment_times.is_empty() {
+                Vec::new()
+            } else {
+                log_survival(zi, &spec.payment_times, &payment_grid)?
+            };
+            q_i.push(if let Some(k) = shared {
+                q_curve[k]
+            } else {
+                log_survival(zi, &terminal, &terminal_grid)?[0]
+            });
+            if !q_curve.is_empty() {
                 let (mut prot, mut rpv01, mut prev_t, mut prev_q) =
                     (T::zero(), T::zero(), 0.0, T::one());
-                for (&t, &qt) in spec.payment_times.iter().zip(q_curve.iter()) {
-                    prot += lgd * spec.discount.df(0.5 * (prev_t + t)) * (prev_q - qt);
+                let mut prev_log = T::zero();
+                for (&t, &log_q) in spec.payment_times.iter().zip(q_curve.iter()) {
+                    let qt = log_q.exp();
+                    let dp = prev_q * (-(log_q - prev_log).exp_m1());
+                    prev_log = log_q;
+                    prot += lgd * spec.discount.df(0.5 * (prev_t + t)) * dp;
                     rpv01 += spec.discount.df(t) * (prev_q + qt) * 0.5 * (t - prev_t);
                     prev_t = t;
                     prev_q = qt;
                 }
-                if !rpv01.all_lanes_finite() || rpv01.val().abs() <= 1e-15 {
+                if !rpv01.all_lanes_finite() || rpv01.val() <= 0. {
                     return Err(HawkesContagionError::NonFiniteResult(
                         "constituent risky annuity is zero or non-finite".into(),
                     ));
@@ -428,20 +463,53 @@ pub fn thin_hawkes_to_constituents<T: Real>(
             }
         }
 
+        let logs = q_i;
+        let q_i: Vec<_> = logs.iter().map(|x| x.exp()).collect();
         let mut q_ij = vec![vec![T::zero(); m]; m];
         let mut rho_ij = vec![vec![T::zero(); m]; m];
         for i in 0..m {
             q_ij[i][i] = q_i[i];
             rho_ij[i][i] = T::one();
             for j in (i + 1)..m {
-                let q2 = eval_surv(z[i] + z[j], &[spec.horizon])?[0];
+                let both = if m == 2 { T::one() } else { z[i] + z[j] };
+                let sum = logs[i] + logs[j];
+                let log_join = if poisson {
+                    sum
+                } else {
+                    log_survival(both, &terminal, &terminal_grid)?[0]
+                };
+                let q2 = log_join.exp();
                 q_ij[i][j] = q2;
                 q_ij[j][i] = q2;
-                let den_sq = q_i[i] * (T::one() - q_i[i]) * q_i[j] * (T::one() - q_i[j]);
-                let rho = if den_sq.val() > 1e-30 {
-                    (q2 - q_i[i] * q_i[j]) / den_sq.sqrt()
-                } else {
+                let rho = if poisson || logs[i].val() == 0. || logs[j].val() == 0. {
                     T::zero()
+                } else {
+                    let (lo, hi) = if z[i].val() < z[j].val() {
+                        (i, j)
+                    } else {
+                        (j, i)
+                    };
+                    let gap = if z[lo].val() <= f64::EPSILON.sqrt() * z[hi].val() {
+                        // L(x) = log E[(1-x)^N]. Resolve L(b+a)-L(b) as
+                        // a L'(b+a/2) for a/b below sqrt(eps), where the
+                        // midpoint error is second order in the weight ratio.
+                        let mid = Jet1::variable(z[hi] + z[lo] * 0.5);
+                        let slope = log_riccati_multi_horizon(
+                            &params.map(Jet1::constant),
+                            &p_primal,
+                            &terminal,
+                            &terminal_grid,
+                            super::MultiTransform::Thinned(mid),
+                            cfg,
+                        )?[0]
+                            .re
+                            .dv;
+                        logs[lo] - z[lo] * slope
+                    } else {
+                        sum - log_join
+                    };
+                    let denom = (-logs[i].exp_m1()).sqrt() * (-logs[j].exp_m1()).sqrt();
+                    (log_join - sum * 0.5).exp() * (-gap.exp_m1()) / denom
                 };
                 rho_ij[i][j] = rho;
                 rho_ij[j][i] = rho;
@@ -480,6 +548,7 @@ pub struct HawkesContagionWwrCvaSpec<T: Real = f64> {
     pub exposure_intensity_coupling: T,
     pub exposure_loss_coupling: T,
     pub recovery_rate: T,
+    /// Strictly increasing positive times. The final time is the CVA horizon.
     pub exposure_times: Vec<f64>,
     pub exposure_profile: Vec<T>,
     pub epe_at_zero: T,
@@ -519,11 +588,11 @@ fn cva_riccati_tangent_rhs<S: HawkesScalar>(
     let (ml, dml) = p
         .loss_distribution
         .real_mgf_and_deriv(u + p.self_excitation * b)?;
-    let db = -p.mean_reversion * b - q + ml - S::one();
+    let db = -p.mean_reversion * b - q + (ml - S::one());
     let dbw = (-p.mean_reversion + p.self_excitation * dml) * bw;
     let mut da = p.mean_reversion * theta_c * b;
     let mut daw = p.mean_reversion * theta_c * bw;
-    if p.ext_arrival_rate.val() > 0.0 || p.ext_excitation.val() > 0.0 {
+    if p.has_external_shocks() {
         let (my, dmy) = p
             .ext_shock_distribution
             .real_mgf_and_deriv(p.ext_excitation * b)?;
@@ -546,7 +615,7 @@ fn apply_cva_eq_tail<S: HawkesScalar>(
         let (ml, dml) = p
             .loss_distribution
             .real_mgf_and_deriv(u + p.self_excitation * b)?;
-        let f = -p.mean_reversion * b - q + ml - S::one();
+        let f = -p.mean_reversion * b - q + (ml - S::one());
         let df = -p.mean_reversion + p.self_excitation * dml;
         if !df.all_lanes_finite() || df.val().abs() <= 1e-14 {
             return Err(HawkesContagionError::ExplosionOrStripBreach(
@@ -561,7 +630,7 @@ fn apply_cva_eq_tail<S: HawkesScalar>(
         }
     }
     let mut da = p.mean_reversion * theta_c * b;
-    if p.ext_arrival_rate.val() > 0.0 || p.ext_excitation.val() > 0.0 {
+    if p.has_external_shocks() {
         let (my, _) = p
             .ext_shock_distribution
             .real_mgf_and_deriv(p.ext_excitation * b)?;
@@ -576,7 +645,7 @@ fn apply_cva_eq_tail<S: HawkesScalar>(
     Ok([b, a, S::zero(), aw])
 }
 
-/// Evaluate $(\Psi, \partial_w \Psi)$ for $\Psi = \mathbb{E}[e^{u L_t + w \lambda_t - q \int_0^t \lambda_s ds}]$.
+/// Evaluate $(\log\Psi, \partial_w \log\Psi)$ for $\Psi = \mathbb{E}[e^{u L_t + w \lambda_t - q \int_0^t \lambda_s ds}]$.
 fn solve_cva_riccati_and_tangent<S: HawkesScalar>(
     p: &HawkesContagionParams<S>,
     p_primal: &HawkesContagionParams<f64>,
@@ -587,11 +656,15 @@ fn solve_cva_riccati_and_tangent<S: HawkesScalar>(
     cfg: HawkesRiccatiConfig,
 ) -> HResult<(S, S)> {
     if horizon <= 0.0 {
-        let psi = (w * p.initial_intensity).exp();
-        return Ok((psi, p.initial_intensity * psi));
+        return Ok((w * p.initial_intensity, p.initial_intensity));
     }
+    let clock = super::riccati_clock(p_primal.mean_reversion, horizon, w.val().abs());
+    let p = &*p.on_clock(clock);
+    let p_primal = &*p_primal.on_clock(clock);
+    let w = w * clock;
     let mut st = [w, S::zero(), S::one(), S::zero()];
     let mut st_p = [w.val(), 0.0, 1.0, 0.0];
+    let replay = p.needs_replay(&[u, w, q]);
     let (up, qp, w_abs) = (u.val(), q.val(), w.val().abs());
     let mut cva_cfg = cfg;
     cva_cfg.min_steps_per_panel = cfg.min_steps_per_panel.max(2);
@@ -606,7 +679,7 @@ fn solve_cva_riccati_and_tangent<S: HawkesScalar>(
     let h_cap = 0.05 / step_rate;
     let mut tau_start = 0.0;
     for (t_a, t_b, theta_c) in p.baseline.segments_up_to(horizon).into_iter().rev() {
-        let len = t_b - t_a;
+        let len = (t_b - t_a) * clock;
         let tp = theta_c.val();
         let (mesh, next_p) = adaptive_rk45_panel(
             st_p,
@@ -639,6 +712,8 @@ fn solve_cva_riccati_and_tangent<S: HawkesScalar>(
         st = march_rk5_panel(
             st,
             &mesh,
+            st_p,
+            replay,
             |y| cva_riccati_tangent_rhs(p, theta_c, u, q, y),
             |y, rem| apply_cva_eq_tail(p, theta_c, u, q, y, rem),
         )?;
@@ -647,13 +722,13 @@ fn solve_cva_riccati_and_tangent<S: HawkesScalar>(
 
     let [b, a, bw, aw] = st;
     let log_psi = a + b * p.initial_intensity;
-    if !log_psi.all_lanes_finite() || log_psi.val() > 650.0 {
+    let tangent = (aw + bw * p.initial_intensity) * clock;
+    if !log_psi.all_lanes_finite() || !tangent.all_lanes_finite() {
         return Err(HawkesContagionError::ExplosionOrStripBreach(
             "CVA Riccati exponent overflow".into(),
         ));
     }
-    let psi = log_psi.exp();
-    Ok((psi, (aw + bw * p.initial_intensity) * psi))
+    Ok((log_psi, tangent))
 }
 
 /// Evaluate Hawkes Contagion Wrong-Way Risk CVA via exact Riccati + tangent ODE quadrature,
@@ -664,6 +739,7 @@ pub fn price_hawkes_contagion_wwr_cva<T: Real>(
     cfg: HawkesRiccatiConfig,
 ) -> HResult<HawkesContagionWwrCvaReport<T>> {
     TapeScope::rollback_on_err(|| {
+        cfg.validate()?;
         params.validate_inner(cfg.enforce_subcritical)?;
         spec.discount.validate()?;
         if !spec.idiosyncratic_hazard.all_lanes_finite()
@@ -716,16 +792,11 @@ pub fn price_hawkes_contagion_wwr_cva<T: Real>(
                 .copied()
                 .filter(|&k| k > 0.0 && k < horizon),
         );
-        knots.sort_by(f64::total_cmp);
-        let mut panels = Vec::with_capacity(knots.len());
-        for x in knots {
-            if panels
-                .last()
-                .is_none_or(|&prev| x - prev > 1e-12 * horizon.max(1.0))
-            {
-                panels.push(x);
-            }
+        if let HawkesDiscountCurve::DiscountFactors { times, .. } = &spec.discount {
+            knots.extend(times.iter().copied().take_while(|&k| k < horizon));
         }
+        knots.sort_by(f64::total_cmp);
+        knots.dedup();
 
         let eval_epe = |t: f64| -> T {
             if t <= 0.0 {
@@ -745,46 +816,45 @@ pub fn price_hawkes_contagion_wwr_cva<T: Real>(
         };
 
         let (mut cva_indep, mut cva_wwr) = (T::zero(), T::zero());
-        for w_pan in panels.windows(2) {
-            let (mid, half) = (0.5 * (w_pan[0] + w_pan[1]), 0.5 * (w_pan[1] - w_pan[0]));
+        let inactive_zero = |x: T| x.val() == 0. && !x.has_nonzero_derivative_lanes();
+        let no_tilt = inactive_zero(a_lam) && inactive_zero(a_loss);
+        let no_beta = inactive_zero(beta);
+        for w_pan in knots.windows(2) {
+            let (mid, half) = (w_pan[0].midpoint(w_pan[1]), 0.5 * (w_pan[1] - w_pan[0]));
             let (mut pan_ind, mut pan_wwr) = (T::zero(), T::zero());
             for (&nx, &nw) in gl.nodes().iter().zip(gl.weights().iter()) {
                 let t = mid + half * nx;
                 let df = spec.discount.df(t);
                 let epe = eval_epe(t);
-                let surv_h0 = (-h0 * t).exp();
-
-                let (psi_ind, dpsi_ind) = solve_cva_riccati_and_tangent(
-                    params,
-                    &p_primal,
-                    t,
-                    T::zero(),
-                    T::zero(),
-                    beta,
-                    cfg,
-                )?;
-                let f_ind = lgd * df * epe * surv_h0 * (h0 * psi_ind + beta * dpsi_ind);
+                let solve = |loss, intensity, q| {
+                    solve_cva_riccati_and_tangent(params, &p_primal, t, loss, intensity, q, cfg)
+                };
+                let density = |log_survival: T, hazard: T| {
+                    lgd * df * epe * (log_survival - h0 * t).exp() * (h0 + beta * hazard)
+                };
+                let (log_ind, dlog_ind) = solve(T::zero(), T::zero(), beta)?;
+                let f_ind = density(log_ind, dlog_ind);
                 pan_ind += f_ind * nw;
 
-                let (z_e, _) = solve_cva_riccati_and_tangent(
-                    params,
-                    &p_primal,
-                    t,
-                    a_loss,
-                    a_lam,
-                    T::zero(),
-                    cfg,
-                )?;
-                let (psi_w, dpsi_w) =
-                    solve_cva_riccati_and_tangent(params, &p_primal, t, a_loss, a_lam, beta, cfg)?;
-                let f_wwr = lgd * df * (epe / z_e) * surv_h0 * (h0 * psi_w + beta * dpsi_w);
+                let f_wwr = if no_tilt {
+                    f_ind
+                } else {
+                    // Validate the exposure transform even when beta is zero.
+                    let (log_z, _) = solve(a_loss, a_lam, T::zero())?;
+                    if no_beta {
+                        f_ind
+                    } else {
+                        let (log_w, dlog_w) = solve(a_loss, a_lam, beta)?;
+                        density(log_w - log_z, dlog_w)
+                    }
+                };
                 pan_wwr += f_wwr * nw;
             }
             cva_indep += pan_ind * half;
             cva_wwr += pan_wwr * half;
         }
 
-        let (psi_term, _) = solve_cva_riccati_and_tangent(
+        let (log_term, _) = solve_cva_riccati_and_tangent(
             params,
             &p_primal,
             horizon,
@@ -793,10 +863,11 @@ pub fn price_hawkes_contagion_wwr_cva<T: Real>(
             beta,
             cfg,
         )?;
-        let terminal_cpty_survival = (-h0 * horizon).exp() * psi_term;
-        let terminal_cpty_default_prob = T::one() - terminal_cpty_survival;
+        let log_survival = log_term - h0 * horizon;
+        let terminal_cpty_survival = log_survival.exp();
+        let terminal_cpty_default_prob = -log_survival.exp_m1();
         let wwr_uplift = cva_wwr - cva_indep;
-        let wwr_multiplier = if cva_indep.val().abs() > 1e-15 {
+        let wwr_multiplier = if cva_indep.val() != 0. {
             cva_wwr / cva_indep
         } else {
             T::one()
@@ -828,7 +899,7 @@ pub fn price_hawkes_contagion_wwr_cva<T: Real>(
 }
 
 // ============================================================================
-// 7. Simultaneous Index + Tranche Calibration via Damped LM & 1-/2-Pass IFT
+// 7. Simultaneous Index + Tranche Calibration via Damped LM & IFT
 // ============================================================================
 
 /// Market quote instrument for simultaneous Hawkes–Dassios–Zhao calibration.
@@ -1062,13 +1133,8 @@ fn build_shared_quote_dates<S: HawkesScalar>(
         }
     }
     all_dates.sort_by(f64::total_cmp);
-    let tol = 1e-11 * all_dates.last().copied().unwrap_or(1.0).max(1.0);
-    let mut unique = Vec::with_capacity(all_dates.len());
-    for d in all_dates {
-        if unique.last().is_none_or(|&p| d - p > tol) {
-            unique.push(d);
-        }
-    }
+    all_dates.dedup();
+    let unique = all_dates;
     let indices = quotes
         .iter()
         .map(|q| match q {
@@ -1260,8 +1326,7 @@ fn svd_invert_guarded(h: &DMatrix<f64>, rcond: f64) -> HResult<(DMatrix<f64>, f6
 
 /// Calibrate $(\lambda_0, \kappa, \theta, \delta_{\mathrm{self}})$ (and optional $\rho_{\mathrm{ext}}$)
 /// to simultaneous index CDS and CDO tranche quotes via damped Levenberg–Marquardt,
-/// lifting exact first- and second-order `<T: Real>` (`Dual`, `Dual2`, `TapeVar`)
-/// sensitivities through SVD-guarded 1-/2-pass IFT wrapped in `TapeScope::rollback_on_err`.
+/// with SVD-guarded implicit differentiation of the optimality equations.
 pub fn calibrate_hawkes_contagion_tranches<T: Real>(
     initial_guess: &HawkesContagionParams<T>,
     quotes: &[HawkesCalibrationQuote<T>],
@@ -1275,6 +1340,7 @@ pub fn calibrate_hawkes_contagion_tranches<T: Real>(
                 "calibration needs >= p quotes and a flat baseline theta initial guess".into(),
             ));
         }
+        cfg.fourier.validate()?;
         initial_guess.validate()?;
         discount.validate()?;
         let (shared_dates, quote_indices, max_kd) = build_shared_quote_dates(quotes)?;
@@ -1596,30 +1662,18 @@ pub fn calibrate_hawkes_contagion_tranches<T: Real>(
             }
         };
 
-        // Center each optimality residual by subtracting its primal scalar value so the 1-/2-pass
-        // Newton-IFT lift anchors primal values identically to the converged feasible `phi` across
-        // f64, Dual, Dual2, and TapeVar while preserving exact 1st- and 2nd-order derivatives.
-        let newton_step = |base: &[T], f_val: &[T]| -> Vec<T> {
-            (0..p_dim)
-                .map(|i| {
-                    let s = (0..p_dim).fold(T::zero(), |acc, j| {
-                        let df_j = f_val[j] - T::from_f64(f_val[j].val());
-                        acc + df_j * h_inv[(i, j)]
-                    });
-                    base[i] - s
-                })
-                .collect()
-        };
-
-        // Pass 1: exact 1st-order Newton-IFT lift (`Dual`, `TapeVar`, 1st-order `Dual2`).
-        let phi0: Vec<T> = phi.iter().copied().map(T::from_f64).collect();
-        let phi1 = newton_step(&phi0, &eval_opt_f(&phi0)?);
-        // Pass 2: exact 2nd-order Newton-IFT lift (`Dual2`, Hessian `TapeVar`).
-        let phi_lifted = if T::needs_second_order() {
-            newton_step(&phi1, &eval_opt_f(&phi1)?)
-        } else {
-            phi1
-        };
+        // Center the residual to retain the converged primal. Each fixed
+        // inverse-Jacobian step recovers one derivative order.
+        let mut phi_lifted: Vec<T> = phi.iter().copied().map(T::from_f64).collect();
+        for _ in 0..T::derivative_order() {
+            let residual = eval_opt_f(&phi_lifted)?;
+            for (i, p) in phi_lifted.iter_mut().enumerate() {
+                let step = (0..p_dim).fold(T::zero(), |acc, j| {
+                    acc + (residual[j] - residual[j].val()) * h_inv[(i, j)]
+                });
+                *p -= step;
+            }
+        }
         if phi_lifted.iter().any(|x| !x.all_lanes_finite()) {
             return Err(HawkesContagionError::NonFiniteResult(
                 "non-finite lifted calibration params".into(),

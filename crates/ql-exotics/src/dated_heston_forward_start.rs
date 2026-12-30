@@ -1,4 +1,5 @@
 //! Forward-start price-index options with dated fixings and delayed settlement.
+use ql_ad::ScaledJetCoeff as Wide;
 use ql_instruments::{
     DatedEquityIndex, DatedEquityMarketError, EquityDiscountCurve, EquityFixings, EquityReturnType,
     OptionType,
@@ -45,6 +46,15 @@ pub enum DatedForwardStartError {
 type Result<T> = std::result::Result<T, DatedForwardStartError>;
 
 impl HestonEquityMarket<'_> {
+    pub(super) fn carry(&self, start: Date, end: Date) -> Result<(f64, f64, f64)> {
+        Ok(crate::discount_carry(
+            self.funding,
+            self.dividends,
+            start,
+            end,
+        )?)
+    }
+
     pub(super) fn observation(
         &self,
         as_of: Date,
@@ -65,7 +75,7 @@ impl HestonEquityMarket<'_> {
         reset: Date,
         expiry: Date,
         k: f64,
-    ) -> Result<HestonForwardStart> {
+    ) -> Result<(HestonForwardStart, f64)> {
         let start = reset.max(as_of);
         let t = self.model_clock.year_fraction(as_of, start, None, None);
         let horizon = self.model_clock.year_fraction(as_of, expiry, None, None);
@@ -75,7 +85,7 @@ impl HestonEquityMarket<'_> {
         {
             return Err(DatedForwardStartError::InvalidTerms);
         }
-        Ok(HestonForwardStart {
+        let terms = HestonForwardStart {
             spot: self.spot,
             moneyness: k,
             reset_time: t,
@@ -84,22 +94,26 @@ impl HestonEquityMarket<'_> {
             discount_expiry: self.funding.relative_discount(as_of, expiry)?,
             dividend_discount_reset: self.dividends.relative_discount(as_of, start)?,
             dividend_discount_expiry: self.dividends.relative_discount(as_of, expiry)?,
-        })
+        };
+        let growth = self.dividends.log_discount_change(start, expiry)?
+            - self.funding.log_discount_change(start, expiry)?;
+        Ok((terms, growth))
     }
 }
 
 pub(super) fn per_unit(
     mut integration: ForwardStartIntegration,
-    scale: f64,
+    scale: Wide,
 ) -> Result<ForwardStartIntegration> {
-    if !scale.is_finite() || scale <= 0. {
+    if !scale.hi.is_finite() || scale.hi <= 0. {
         return Err(ForwardStartError::Numerical.into());
     }
     if !integration.abs_tolerance.is_finite() || integration.abs_tolerance <= 0. {
         return Err(ForwardStartError::InvalidInput.into());
     }
-    integration.abs_tolerance =
-        (integration.abs_tolerance / scale).clamp(f64::from_bits(1), f64::MAX);
+    integration.abs_tolerance = (Wide::from_f64(integration.abs_tolerance) / scale)
+        .to_f64()
+        .clamp(f64::from_bits(1), f64::MAX);
     Ok(integration)
 }
 
@@ -167,40 +181,39 @@ impl DatedHestonForwardStart {
         if self.expiry <= as_of {
             let reset = observed(self.reset)?;
             let expiry = observed(self.expiry)?;
-            let delta = (-self.k).mul_add(reset, expiry);
+            let delta = Wide::from_f64(expiry) - Wide::from_f64(self.k) * reset;
             let payoff = match self.units {
                 ForwardStartUnits::Currency => delta,
-                ForwardStartUnits::Ratio if delta.is_finite() => delta / reset,
-                ForwardStartUnits::Ratio => expiry / reset - self.k,
+                ForwardStartUnits::Ratio => delta / reset,
             };
-            let intrinsic = (if call { payoff } else { -payoff }).max(0.);
             let df = if as_of == self.payment {
                 1.
             } else {
                 market.funding.relative_discount(as_of, self.payment)?
             };
-            return cash(self.notional * (df * intrinsic));
+            let value = (payoff * df * self.notional).to_f64();
+            return cash((if call { value } else { -value }).max(0.));
         }
         let anchor = if self.reset <= as_of {
             Some(observed(self.reset)?)
         } else {
             None
         };
-        let scale = self.notional
+        let scale = Wide::from_f64(self.notional)
             * market
                 .funding
                 .relative_discount(self.expiry, self.payment)?;
-        let mut v = market
-            .live_interval(as_of, self.reset, self.expiry, self.k)?
-            .price_with_reset(
-                &market.params,
-                self.units,
-                call,
-                anchor,
-                per_unit(integration, scale)?,
-            )?;
-        v.price *= scale;
-        v.estimated_error *= scale;
+        let (leg, growth) = market.live_interval(as_of, self.reset, self.expiry, self.k)?;
+        let mut v = leg.price_with_reset_and_log_carry(
+            &market.params,
+            self.units,
+            call,
+            anchor,
+            Some(growth),
+            per_unit(integration, scale)?,
+        )?;
+        v.price = (scale * v.price).to_f64();
+        v.estimated_error = (scale * v.estimated_error).to_f64();
         if !(v.price.is_finite() && v.estimated_error.is_finite()) {
             return Err(ForwardStartError::Numerical.into());
         }
@@ -212,13 +225,5 @@ impl DatedHestonForwardStart {
             return Err(ForwardStartError::NoConvergence.into());
         }
         Ok(v)
-    }
-}
-
-pub(super) fn log_ratio(x: f64, y: f64) -> f64 {
-    if (x - y).abs() < 0.5 * y {
-        ((x - y) / y).ln_1p()
-    } else {
-        x.ln() - y.ln()
     }
 }

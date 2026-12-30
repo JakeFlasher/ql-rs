@@ -114,6 +114,19 @@ fn a_positive_contrast_one_ulp_from_perfect_is_not_an_exact_tie() {
 }
 
 #[test]
+fn conditional_volatility_is_rounded_after_taking_the_square_root() {
+    // For r = 1 - k/2^53 the second loading is sqrt(k (2^54 - k))/2^53.
+    // These binary64 results use the integer radicand before rounding.
+    for (k, bits) in [(13., 0x3e6c_d82b_4461_59f0), (22., 0x3e72_c2fc_5954_56a4)] {
+        let r = 1. - k * (0.5 * f64::EPSILON);
+        for r in [-r, r] {
+            let a = factor(vec![vec![1., r], vec![r, 1.]], Root::Cholesky, false).unwrap();
+            assert_eq!(a[1][1].to_bits(), bits);
+        }
+    }
+}
+
+#[test]
 fn exact_schur_signs_catch_nonpairwise_singular_positive_and_indefinite_directions() {
     for scale in [[1., 1., 1.], [2f64.powi(-500), 1., 2f64.powi(500)]] {
         for r in [-0.5_f64, (-0.5_f64).next_up(), (-0.5_f64).next_down()] {

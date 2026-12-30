@@ -6,7 +6,7 @@
 //! and `老三板` NEEQ delisting recovery), credit-rating institutional suitability
 //! cliffs (`AA-`), `20`-trading-day Parisian face-value/market-cap delisting clocks,
 //! targeted convertible (`定向可转债`) lock-up/SOE-floored ratchets and SZSE
-//! Guideline No. 15 (2025 rev.) Arts. 14–16, 20, 27, 41 clauses, exact `i128`
+//! Guideline No. 15 (2025 rev.) Arts. 15, 20–22, 27, 41 scenarios, exact `i128`
 //! Fen conversion and odd-lot cash settlement, and post-July-2024 short-margin
 //! (`100%` / `120%` / unhedged) nonlinear HJB-PIDE pricing with linearized
 //! active-policy tangent sensitivities.
@@ -14,6 +14,7 @@
 use crate::errors::CbPricingError;
 use crate::pide::CcbJumpModel;
 use ql_ad::{Dual, Real};
+use ql_math::{norm_cdf, norm_pdf};
 use serde::{Deserialize, Serialize};
 
 fn invalid_req(msg: impl Into<String>) -> CbPricingError {
@@ -33,7 +34,7 @@ pub enum ChinaVenueRegime {
     ChiNextStar,
     /// Beijing Stock Exchange (`北交所`), statutory daily price-limit band `±30%`.
     Bse,
-    /// Risk-Warning Board (`ST / *ST`), statutory daily price-limit band `±5%`.
+    /// Risk-Warning Board (`ST / *ST`), legacy daily band `±5%`.
     RiskWarningSt,
     /// Delisted to NEEQ / Two-Net-and-Delisted Board (`老三板`), absorbing recovery state.
     DelistedNeeq,
@@ -488,8 +489,8 @@ impl SecuritiesLendingFrictionSpec {
     }
 }
 
-/// Targeted convertible (`定向可转债`) lock-up, SOE/par reset floor, SZSE Arts. 14–16 freeze
-/// windows, and SZSE Art. 41 M&A performance-shortfall 1.00-yuan repurchase specification.
+/// Targeted convertible (`定向可转债`) lock-up, SOE/par reset floor, contractual
+/// freeze windows and modeled one-yuan M&A performance-shortfall repurchase.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TargetedCbLockupRatchetSpec {
     /// Conversion lock-up end time `T_lock` in `[0, T]`.
@@ -500,17 +501,17 @@ pub struct TargetedCbLockupRatchetSpec {
     pub statutory_par_floor: f64,
     /// Optional governance dilution cap limiting `R_new <= multiplier * R_initial` (`multiplier >= 1.0`).
     pub max_dilution_ratio_multiplier: Option<f64>,
-    /// SZSE Art. 14 issuer non-call commitment freeze windows `(start_time, end_time)`.
+    /// Resolved issuer non-call commitments (SZSE Guideline 15 Art. 22) `(start_time, end_time)`.
     pub call_freeze_windows: Vec<(f64, f64)>,
-    /// SZSE Art. 15–16 downward-reset blackout windows `(start_time, end_time)`.
+    /// Contractual downward-reset blackout windows `(start_time, end_time)`.
     pub reset_freeze_windows: Vec<(f64, f64)>,
-    /// Scheduled board reset observation dates in `(0, T)`.
+    /// Scheduled board reset observation dates in `(0, T]`.
     pub reset_observation_times: Vec<f64>,
     /// Spot-to-conversion-price ratio below which downward reset triggers (e.g. `0.85`).
     pub reset_trigger_multiplier: f64,
     /// Governance probability / propensity in `[0, 1]` of executing downward reset when triggered.
     pub reset_propensity: f64,
-    /// SZSE Art. 41 M&A earn-out audit dates in `(0, T]`.
+    /// Contractual M&A earn-out audit dates in `(0, T]`.
     pub mna_shortfall_audit_times: Vec<f64>,
     /// Audit probability `p_shortfall in [0, 1]` of M&A performance shortfall at each audit date.
     pub mna_shortfall_probability: f64,
@@ -541,7 +542,7 @@ impl Default for TargetedCbLockupRatchetSpec {
 }
 
 impl TargetedCbLockupRatchetSpec {
-    /// Validate statutory lock-up, `1.00`-yuan par floor, freeze windows, and Art. 41 parameters.
+    /// Validate lock-up, `1.00`-yuan par floor, freeze windows and M&A parameters.
     pub fn validate(&self, maturity: f64) -> Result<(), CbPricingError> {
         if !self.lockup_end_time.is_finite()
             || self.lockup_end_time < 0.0
@@ -613,7 +614,7 @@ impl TargetedCbLockupRatchetSpec {
         Ok(())
     }
 
-    /// Whether issuer call is frozen at time `t` under SZSE Guideline No. 15 Art. 14.
+    /// Whether a non-call commitment covers time `t`.
     #[must_use]
     pub fn is_call_frozen(&self, t: f64) -> bool {
         self.call_freeze_windows
@@ -621,7 +622,7 @@ impl TargetedCbLockupRatchetSpec {
             .any(|&(s, e)| t >= s - 1e-12 && t <= e + 1e-12)
     }
 
-    /// Whether downward reset is frozen at time `t` under SZSE Guideline No. 15 Arts. 15–16.
+    /// Whether a reset blackout covers time `t`.
     #[must_use]
     pub fn is_reset_frozen(&self, t: f64) -> bool {
         self.reset_freeze_windows
@@ -661,7 +662,7 @@ impl TargetedCbLockupRatchetSpec {
             .max(dilution_floor))
     }
 
-    /// Apply SZSE Art. 15 downward-only reset subject to `minimum_legal_reset_price`.
+    /// Apply a downward-only reset subject to `minimum_legal_reset_price`.
     pub fn apply_downward_reset(
         &self,
         current_conv_price: f64,
@@ -814,8 +815,9 @@ pub enum ExactCorporateActionFen {
     },
 }
 
-/// Exact `i128` Fen conversion share delivery, CSDC odd-lot cash remainder, and SZSE Art. 41
-/// mandatory `1.00`-yuan performance-shortfall bond repurchase decomposition.
+/// Exact `i128` Fen conversion, CSDC odd-lot cash and performance-shortfall
+/// repurchase. SZSE Guideline 15 Art. 41 addresses execution and disclosure.
+/// The one-yuan lot price and shortfall formula are model assumptions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExactConversionSettlement {
     /// Surviving convertible principal settled, in integer Fen (`1 RMB = 100 Fen`).
@@ -826,13 +828,13 @@ pub struct ExactConversionSettlement {
     pub shares: i128,
     /// CSDC odd-lot cash remainder in Fen (`par_fen - shares * conv_price_fen`).
     pub odd_lot_fen: i128,
-    /// Bond units repurchased and cancelled under SZSE Art. 41 M&A performance shortfall.
+    /// Bond units repurchased and cancelled under the modeled M&A agreement.
     pub repurchased_bonds: i128,
     /// Surviving convertible bond units converted into shares + odd-lot cash.
     pub surviving_bonds: i128,
     /// Cancelled bond principal in Fen (`repurchased_bonds * unit_par_fen`).
     pub cancelled_par_fen: i128,
-    /// Nominal Art. 41 repurchase cash paid in Fen (`100` Fen = `1.00` RMB when `repurchased_bonds > 0`).
+    /// Modeled repurchase cash paid in Fen (`100` Fen = `1.00` RMB when `repurchased_bonds > 0`).
     pub nominal_repurchase_cash_fen: i128,
 }
 
@@ -909,25 +911,12 @@ impl ExactConversionSettlement {
                 "bonds must be >= 0 and unit_par_fen must be > 0",
             ));
         }
-        if conv_price_fen < 100 {
-            return Err(invalid_req(
-                "conv_price_fen must be >= 100 Fen (1.00 RMB statutory par floor)",
-            ));
-        }
         let par_fen = bonds
             .checked_mul(unit_par_fen)
             .ok_or_else(|| invalid_req("i128 overflow computing par_fen"))?;
-        let shares = par_fen / conv_price_fen;
-        let odd_lot_fen = par_fen - shares * conv_price_fen;
         Ok(Self {
-            par_fen,
-            conv_price_fen,
-            shares,
-            odd_lot_fen,
-            repurchased_bonds: 0,
             surviving_bonds: bonds,
-            cancelled_par_fen: 0,
-            nominal_repurchase_cash_fen: 0,
+            ..Self::from_par_and_price_fen(par_fen, conv_price_fen)?
         })
     }
 
@@ -1019,15 +1008,17 @@ impl ExactConversionSettlement {
         initial_price_fen: i128,
         actions: &[ExactCorporateActionFen],
     ) -> Result<i128, CbPricingError> {
+        if initial_price_fen < 100 {
+            return Err(invalid_req("initial conversion price is below par"));
+        }
         actions
             .iter()
             .copied()
             .try_fold(initial_price_fen, Self::apply_corporate_action_fen)
     }
 
-    /// Decompose an M&A targeted convertible lot under SZSE Guideline No. 15 Art. 41 into
-    /// mandatory `1.00`-RMB (`100`-Fen) repurchased-and-cancelled bonds and exact CSDC odd-lot
-    /// conversion settlement on surviving bonds.
+    /// Apply the shortfall formula with a modeled `1.00`-RMB (`100`-Fen) lot
+    /// repurchase and settle surviving bonds with exact CSDC odd-lot cash.
     pub fn with_art41_shortfall_fen(
         initial_bonds: i128,
         unit_par_fen: i128,
@@ -1066,21 +1057,11 @@ impl ExactConversionSettlement {
         let cancelled_par_fen = repurchased_bonds
             .checked_mul(unit_par_fen)
             .ok_or_else(|| invalid_req("i128 overflow in cancelled_par_fen"))?;
-        let par_fen = surviving_bonds
-            .checked_mul(unit_par_fen)
-            .ok_or_else(|| invalid_req("i128 overflow in surviving par_fen"))?;
-        let shares = par_fen / conv_price_fen;
-        let odd_lot_fen = par_fen - shares * conv_price_fen;
-        let nominal_repurchase_cash_fen = if repurchased_bonds > 0 { 100 } else { 0 };
         Ok(Self {
-            par_fen,
-            conv_price_fen,
-            shares,
-            odd_lot_fen,
             repurchased_bonds,
-            surviving_bonds,
             cancelled_par_fen,
-            nominal_repurchase_cash_fen,
+            nominal_repurchase_cash_fen: if repurchased_bonds > 0 { 100 } else { 0 },
+            ..Self::from_bonds_fen(surviving_bonds, unit_par_fen, conv_price_fen)?
         })
     }
 
@@ -1089,6 +1070,7 @@ impl ExactConversionSettlement {
     #[must_use]
     pub const fn is_conserved(&self) -> bool {
         if self.conv_price_fen < 100
+            || self.shares < 0
             || self.odd_lot_fen < 0
             || self.odd_lot_fen >= self.conv_price_fen
         {
@@ -1159,7 +1141,7 @@ pub struct RegimeDelistingLendingPideSpec {
     pub credit: CreditSuitabilitySpec,
     /// Post-July-2024 securities-lending and `T+1` settlement friction specification.
     pub lending: SecuritiesLendingFrictionSpec,
-    /// Targeted CB lock-up, SOE/par reset floor, freeze windows, and Art. 41 M&A shortfall rules.
+    /// Targeted CB lock-up, SOE/par reset floor, freeze windows and M&A shortfall parameters.
     pub lockup_ratchet: TargetedCbLockupRatchetSpec,
     /// Parisian `20`-day delisting clock and NEEQ recovery specification.
     pub delisting: DelistingCascadeSpec,
@@ -1378,7 +1360,8 @@ pub struct RegimeDelistingLendingReport {
     pub parisian_clock_values: Vec<f64>,
     /// Terminal absorbing NEEQ (`老三板`) recovery value `V_NEEQ(S_0, g_0)`.
     pub neeq_delisted_value: f64,
-    /// Defaultable straight-bond floor (conversion, calls, resets, and puts disabled) at initial state.
+    /// Defaultable debt with conversion, calls, resets and puts disabled.
+    /// Mandatory performance-shortfall cancellations still apply.
     pub straight_bond_floor: f64,
     /// Immediate conversion parity `(par_value / initial_conversion_price) * spot`.
     pub parity_value: f64,
@@ -1388,9 +1371,9 @@ pub struct RegimeDelistingLendingReport {
     pub clipped_jump_compensator: f64,
     /// Statutory integer-share and CSDC odd-lot Fen settlement for one initial bond unit.
     pub exact_initial_settlement: ExactConversionSettlement,
-    /// Total tridiagonal linear solves executed across the primal rollback.
+    /// Tridiagonal solves in the convertible primal rollback, excluding the floor and tangents.
     pub total_linear_solves: usize,
-    /// Total nonlinear Howard/Picard iterations executed across the primal rollback.
+    /// Howard/Picard iterations in the convertible primal rollback.
     pub total_nonlinear_iterations: usize,
     /// Maximum discrete LCP complementarity residual across all time steps and slices.
     pub max_complementarity_residual: f64,
@@ -1453,29 +1436,43 @@ fn interp_piecewise_linear(knots: &[(f64, f64)], t: f64) -> f64 {
     v0 + (t - t0) / (t1 - t0) * (v1 - v0)
 }
 
-fn norm_pdf(x: f64) -> f64 {
-    (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
-}
-
-/// Exact variance-matched diffusion volatility of a daily Gaussian return winsorized to
-/// `[ln(1 - b_m), ln(1 + b_m)]`.
+/// Annualize the central variance after clipping both log-return tails.
 fn winsorized_venue_volatility(sigma: f64, dt_day: f64, venue: ChinaVenueRegime) -> f64 {
-    let Some((z_min, z_max)) = venue.log_return_band() else {
-        return 0.0;
+    let Some((lo, hi)) = venue.log_return_band() else {
+        return 0.;
     };
-    let s = sigma * dt_day.max(1e-8).sqrt();
-    if s <= 1e-14 {
+    let sd = sigma * dt_day.sqrt();
+    if sd * 10. <= hi.min(-lo) {
         return sigma;
     }
-    let a = z_min / s;
-    let b = z_max / s;
-    let cdf_a = ql_math::norm_cdf(a);
-    let cdf_b = ql_math::norm_cdf(b);
-    let second_moment = z_min * z_min * cdf_a
-        + s * s * ((cdf_b - cdf_a) - b * norm_pdf(b) + a * norm_pdf(a))
-        + z_max * z_max * (1.0 - cdf_b);
-    (second_moment / dt_day.max(1e-8))
-        .max(1e-12)
+    let half = |bound: f64| {
+        let z = bound / sd;
+        let tail = norm_cdf(-z);
+        // Positive half moments, including the point mass at the limit.
+        let mean = if z == 0. {
+            0.5 * bound
+        } else {
+            bound * (tail - norm_pdf(0.) * (-0.5 * z * z).exp_m1() / z)
+        };
+        let interior = if z < 0.5 {
+            // Integrate u² φ(zu) on [0,1] in units of bound².
+            // Φ(z)−1/2−zφ(z) loses three powers of z here.
+            let (mut term, mut sum) = (1., 1. / 3.);
+            for k in 1..=12 {
+                term *= -0.5 * z * z / f64::from(k);
+                sum += term / f64::from(2 * k + 3);
+            }
+            z * norm_pdf(0.) * sum
+        } else {
+            ((0.5 - tail) - z * norm_pdf(z)) / (z * z)
+        };
+        (mean, bound * bound * (tail + interior))
+    };
+    let (left, left2) = half(-lo);
+    let (right, right2) = half(hi);
+    let mean = right - left;
+    ((left2 + right2 - mean * mean) / dt_day)
+        .max(0.)
         .sqrt()
         .min(sigma)
 }
@@ -1812,12 +1809,7 @@ fn spatial_row_coeffs<T: Real>(
             return (T::zero(), -rho, T::zero());
         }
     }
-    let gap_mult = if d_active && g_active {
-        1.0 - lending.gap_factor
-    } else {
-        1.0
-    };
-    let a = 0.5 * sigma_m * sigma_m * gap_mult;
+    let a = 0.5 * sigma_m * sigma_m;
     let b_base = mu_0 - T::from_f64(a);
     let inv_dy2 = 1.0 / (dy * dy);
     let inv_2dy = 0.5 / dy;
@@ -1850,6 +1842,27 @@ fn spatial_row_coeffs<T: Real>(
             w_lo += lending.lambda_eff * inv_dy;
         }
     }
+    // Keep the drift stencil fixed across gamma policies. Their difference
+    // must vanish at zero gamma, where Dyy−Dy = 0 on the log grid.
+    if d_active && lending.gap_factor > 0.0 {
+        let gap = a * lending.gap_factor;
+        let lo_gap = w_lo - T::from_f64(gap * (inv_dy2 + inv_2dy));
+        let hi_gap = w_hi - T::from_f64(gap * (inv_dy2 - inv_2dy));
+        let least = if lo_gap.val() <= hi_gap.val() {
+            lo_gap
+        } else {
+            hi_gap
+        };
+        if g_active {
+            w_lo = lo_gap;
+            w_hi = hi_gap;
+        }
+        // Add only enough common diffusion to keep both stencils nonnegative.
+        if least.val() < 0. {
+            w_lo -= least;
+            w_hi -= least;
+        }
+    }
     let diag = -(w_lo + w_hi + rho);
     (w_lo, diag, w_hi)
 }
@@ -1874,7 +1887,7 @@ fn extract_derivative_signs(u: &[f64], dy: f64, delta_pos: &mut [bool], gamma_po
 /// Evaluate variation-diminishing `C^2` cubic B-spline `(s(y0), s'(y0), s''(y0))` on a uniform
 /// `y`-grid. Strictly non-negative weights preserve all discrete comparison-principle and
 /// Parisian monotonicity invariants without Gibbs oscillation across barrier cliffs.
-fn eval_natural_cubic_spline<T: Real>(y_min: f64, dy: f64, values: &[T], y0: f64) -> (T, T, T) {
+fn smooth_log_grid<T: Real>(y_min: f64, dy: f64, values: &[T], y0: f64) -> (T, T, T) {
     let n = values.len();
     let get_node = |idx: isize| -> T {
         if idx < 0 {
@@ -1919,6 +1932,132 @@ fn eval_natural_cubic_spline<T: Real>(y_min: f64, dy: f64, values: &[T], y0: f64
     (val, d1, d2)
 }
 
+#[derive(Clone, Copy, Default)]
+struct TimeNode {
+    time: f64,
+    theta: f64,
+    day_close: bool,
+    coupon: f64,
+    audit: bool,
+    reset: bool,
+}
+
+// Contract and coefficient dates split the original time steps. Only
+// exchange closes advance the Parisian clock. A coupon is paid once
+// even when all other events at that time are exercise restrictions.
+fn time_mesh(
+    spec: &RegimeDelistingLendingPideSpec,
+    dy: f64,
+    resets: bool,
+) -> Result<Vec<TimeNode>, CbPricingError> {
+    let days = spec.trading_days;
+    let dt = spec.maturity / days as f64;
+    let regular = days - spec.rannacher_steps.min(days);
+    let mut nodes = vec![TimeNode::default()];
+    let node = |time| TimeNode {
+        time,
+        ..TimeNode::default()
+    };
+    for day in 1..=days {
+        if day > regular {
+            nodes.push(node((day as f64 - 0.5) * dt));
+        }
+        let time = if day == days {
+            spec.maturity
+        } else {
+            day as f64 * dt
+        };
+        nodes.push(TimeNode {
+            day_close: true,
+            ..node(time)
+        });
+    }
+    let terms = &spec.lockup_ratchet;
+    for &(time, coupon) in &spec.coupon_schedule {
+        if coupon > 0. {
+            nodes.push(TimeNode {
+                coupon,
+                ..node(time.min(spec.maturity))
+            });
+        }
+    }
+    if terms.mna_shortfall_probability > 0. && terms.mna_shortfall_cancel_fraction > 0. {
+        for &time in &terms.mna_shortfall_audit_times {
+            nodes.push(TimeNode {
+                audit: true,
+                ..node(time.min(spec.maturity))
+            });
+        }
+    }
+    if resets {
+        for &time in terms
+            .reset_observation_times
+            .iter()
+            .filter(|&&t| !terms.is_reset_frozen(t))
+        {
+            nodes.push(TimeNode {
+                reset: true,
+                ..node(time.min(spec.maturity))
+            });
+        }
+    }
+    let mut split = |t| {
+        if t > 0. && t < spec.maturity {
+            nodes.push(node(t));
+        }
+    };
+    split(terms.lockup_end_time);
+    if spec.soft_call_price.is_some() {
+        split(spec.soft_call_start_time);
+        for &(from, to) in &terms.call_freeze_windows {
+            split(from);
+            split(to);
+        }
+    }
+    if spec.conditional_put_price.is_some() {
+        split(spec.conditional_put_start_time);
+    }
+    if let Some(put) = spec.credit.downgrade_put {
+        split(put.start_time);
+        split(put.end_time);
+    }
+    for &(t, _) in spec
+        .rate_curve_knots
+        .iter()
+        .chain(&spec.lending.borrow_fee_knots)
+    {
+        split(t);
+    }
+    nodes.sort_by(|a, b| a.time.total_cmp(&b.time));
+    let mut mesh: Vec<TimeNode> = Vec::with_capacity(nodes.len());
+    let max_diag = spec.base_volatility.powi(2) / dy.powi(2) + 1.;
+    for mut n in nodes {
+        if let Some(prev) = mesh.last_mut() {
+            let width = n.time - prev.time;
+            if prev.time > 0. && width <= 8. * f64::EPSILON * n.time {
+                prev.day_close |= n.day_close;
+                prev.audit |= n.audit;
+                prev.reset |= n.reset;
+                prev.coupon += n.coupon;
+                if !prev.coupon.is_finite() {
+                    return Err(CbPricingError::NonFiniteResult);
+                }
+                continue;
+            }
+            if !width.recip().is_finite() {
+                return Err(invalid_req("unrepresentable PIDE interval"));
+            }
+            n.theta = if n.time > regular as f64 * dt && regular < days {
+                1.
+            } else {
+                0.5_f64.max(1. - 0.90 / (width * max_diag))
+            };
+        }
+        mesh.push(n);
+    }
+    Ok(mesh)
+}
+
 #[derive(Clone)]
 struct PreparedProblem {
     n_x: usize,
@@ -1933,17 +2072,17 @@ struct PreparedProblem {
     delist_spot: f64,
     mu_short: Option<f64>,
     s_credit_ref: f64,
-    step_times: Vec<f64>,
-    step_thetas: Vec<f64>,
-    step_is_day_close: Vec<bool>,
-    step_discrete_coupon: Vec<f64>,
-    step_is_audit: Vec<bool>,
-    step_is_reset: Vec<bool>,
+    mesh: Vec<TimeNode>,
 }
 
 impl PreparedProblem {
-    fn slice_count(&self) -> usize {
-        self.reset_prices.len() * self.venues.len() * self.ratings.len() * self.d_max
+    // All reset states have identical debt cashflows when conversion is disabled.
+    fn conversion_prices(&self, straight: bool) -> &[f64] {
+        if straight {
+            &self.reset_prices[..1]
+        } else {
+            &self.reset_prices
+        }
     }
 
     #[inline]
@@ -1972,10 +2111,16 @@ fn prepare_problem(
     let y_max = (3.5_f64).max((y0 + 2.0).ceil());
     let n_x = spec.spot_grid_nodes;
     let dy = (y_max - y_min) / (n_x - 1) as f64;
+    if !y0.is_finite() || !dy.is_finite() || !delist_spot.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
     let spots: Vec<f64> = (0..n_x)
         .map(|i| p_ref * (y_min + i as f64 * dy).exp())
         .collect();
 
+    if spots.iter().any(|&v| !v.is_finite() || v <= 0.) {
+        return Err(CbPricingError::NonFiniteResult);
+    }
     let mut venues = Vec::with_capacity(2);
     if !spec.initial_venue.is_delisted() {
         venues.push(spec.initial_venue);
@@ -2003,7 +2148,11 @@ fn prepare_problem(
 
     let mut reset_prices = vec![spec.initial_conversion_price];
     if spec.lockup_ratchet.reset_propensity > 0.0
-        && !spec.lockup_ratchet.reset_observation_times.is_empty()
+        && spec
+            .lockup_ratchet
+            .reset_observation_times
+            .iter()
+            .any(|&t| !spec.lockup_ratchet.is_reset_frozen(t))
     {
         let floor = spec
             .lockup_ratchet
@@ -2020,64 +2169,7 @@ fn prepare_problem(
         }
     }
 
-    // Build backward time mesh across trading days, splitting final Rannacher days into half-steps:
-    let mut step_times = Vec::with_capacity(spec.trading_days + spec.rannacher_steps + 1);
-    let mut step_thetas = Vec::with_capacity(spec.trading_days + spec.rannacher_steps);
-    let mut step_is_day_close = Vec::with_capacity(spec.trading_days + spec.rannacher_steps);
-    step_times.push(0.0);
-    let r_days = spec.rannacher_steps.min(spec.trading_days);
-    let cn_days = spec.trading_days - r_days;
-    let max_explicit_diag = (spec.base_volatility * spec.base_volatility) / (dy * dy) + 1.0;
-
-    for d in 1..=cn_days {
-        let t = d as f64 * dt_day;
-        let theta = (0.5_f64).max(1.0 - 0.90 / (dt_day * max_explicit_diag));
-        step_times.push(t);
-        step_thetas.push(theta);
-        step_is_day_close.push(true);
-    }
-    for d in 0..r_days {
-        let t_base = (cn_days + d) as f64 * dt_day;
-        step_times.push(t_base + 0.5 * dt_day);
-        step_thetas.push(1.0);
-        step_is_day_close.push(false);
-        step_times.push(t_base + dt_day);
-        step_thetas.push(1.0);
-        step_is_day_close.push(true);
-    }
-    let n_steps = step_thetas.len();
-    let mut step_discrete_coupon = vec![0.0; n_steps + 1];
-    for &(ct, amount) in &spec.coupon_schedule {
-        let idx = step_times
-            .iter()
-            .enumerate()
-            .min_by(|a, b| (a.1 - ct).abs().total_cmp(&(b.1 - ct).abs()))
-            .map_or(n_steps, |(k, _)| k);
-        step_discrete_coupon[idx] += amount;
-    }
-    let mut step_is_audit = vec![false; n_steps + 1];
-    for &at in &spec.lockup_ratchet.mna_shortfall_audit_times {
-        let idx = step_times
-            .iter()
-            .enumerate()
-            .min_by(|a, b| (a.1 - at).abs().total_cmp(&(b.1 - at).abs()))
-            .map_or(n_steps, |(k, _)| k);
-        if idx > 0 {
-            step_is_audit[idx] = true;
-        }
-    }
-    let mut step_is_reset = vec![false; n_steps + 1];
-    for &rt in &spec.lockup_ratchet.reset_observation_times {
-        let idx = step_times
-            .iter()
-            .enumerate()
-            .min_by(|a, b| (a.1 - rt).abs().total_cmp(&(b.1 - rt).abs()))
-            .map_or(n_steps, |(k, _)| k);
-        if idx > 0 && idx < n_steps {
-            step_is_reset[idx] = true;
-        }
-    }
-
+    let mesh = time_mesh(spec, dy, reset_prices.len() == 2)?;
     Ok(PreparedProblem {
         n_x,
         y_min,
@@ -2093,12 +2185,7 @@ fn prepare_problem(
         s_credit_ref: spec
             .credit_reference_spot
             .unwrap_or(spec.initial_conversion_price),
-        step_times,
-        step_thetas,
-        step_is_day_close,
-        step_discrete_coupon,
-        step_is_audit,
-        step_is_reset,
+        mesh,
     })
 }
 
@@ -2129,18 +2216,13 @@ fn hazard_at_spot<T: Real>(
     if raw.val() < 0.0 { T::zero() } else { raw }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn obstacles_at(
     spec: &RegimeDelistingLendingPideSpec,
     t: f64,
     spot: f64,
     conv_price: f64,
     tier: CreditSuitabilityTier,
-    straight_bond_only: bool,
 ) -> (f64, f64) {
-    if straight_bond_only {
-        return (f64::NEG_INFINITY, f64::INFINITY);
-    }
     let conv_ratio = spec.par_value / conv_price;
     let conv_eligible = t >= spec.lockup_ratchet.lockup_end_time - 1e-12;
     let conv_val = if conv_eligible {
@@ -2186,14 +2268,14 @@ fn obstacles_at(
 fn apply_discrete_close_and_events<T: Real>(
     spec: &RegimeDelistingLendingPideSpec,
     prep: &PreparedProblem,
-    step_idx: usize,
+    at: TimeNode,
     straight_bond_only: bool,
     values: &mut [Vec<T>],
     scratch: &mut [Vec<T>],
 ) {
     let n_x = prep.n_x;
     // 1. Parisian delisting close update + optional ST board transition:
-    if prep.step_is_day_close[step_idx - 1] {
+    if at.day_close {
         for s in 0..values.len() {
             scratch[s].copy_from_slice(&values[s]);
         }
@@ -2201,11 +2283,15 @@ fn apply_discrete_close_and_events<T: Real>(
             .venues
             .iter()
             .position(|&v| v == ChinaVenueRegime::RiskWarningSt);
-        for r_idx in 0..prep.reset_prices.len() {
+        for (r_idx, &price) in prep
+            .conversion_prices(straight_bond_only)
+            .iter()
+            .enumerate()
+        {
             let conv_ratio = if straight_bond_only {
                 0.0
             } else {
-                spec.par_value / prep.reset_prices[r_idx]
+                spec.par_value / price
             };
             for (v_idx, &venue) in prep.venues.iter().enumerate() {
                 for (g_idx, &tier) in prep.ratings.iter().enumerate() {
@@ -2248,14 +2334,8 @@ fn apply_discrete_close_and_events<T: Real>(
         }
     }
 
-    // 2. SZSE Art. 15–16 downward reset observation:
-    let t = prep.step_times[step_idx];
-    if !straight_bond_only
-        && prep.step_is_reset[step_idx]
-        && prep.reset_prices.len() == 2
-        && !spec.lockup_ratchet.is_reset_frozen(t)
-        && spec.lockup_ratchet.reset_propensity > 0.0
-    {
+    // 2. Scheduled downward reset observation.
+    if !straight_bond_only && at.reset {
         let p0 = prep.reset_prices[0];
         let p_floor = prep.reset_prices[1];
         let r0 = spec.par_value / p0;
@@ -2285,15 +2365,11 @@ fn apply_discrete_close_and_events<T: Real>(
         }
     }
 
-    // 3. SZSE Art. 41 M&A performance-shortfall mandatory 1.00-yuan repurchase-cancellation:
-    if !straight_bond_only
-        && prep.step_is_audit[step_idx]
-        && spec.lockup_ratchet.mna_shortfall_probability > 0.0
-        && spec.lockup_ratchet.mna_shortfall_cancel_fraction > 0.0
-    {
+    // 3. A mandatory cancellation also reduces the outstanding debt floor.
+    if at.audit {
         let p_sf = spec.lockup_ratchet.mna_shortfall_probability;
         let phi = spec.lockup_ratchet.mna_shortfall_cancel_fraction;
-        let nominal_per_unit = 1.00 / (spec.lockup_ratchet.mna_lot_units as f64);
+        let nominal_per_unit = (spec.par_value / 100.) / spec.lockup_ratchet.mna_lot_units as f64;
         let retain = 1.0 - p_sf * phi;
         let cash_add = p_sf * nominal_per_unit;
         for slice in values.iter_mut() {
@@ -2304,7 +2380,7 @@ fn apply_discrete_close_and_events<T: Real>(
     }
 
     // 4. Discrete scheduled coupon cashflow:
-    let disc_cpn = prep.step_discrete_coupon[step_idx];
+    let disc_cpn = at.coupon;
     if disc_cpn > 0.0 {
         for slice in values.iter_mut() {
             for v in slice.iter_mut() {
@@ -2312,6 +2388,38 @@ fn apply_discrete_close_and_events<T: Real>(
             }
         }
     }
+}
+
+// At maturity the holder still has the inclusive put and conversion
+// rights. Redemption replaces the pre-maturity soft-call decision.
+fn terminal_values<T: Real>(
+    spec: &RegimeDelistingLendingPideSpec,
+    prep: &PreparedProblem,
+    straight: bool,
+) -> Vec<Vec<T>> {
+    let prices = prep.conversion_prices(straight);
+    let slices = prices.len() * prep.venues.len() * prep.ratings.len() * prep.d_max;
+    let mut values = vec![vec![T::from_f64(spec.redemption_value); prep.n_x]; slices];
+    if !straight {
+        for (r, &price) in prices.iter().enumerate() {
+            for (g, &tier) in prep.ratings.iter().enumerate() {
+                let row: Vec<_> = prep
+                    .spots
+                    .iter()
+                    .map(|&spot| {
+                        let (floor, _) = obstacles_at(spec, spec.maturity, spot, price, tier);
+                        T::from_f64(spec.redemption_value.max(floor))
+                    })
+                    .collect();
+                for v in 0..prep.venues.len() {
+                    for clock in 0..prep.d_max {
+                        values[prep.slice_index(r, v, g, clock)].copy_from_slice(&row);
+                    }
+                }
+            }
+        }
+    }
+    values
 }
 
 struct PrimalRollbackOutput {
@@ -2328,32 +2436,12 @@ fn run_primal_rollback(
     straight_bond_only: bool,
     record_policies: bool,
 ) -> Result<PrimalRollbackOutput, CbPricingError> {
-    let n_slices = prep.slice_count();
     let n_x = prep.n_x;
-    let n_steps = prep.step_thetas.len();
-    let mut values = vec![vec![0.0; n_x]; n_slices];
+    let n_steps = prep.mesh.len() - 1;
+    let mut values = terminal_values::<f64>(spec, prep, straight_bond_only);
+    let n_slices = values.len();
     let mut next_values = vec![vec![0.0; n_x]; n_slices];
     let mut scratch = vec![vec![0.0; n_x]; n_slices];
-
-    // Terminal condition at t = T:
-    let conv_eligible_t = spec.maturity >= spec.lockup_ratchet.lockup_end_time - 1e-12;
-    for (r_idx, &conv_px) in prep.reset_prices.iter().enumerate() {
-        let conv_ratio = spec.par_value / conv_px;
-        for v_idx in 0..prep.venues.len() {
-            for g_idx in 0..prep.ratings.len() {
-                for c_par in 0..prep.d_max {
-                    let s_idx = prep.slice_index(r_idx, v_idx, g_idx, c_par);
-                    for i in 0..n_x {
-                        values[s_idx][i] = if straight_bond_only || !conv_eligible_t {
-                            spec.redemption_value
-                        } else {
-                            spec.redemption_value.max(conv_ratio * prep.spots[i])
-                        };
-                    }
-                }
-            }
-        }
-    }
 
     let mut step_policies = if record_policies {
         vec![Vec::new(); n_steps]
@@ -2392,17 +2480,17 @@ fn run_primal_rollback(
         apply_discrete_close_and_events(
             spec,
             prep,
-            step + 1,
+            prep.mesh[step + 1],
             straight_bond_only,
             &mut values,
             &mut scratch,
         );
 
-        let t_n = prep.step_times[step];
-        let t_np1 = prep.step_times[step + 1];
+        let t_n = prep.mesh[step].time;
+        let t_np1 = prep.mesh[step + 1].time;
         let dt = t_np1 - t_n;
         let inv_dt = 1.0 / dt;
-        let theta = prep.step_thetas[step];
+        let theta = prep.mesh[step + 1].theta;
         let one_m_theta = 1.0 - theta;
         let r_n = rate_at(spec, t_n);
         let r_np1 = rate_at(spec, t_np1);
@@ -2414,7 +2502,11 @@ fn run_primal_rollback(
             Vec::new()
         };
 
-        for (r_idx, &conv_px) in prep.reset_prices.iter().enumerate() {
+        for (r_idx, &conv_px) in prep
+            .conversion_prices(straight_bond_only)
+            .iter()
+            .enumerate()
+        {
             let conv_ratio = if straight_bond_only {
                 0.0
             } else {
@@ -2478,10 +2570,7 @@ fn run_primal_rollback(
                             jump_buf.fill(0.0);
                         }
 
-                        if straight_bond_only {
-                            delta_pos_prev.fill(false);
-                            gamma_pos_prev.fill(false);
-                        } else {
+                        if !straight_bond_only {
                             extract_derivative_signs(
                                 v_prev,
                                 prep.dy,
@@ -2492,11 +2581,6 @@ fn run_primal_rollback(
 
                         for i in 0..n_x {
                             let spot = prep.spots[i];
-                            let (lo_obs, hi_obs) =
-                                obstacles_at(spec, t_n, spot, conv_px, tier, straight_bond_only);
-                            psi_lo[i] = lo_obs;
-                            psi_hi[i] = hi_obs;
-
                             let lam_np1 =
                                 hazard_at_spot(&spec.credit, tier, spot, prep.s_credit_ref, 0.0);
                             let lam_n = lam_np1;
@@ -2577,9 +2661,13 @@ fn run_primal_rollback(
                             base_lo[i] = -theta * b_w_lo;
                             base_diag[i] = inv_dt - theta * b_w_diag;
                             base_hi[i] = -theta * b_w_hi;
-                            beta_diag[i] = base_diag[i] + theta * lend_n.lambda_eff / prep.dy;
-                            picard_diag[i] = base_diag[i] + beta_diag[i];
-                            u_iter[i] = v_prev[i].clamp(psi_lo[i], psi_hi[i]);
+                            if !straight_bond_only {
+                                (psi_lo[i], psi_hi[i]) =
+                                    obstacles_at(spec, t_n, spot, conv_px, tier);
+                                beta_diag[i] = base_diag[i] + theta * lend_n.lambda_eff / prep.dy;
+                                picard_diag[i] = base_diag[i] + beta_diag[i];
+                                u_iter[i] = v_prev[i].clamp(psi_lo[i], psi_hi[i]);
+                            }
                         }
 
                         if straight_bond_only {
@@ -2598,10 +2686,8 @@ fn run_primal_rollback(
                             continue;
                         }
 
-                        let mut converged = false;
-                        let mut final_comp_res = 0.0_f64;
-
-                        for iter in 0..spec.max_nonlinear_iterations {
+                        let mut iter = 0;
+                        loop {
                             extract_derivative_signs(
                                 &u_iter,
                                 prep.dy,
@@ -2611,6 +2697,7 @@ fn run_primal_rollback(
 
                             // Evaluate M(pi(u_iter)) * u_iter - rhs_fixed and complementarity residual:
                             let mut comp_res = 0.0_f64;
+                            let mut converged = true;
                             for i in 0..n_x {
                                 let lam_n = hazard_at_spot(
                                     &spec.credit,
@@ -2655,6 +2742,12 @@ fn run_primal_rollback(
                                 let w_pdas = u_iter[i] - r_i / beta_diag[i];
                                 let z_clamped = w_pdas.clamp(psi_lo[i], psi_hi[i]);
                                 let phi_i = (u_iter[i] - z_clamped).abs();
+                                if !phi_i.is_finite() {
+                                    return Err(CbPricingError::NonFiniteResult);
+                                }
+                                let roundoff =
+                                    4. * f64::EPSILON * u_iter[i].abs().max(z_clamped.abs());
+                                converged &= phi_i <= spec.policy_tolerance.max(roundoff);
                                 comp_res = comp_res.max(phi_i);
 
                                 obs_action[i] = if w_pdas <= psi_lo[i] {
@@ -2667,118 +2760,66 @@ fn run_primal_rollback(
                                 sys_rhs[i] = z_clamped;
                             }
 
-                            final_comp_res = comp_res;
-                            if iter > 0 && comp_res <= spec.policy_tolerance {
-                                converged = true;
+                            if iter > 0 && converged {
+                                max_comp_res = max_comp_res.max(comp_res);
                                 break;
                             }
-
-                            total_nonlinear_iterations += 1;
-                            match spec.solver_mode {
-                                NonlinearHjbSolverMode::HowardPolicyIteration => {
-                                    if iter <= 14 {
-                                        for i in 0..n_x {
-                                            match obs_action[i] {
-                                                ObstacleAction::Hold => {
-                                                    sys_rhs[i] = rhs_fixed[i];
-                                                }
-                                                ObstacleAction::Lower => {
-                                                    lo[i] = 0.0;
-                                                    diag[i] = 1.0;
-                                                    hi[i] = 0.0;
-                                                    sys_rhs[i] = psi_lo[i];
-                                                }
-                                                ObstacleAction::Upper => {
-                                                    lo[i] = 0.0;
-                                                    diag[i] = 1.0;
-                                                    hi[i] = 0.0;
-                                                    sys_rhs[i] = psi_hi[i];
-                                                }
-                                            }
-                                        }
-                                        solve_tridiagonal(
-                                            &lo,
-                                            &diag,
-                                            &hi,
-                                            &sys_rhs,
-                                            &mut c_sc,
-                                            &mut d_sc,
-                                            &mut u_next,
-                                        );
-                                    } else {
-                                        // Degenerate tie-flip fallback: proximal contraction step
-                                        for i in 0..n_x {
-                                            let base_u = (if i > 0 {
-                                                base_lo[i] * u_iter[i - 1]
-                                            } else {
-                                                0.0
-                                            }) + base_diag[i] * u_iter[i]
-                                                + (if i + 1 < n_x {
-                                                    base_hi[i] * u_iter[i + 1]
-                                                } else {
-                                                    0.0
-                                                });
-                                            sys_rhs[i] = base_u + beta_diag[i] * sys_rhs[i];
-                                        }
-                                        solve_tridiagonal(
-                                            &base_lo,
-                                            &picard_diag,
-                                            &base_hi,
-                                            &sys_rhs,
-                                            &mut c_sc,
-                                            &mut d_sc,
-                                            &mut u_next,
-                                        );
-                                    }
-                                    total_linear_solves += 1;
-                                }
-                                NonlinearHjbSolverMode::PicardFixedPoint => {
-                                    for i in 0..n_x {
-                                        let base_u = (if i > 0 {
-                                            base_lo[i] * u_iter[i - 1]
-                                        } else {
-                                            0.0
-                                        }) + base_diag[i] * u_iter[i]
-                                            + (if i + 1 < n_x {
-                                                base_hi[i] * u_iter[i + 1]
-                                            } else {
-                                                0.0
-                                            });
-                                        sys_rhs[i] = base_u + beta_diag[i] * sys_rhs[i];
-                                    }
-                                    solve_tridiagonal(
-                                        &base_lo,
-                                        &picard_diag,
-                                        &base_hi,
-                                        &sys_rhs,
-                                        &mut c_sc,
-                                        &mut d_sc,
-                                        &mut u_next,
-                                    );
-                                    total_linear_solves += 1;
-                                }
+                            if iter == spec.max_nonlinear_iterations {
+                                return Err(solver_err(format!(
+                                    "nonlinear HJB solver did not converge at step {step}: residual {comp_res:.3e}"
+                                )));
                             }
-                            u_iter.copy_from_slice(&u_next);
+                            // After 15 Howard steps use the same proximal update
+                            // as Picard to resolve switching between tied policies.
+                            let (lower, main, upper) = if spec.solver_mode
+                                == NonlinearHjbSolverMode::HowardPolicyIteration
+                                && iter < 15
+                            {
+                                for i in 0..n_x {
+                                    if obs_action[i] == ObstacleAction::Hold {
+                                        sys_rhs[i] = rhs_fixed[i];
+                                    } else {
+                                        // sys_rhs already contains the clamped obstacle.
+                                        lo[i] = 0.;
+                                        diag[i] = 1.;
+                                        hi[i] = 0.;
+                                    }
+                                }
+                                (&lo, &diag, &hi)
+                            } else {
+                                for i in 0..n_x {
+                                    let left = if i > 0 {
+                                        base_lo[i] * u_iter[i - 1]
+                                    } else {
+                                        0.
+                                    };
+                                    let right = if i + 1 < n_x {
+                                        base_hi[i] * u_iter[i + 1]
+                                    } else {
+                                        0.
+                                    };
+                                    let base_u = left + base_diag[i] * u_iter[i] + right;
+                                    sys_rhs[i] = base_u + beta_diag[i] * sys_rhs[i];
+                                }
+                                (&base_lo, &picard_diag, &base_hi)
+                            };
+                            solve_tridiagonal(
+                                lower,
+                                main,
+                                upper,
+                                &sys_rhs,
+                                &mut c_sc,
+                                &mut d_sc,
+                                &mut u_next,
+                            );
+                            total_nonlinear_iterations += 1;
+                            total_linear_solves += 1;
+                            iter += 1;
+                            std::mem::swap(&mut u_iter, &mut u_next);
                         }
-
-                        if !converged && final_comp_res > 1e-6 {
-                            return Err(solver_err(format!(
-                                "nonlinear HJB solver did not converge at step {step}: residual {final_comp_res:.3e}"
-                            )));
-                        }
-                        if u_iter.iter().any(|v| !v.is_finite()) {
-                            return Err(CbPricingError::NonFiniteResult);
-                        }
-                        max_comp_res = max_comp_res.max(final_comp_res);
                         next_values[s_idx].copy_from_slice(&u_iter);
 
                         if record_policies {
-                            extract_derivative_signs(
-                                &u_iter,
-                                prep.dy,
-                                &mut delta_pos,
-                                &mut gamma_pos,
-                            );
                             policies_at_step.push(FrozenSlicePolicy {
                                 obstacle: obs_action.clone(),
                                 delta_pos: delta_pos.clone(),
@@ -2807,56 +2848,23 @@ fn run_primal_rollback(
     })
 }
 
-type ActiveTangentJet = Dual<4>;
+type ActiveTangentJet = Dual<3>;
 
 fn run_active_policy_tangent_rollback(
     spec: &RegimeDelistingLendingPideSpec,
     prep: &PreparedProblem,
     step_policies: &[Vec<FrozenSlicePolicy>],
 ) -> Vec<Vec<ActiveTangentJet>> {
-    let n_slices = prep.slice_count();
     let n_x = prep.n_x;
-    let n_steps = prep.step_thetas.len();
-    let mut values = vec![vec![ActiveTangentJet::zero(); n_x]; n_slices];
+    let n_steps = prep.mesh.len() - 1;
+    let mut values = terminal_values::<ActiveTangentJet>(spec, prep, false);
+    let n_slices = values.len();
     let mut next_values = vec![vec![ActiveTangentJet::zero(); n_x]; n_slices];
     let mut scratch = vec![vec![ActiveTangentJet::zero(); n_x]; n_slices];
 
-    let q_borrow_shift = ActiveTangentJet {
-        val: 0.0,
-        d: [1.0, 0.0, 0.0, 0.0],
-    };
-    let recall_hazard = ActiveTangentJet {
-        val: spec.lending.recall_hazard,
-        d: [0.0, 1.0, 0.0, 0.0],
-    };
-    let credit_shift = ActiveTangentJet {
-        val: 0.0,
-        d: [0.0, 0.0, 1.0, 0.0],
-    };
-    let rate_shift = ActiveTangentJet {
-        val: 0.0,
-        d: [0.0, 0.0, 0.0, 1.0],
-    };
-
-    let conv_eligible_t = spec.maturity >= spec.lockup_ratchet.lockup_end_time - 1e-12;
-    for (r_idx, &conv_px) in prep.reset_prices.iter().enumerate() {
-        let conv_ratio = spec.par_value / conv_px;
-        for v_idx in 0..prep.venues.len() {
-            for g_idx in 0..prep.ratings.len() {
-                for c_par in 0..prep.d_max {
-                    let s_idx = prep.slice_index(r_idx, v_idx, g_idx, c_par);
-                    for i in 0..n_x {
-                        let pay = if conv_eligible_t {
-                            spec.redemption_value.max(conv_ratio * prep.spots[i])
-                        } else {
-                            spec.redemption_value
-                        };
-                        values[s_idx][i] = ActiveTangentJet::from_f64(pay);
-                    }
-                }
-            }
-        }
-    }
+    let q_borrow_shift = ActiveTangentJet::variable(0., 0);
+    let recall_hazard = ActiveTangentJet::variable(spec.lending.recall_hazard, 1);
+    let credit_shift = ActiveTangentJet::variable(0., 2);
 
     let mut jump_buf = vec![ActiveTangentJet::zero(); n_x];
     let mut lo = vec![ActiveTangentJet::zero(); n_x];
@@ -2867,16 +2875,23 @@ fn run_active_policy_tangent_rollback(
     let mut d_sc = vec![ActiveTangentJet::zero(); n_x];
 
     for step in (0..n_steps).rev() {
-        apply_discrete_close_and_events(spec, prep, step + 1, false, &mut values, &mut scratch);
+        apply_discrete_close_and_events(
+            spec,
+            prep,
+            prep.mesh[step + 1],
+            false,
+            &mut values,
+            &mut scratch,
+        );
 
-        let t_n = prep.step_times[step];
-        let t_np1 = prep.step_times[step + 1];
+        let t_n = prep.mesh[step].time;
+        let t_np1 = prep.mesh[step + 1].time;
         let dt = t_np1 - t_n;
         let inv_dt = 1.0 / dt;
-        let theta = prep.step_thetas[step];
+        let theta = prep.mesh[step + 1].theta;
         let one_m_theta = 1.0 - theta;
-        let r_n = ActiveTangentJet::from_f64(rate_at(spec, t_n)) + rate_shift;
-        let r_np1 = ActiveTangentJet::from_f64(rate_at(spec, t_np1)) + rate_shift;
+        let r_n = ActiveTangentJet::from_f64(rate_at(spec, t_n));
+        let r_np1 = ActiveTangentJet::from_f64(rate_at(spec, t_np1));
         let cont_coupon = spec.coupon_rate * spec.par_value;
 
         for (r_idx, &conv_px) in prep.reset_prices.iter().enumerate() {
@@ -2928,8 +2943,7 @@ fn run_active_policy_tangent_rollback(
 
                         for i in 0..n_x {
                             let spot = prep.spots[i];
-                            let (psi_lo_i, psi_hi_i) =
-                                obstacles_at(spec, t_n, spot, conv_px, tier, false);
+                            let (psi_lo_i, psi_hi_i) = obstacles_at(spec, t_n, spot, conv_px, tier);
                             match pol.obstacle[i] {
                                 ObstacleAction::Lower => {
                                     lo[i] = ActiveTangentJet::zero();
@@ -3064,8 +3078,14 @@ pub fn solve_regime_delisting_lending_pide(
     spec: &RegimeDelistingLendingPideSpec,
 ) -> Result<RegimeDelistingLendingReport, CbPricingError> {
     let prep = prepare_problem(spec)?;
-    let par_fen = (spec.par_value * 100.0).round() as i128;
-    let conv_px_fen = (spec.initial_conversion_price * 100.0).round() as i128;
+    let fen = |x| {
+        let (q, r, d) = crate::state::tick_quotient(x, 2)
+            .ok_or_else(|| invalid_req("amount outside exact Fen range"))?;
+        i128::try_from(q + u128::from(r >= d - r))
+            .map_err(|_| invalid_req("amount outside exact Fen range"))
+    };
+    let par_fen = fen(spec.par_value)?;
+    let conv_px_fen = fen(spec.initial_conversion_price)?;
     let exact_initial_settlement =
         ExactConversionSettlement::from_par_and_price_fen(par_fen, conv_px_fen)?;
 
@@ -3081,6 +3101,12 @@ pub fn solve_regime_delisting_lending_pide(
         spec.delisting
             .neeq_recovery_value(spec.par_value, 0.0, spec.spot, spec.initial_rating);
 
+    if ![parity_value, neeq_delisted_value, neeq_straight_bond_floor]
+        .into_iter()
+        .all(f64::is_finite)
+    {
+        return Err(CbPricingError::NonFiniteResult);
+    }
     if spec.initial_venue.is_delisted() {
         return Ok(RegimeDelistingLendingReport {
             value: neeq_delisted_value,
@@ -3122,6 +3148,7 @@ pub fn solve_regime_delisting_lending_pide(
     let mut parisian_clock_values = Vec::with_capacity(prep.d_max + 1);
     let mut spline_d1_at_c0 = 0.0;
     let mut spline_d2_at_c0 = 0.0;
+    let mut exercise_delta = None;
 
     let (lo_t0, hi_t0) = obstacles_at(
         spec,
@@ -3129,17 +3156,26 @@ pub fn solve_regime_delisting_lending_pide(
         spec.spot,
         spec.initial_conversion_price,
         spec.initial_rating,
-        false,
     );
 
     for c_par in 0..prep.d_max {
         let s_idx = prep.slice_index(0, v0_idx, g0_idx, c_par);
-        let (v_c, d1_c, d2_c) =
-            eval_natural_cubic_spline(prep.y_min, prep.dy, &primal.values_t0[s_idx], y0);
-        parisian_clock_values.push(v_c.clamp(lo_t0, hi_t0));
+        let (v_c, d1_c, d2_c) = smooth_log_grid(prep.y_min, prep.dy, &primal.values_t0[s_idx], y0);
+        let value = v_c.clamp(lo_t0, hi_t0);
+        parisian_clock_values.push(value);
         if c_par == spec.initial_parisian_days {
             spline_d1_at_c0 = d1_c;
             spline_d2_at_c0 = d2_c;
+            if v_c != value || lo_t0 == hi_t0 {
+                // Differentiate the active cash or conversion payoff.
+                exercise_delta = Some(
+                    if spec.lockup_ratchet.lockup_end_time <= 1e-12 && value == parity_value {
+                        conv_ratio_0
+                    } else {
+                        0.
+                    },
+                );
+            }
         }
     }
     parisian_clock_values.push(neeq_delisted_value);
@@ -3149,8 +3185,7 @@ pub fn solve_regime_delisting_lending_pide(
         neeq_straight_bond_floor
     } else {
         let s_idx = prep.slice_index(0, v0_idx, g0_idx, spec.initial_parisian_days);
-        let (bf, _, _) =
-            eval_natural_cubic_spline(prep.y_min, prep.dy, &straight_out.values_t0[s_idx], y0);
+        let (bf, _, _) = smooth_log_grid(prep.y_min, prep.dy, &straight_out.values_t0[s_idx], y0);
         bf
     };
 
@@ -3162,11 +3197,17 @@ pub fn solve_regime_delisting_lending_pide(
             recall_hazard_sensitivity: 0.0,
             credit_spread_cs01: 0.0,
         }
-    } else if spec.compute_greeks {
+    } else if !spec.compute_greeks {
+        RegimeDelistingLendingGreeks::default()
+    } else if let Some(delta) = exercise_delta {
+        RegimeDelistingLendingGreeks {
+            delta,
+            ..Default::default()
+        }
+    } else {
         let tangent_t0 = run_active_policy_tangent_rollback(spec, &prep, &primal.step_policies);
         let s_idx = prep.slice_index(0, v0_idx, g0_idx, spec.initial_parisian_days);
-        let (val_jet, _, _) =
-            eval_natural_cubic_spline(prep.y_min, prep.dy, &tangent_t0[s_idx], y0);
+        let (val_jet, _, _) = smooth_log_grid(prep.y_min, prep.dy, &tangent_t0[s_idx], y0);
         RegimeDelistingLendingGreeks {
             delta: spline_d1_at_c0 / spec.spot,
             gamma: (spline_d2_at_c0 - spline_d1_at_c0) / (spec.spot * spec.spot),
@@ -3174,9 +3215,21 @@ pub fn solve_regime_delisting_lending_pide(
             recall_hazard_sensitivity: val_jet.d[1],
             credit_spread_cs01: val_jet.d[2] * 1e-4,
         }
-    } else {
-        RegimeDelistingLendingGreeks::default()
     };
+    if !parisian_clock_values.iter().all(|v| v.is_finite())
+        || ![
+            straight_bond_floor,
+            greeks.delta,
+            greeks.gamma,
+            greeks.borrow_fee_dv01,
+            greeks.recall_hazard_sensitivity,
+            greeks.credit_spread_cs01,
+        ]
+        .into_iter()
+        .all(f64::is_finite)
+    {
+        return Err(CbPricingError::NonFiniteResult);
+    }
 
     let vk0 = &prep.venue_kernels[v0_idx];
     Ok(RegimeDelistingLendingReport {

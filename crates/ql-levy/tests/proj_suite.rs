@@ -2064,3 +2064,119 @@ fn proj_generic_cumulant_grid_ad_parity_density_occupation_and_geometric_asian()
         assert!((tgrad[1] - ga_d.price.d[1]).abs() < 1e-10);
     }
 }
+
+#[test]
+fn one_fixing_asian_prices_resolve_broad_and_narrow_lognormal_tails() {
+    for sigma in [5., 3., 1e-4, 1e-6] {
+        let base = BlackScholesLevy { sigma };
+        let sato = ql_levy::SatoProcess::new(base, 0.5);
+        for strike in [99., 100., 101.] {
+            for option_type in [OptionType::Call, OptionType::Put] {
+                let spec = ProjAsianSpec {
+                    spot: 100.,
+                    strike,
+                    rate: 0.,
+                    div_yield: 0.,
+                    expiry: 1.,
+                    option_type,
+                    monitoring_dates: 1,
+                    grid_power: 9,
+                    include_spot_in_average: false,
+                };
+                let expected =
+                    black_scholes_price(100., strike, sigma, 1., 0., 0., option_type.is_call());
+                for report in [
+                    price_aproj_arithmetic_asian(&base, &spec).unwrap(),
+                    price_proj_geometric_asian(&base, &spec).unwrap(),
+                    ql_levy::price_sato_aproj_arithmetic_asian(&sato, &spec).unwrap(),
+                ] {
+                    assert!(
+                        (report.price - expected).abs() < 2e-8,
+                        "sigma={sigma} K={strike} {option_type:?} got {}, expected {expected}",
+                        report.price
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn density_support_and_short_toeplitz_kernels_keep_their_endpoints() {
+    for sigma in [0.2, 1e-6, 1e-7] {
+        let grid = project_levy_transition_density(
+            &BlackScholesLevy { sigma },
+            0.,
+            0.,
+            1.,
+            9,
+            ProjSplineOrder::Cubic,
+        )
+        .unwrap();
+        let peak = grid.evaluate(-0.5 * sigma * sigma, ProjSplineOrder::Cubic);
+        assert!((peak * sigma * std::f64::consts::TAU.sqrt() - 1.).abs() < 5e-8);
+        for x in [-f64::MAX, f64::MAX] {
+            for order in [ProjSplineOrder::Linear, ProjSplineOrder::Cubic] {
+                assert_eq!(grid.evaluate(x, order), 0.);
+            }
+        }
+    }
+    for n in 0..=13 {
+        let kernel: Vec<_> = (0..n).map(|k| k as f64 + 1.).collect();
+        let theta: Vec<_> = (0..n).map(|k| 0.3 - k as f64 * 0.07).collect();
+        let direct = apply_proj_toeplitz_direct(&kernel, &theta);
+        let hat = build_proj_toeplitz_circulant_symbol(&kernel);
+        let fast = apply_proj_toeplitz_fft(&hat, &theta);
+        assert_eq!(hat.len(), 2 * n);
+        assert_eq!(direct.len(), n);
+        assert_eq!(fast.len(), n);
+        for i in 0..n {
+            let expected: f64 = theta
+                .iter()
+                .enumerate()
+                .map(|(j, &v)| {
+                    let index = j as isize - i as isize + (n / 2) as isize;
+                    v * kernel.get(index as usize).copied().unwrap_or_default()
+                })
+                .sum();
+            assert_eq!(direct[i], expected);
+            assert!((fast[i] - expected).abs() < 5e-13, "i={i} n={n}");
+        }
+    }
+}
+
+#[test]
+fn projected_density_evaluate_propagates_nan() {
+    let grid = project_levy_transition_density(
+        &BlackScholesLevy { sigma: 0.2 },
+        0.,
+        0.,
+        1.,
+        8,
+        ProjSplineOrder::Cubic,
+    )
+    .unwrap();
+    for order in [ProjSplineOrder::Linear, ProjSplineOrder::Cubic] {
+        assert!(grid.evaluate(f64::NAN, order).is_nan());
+    }
+
+    let grid_d = project_levy_transition_density(
+        &BlackScholesLevy {
+            sigma: Dual::<1>::variable(0.2, 0),
+        },
+        Dual::zero(),
+        Dual::zero(),
+        Dual::one(),
+        8,
+        ProjSplineOrder::Cubic,
+    )
+    .unwrap();
+    for order in [ProjSplineOrder::Linear, ProjSplineOrder::Cubic] {
+        assert!(
+            grid_d
+                .evaluate(Dual::from_value(f64::NAN), order)
+                .val
+                .is_nan()
+        );
+    }
+}

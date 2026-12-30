@@ -2,9 +2,9 @@
 //! two-wall FX option with no rebate and a vanilla payoff at expiry. Both collateral
 //! DFs define terminal-equivalent constant carry; they do not identify a stochastic path law.
 use crate::{
-    FxBarrierBound, FxBarrierHedge, FxBarrierState, FxDoubleBarrier, FxDoubleBarrierError,
-    FxOptionSide, FxVvAnchors, FxVvBarrierError, FxVvBarrierValue,
-    vv_barrier::{BarrierJet, vv_parity_target, vv_pillar_hedge},
+    FxBarrierHedge, FxBarrierState, FxDoubleBarrier, FxDoubleBarrierError, FxOptionSide,
+    FxVvAnchors, FxVvBarrierError, FxVvBarrierValue,
+    vv_barrier::{BarrierJet, damped_pair, vv_parity_target, vv_pillar_hedge},
 };
 use ql_ad::{Dual, Real, ScaledJetCoeff};
 use thiserror::Error;
@@ -39,6 +39,50 @@ fn finite<T: Real>(x: T) -> Result<T, FxVvDoubleBarrierError> {
     }
 }
 
+// Keep both small complementary claims from the flat barrier integration.
+fn flat_jet<T: Real>(
+    [spot, k, lo, hi, dd, df, vol]: [T; 7],
+    time: f64,
+    side: FxOptionSide,
+) -> Result<[T; 7], FxVvDoubleBarrierError> {
+    // A power-of-two currency unit keeps the differentiated Black and
+    // bridge formulas in range. Vanna is invariant to this unit change.
+    let unit = ql_ad::scalbn_bits(1., ql_ad::frexp_bits(spot.val()).1 - 1);
+    let unit = if [spot, k, lo, hi, dd, df, vol]
+        .iter()
+        .any(Real::has_nonzero_derivative_lanes)
+        && [spot, k, lo, hi]
+            .iter()
+            .all(|x| (x.val() / unit).is_normal())
+    {
+        unit
+    } else {
+        1.
+    };
+    let v = FxDoubleBarrier {
+        side,
+        spot: BarrierJet::var_s(spot / unit),
+        strike: BarrierJet::constant(k / unit),
+        lower: BarrierJet::constant(lo / unit),
+        upper: BarrierJet::constant(hi / unit),
+        time,
+        domestic_df: BarrierJet::constant(dd),
+        foreign_df: BarrierJet::constant(df),
+        volatility: BarrierJet::var_v(vol),
+        previously_touched: false,
+    }
+    .price()?;
+    Ok([
+        v.knock_out.v * unit,
+        v.knock_in.v * unit,
+        v.survival_probability.v,
+        v.touch_cash.v,
+        v.knock_out.dv * unit,
+        v.knock_out.dsv,
+        v.knock_out.dvv * unit,
+    ])
+}
+
 /// Price both complementary contracts. Knock-out and knock-in are total domestic
 /// PVs; smile, quoted target and hedge diagnostics are per unit of foreign notional.
 /// A past hit or a payoff impossible inside the corridor requires no hedge.
@@ -65,7 +109,7 @@ pub fn price_fx_vv_double_barrier<T: Real>(
             FxBarrierState::Live
         };
         let (smile, target) = vv_parity_target(a, o.strike, o.side, o.external_vanilla)?;
-        let result = |out: T, survival, hedge| {
+        let result = |out: T, hit: T, survival, hedge| {
             Ok(FxVvBarrierValue {
                 state,
                 forward: a.forward(),
@@ -73,12 +117,12 @@ pub fn price_fx_vv_double_barrier<T: Real>(
                 parity_target: target,
                 survival_probability: survival,
                 knock_out: finite(out * o.foreign_notional)?,
-                knock_in: finite((target - out) * o.foreign_notional)?,
+                knock_in: finite(hit * o.foreign_notional)?,
                 hedge,
             })
         };
         if state != FxBarrierState::Live {
-            return result(T::zero(), T::zero(), None);
+            return result(T::zero(), target, T::zero(), None);
         }
         if (o.side == FxOptionSide::Call && o.strike.val() >= o.upper.val())
             || (o.side == FxOptionSide::Put && o.strike.val() <= o.lower.val())
@@ -96,14 +140,8 @@ pub fn price_fx_vv_double_barrier<T: Real>(
                 previously_touched: false,
             }
             .price()?;
-            return result(T::zero(), value.survival_probability, None);
+            return result(T::zero(), target, value.survival_probability, None);
         }
-        // Exact 2D order-2 analytic jet in `(ds, dv)` over `<T: Real>` for flat
-        // double-barrier `(vega, vanna, volga)`. Pillar strikes stay frozen.
-        // For first-order AD (`TapeVar`, `Dual<N>`) and primal `f64`, evaluate the
-        // quadrature kernel in `f64`/`Dual<7>` and lift the 5 scalar outputs via
-        // `T::lift_jet2_fn` so reverse-mode tapes record only ~O(1) linear nodes
-        // instead of unrolling the entire Gauss-Legendre refinement onto the tape.
         let inputs = [
             s,
             o.strike,
@@ -113,105 +151,50 @@ pub fn price_fx_vv_double_barrier<T: Real>(
             a.foreign_df(),
             vol,
         ];
-        let (base, survival, greeks) = if !inputs.iter().any(|x| x.has_nonzero_derivative_lanes()) {
-            let value_jet = FxDoubleBarrier {
-                side: o.side,
-                spot: BarrierJet::var_s(s.val()),
-                strike: BarrierJet::constant(o.strike.val()),
-                lower: BarrierJet::constant(o.lower.val()),
-                upper: BarrierJet::constant(o.upper.val()),
-                time: a.expiry(),
-                domestic_df: BarrierJet::constant(a.domestic_df().val()),
-                foreign_df: BarrierJet::constant(a.foreign_df().val()),
-                volatility: BarrierJet::var_v(vol.val()),
-                previously_touched: false,
-            }
-            .price()?;
-            (
-                finite(T::from_f64(value_jet.knock_out.v))?,
-                finite(T::from_f64(value_jet.survival_probability.v))?,
-                [
-                    finite(T::from_f64(value_jet.knock_out.dv))?,
-                    finite(T::from_f64(value_jet.knock_out.dsv))?,
-                    finite(T::from_f64(value_jet.knock_out.dvv))?,
-                ],
-            )
+        // Lift first-order risks without recording the quadrature on the caller's tape.
+        let values = if !inputs.iter().any(|x| x.has_nonzero_derivative_lanes()) {
+            flat_jet(inputs.map(Real::val), a.expiry(), o.side)?.map(T::from_f64)
         } else if !T::needs_second_order() {
-            let seed = |idx: usize| -> Dual<7> {
-                if inputs[idx].has_nonzero_derivative_lanes() {
-                    Dual::variable(inputs[idx].val(), idx)
+            let seeds: [Dual<7>; 7] = std::array::from_fn(|i| {
+                if inputs[i].has_nonzero_derivative_lanes() {
+                    Dual::variable(inputs[i].val(), i)
                 } else {
-                    Dual::from_value(inputs[idx].val())
+                    Dual::from_value(inputs[i].val())
                 }
-            };
-            let value_jet = FxDoubleBarrier {
-                side: o.side,
-                spot: BarrierJet::var_s(seed(0)),
-                strike: BarrierJet::constant(seed(1)),
-                lower: BarrierJet::constant(seed(2)),
-                upper: BarrierJet::constant(seed(3)),
-                time: a.expiry(),
-                domestic_df: BarrierJet::constant(seed(4)),
-                foreign_df: BarrierJet::constant(seed(5)),
-                volatility: BarrierJet::var_v(seed(6)),
-                previously_touched: false,
-            }
-            .price()?;
-            let lift = |d: Dual<7>| -> Result<T, FxVvDoubleBarrierError> {
-                if !d.all_lanes_finite() {
-                    return Err(FxVvDoubleBarrierError::Numerical);
-                }
-                finite(T::lift_jet2_fn(
+            });
+            flat_jet(seeds, a.expiry(), o.side)?.map(|d| {
+                T::lift_jet2_fn(
                     &inputs,
                     d.val,
-                    |j| ScaledJetCoeff::from_f64(d.d[j]),
-                    |_, _| ScaledJetCoeff::from_f64(0.0),
-                ))
-            };
-            (
-                lift(value_jet.knock_out.v)?,
-                lift(value_jet.survival_probability.v)?,
-                [
-                    lift(value_jet.knock_out.dv)?,
-                    lift(value_jet.knock_out.dsv)?,
-                    lift(value_jet.knock_out.dvv)?,
-                ],
-            )
+                    |i| ScaledJetCoeff::from_f64(d.d[i]),
+                    |_, _| ScaledJetCoeff::ZERO,
+                )
+            })
         } else {
-            let value_jet = FxDoubleBarrier {
-                side: o.side,
-                spot: BarrierJet::var_s(s),
-                strike: BarrierJet::constant(o.strike),
-                lower: BarrierJet::constant(o.lower),
-                upper: BarrierJet::constant(o.upper),
-                time: a.expiry(),
-                domestic_df: BarrierJet::constant(a.domestic_df()),
-                foreign_df: BarrierJet::constant(a.foreign_df()),
-                volatility: BarrierJet::var_v(vol),
-                previously_touched: false,
-            }
-            .price()?;
-            (
-                finite(value_jet.knock_out.v)?,
-                finite(value_jet.survival_probability.v)?,
-                [
-                    finite(value_jet.knock_out.dv)?,
-                    finite(value_jet.knock_out.dsv)?,
-                    finite(value_jet.knock_out.dvv)?,
-                ],
-            )
+            flat_jet(inputs, a.expiry(), o.side)?
         };
+        if !values.iter().all(Real::all_lanes_finite) {
+            return Err(FxVvDoubleBarrierError::Numerical);
+        }
+        let [base, flat_in, survival, touch_cash, vega, vanna, volga] = values;
+        let greeks = [vega, vanna, volga];
         let (weights, costs, adjust) = vv_pillar_hedge(a, greeks, false)?;
-        let raw = finite(survival.mul_add(adjust + (target - smile), base))?;
-        let (out, bound) = if raw.val() < 0. {
-            (T::zero(), FxBarrierBound::Zero)
-        } else if raw.val() > target.val() {
-            (target, FxBarrierBound::Vanilla)
-        } else {
-            (raw, FxBarrierBound::None)
-        };
+        let (out, hit, raw, bound) =
+            damped_pair(base, survival, smile, target, adjust, false, || {
+                let flat = ql_vol::black76_price(
+                    a.forward(),
+                    o.strike,
+                    vol,
+                    T::from_f64(a.expiry()),
+                    a.domestic_df(),
+                    o.side == FxOptionSide::Call,
+                );
+                (flat, flat_in, touch_cash / a.domestic_df())
+            })
+            .ok_or(FxVvDoubleBarrierError::Numerical)?;
         result(
             out,
+            hit,
             survival,
             Some(FxBarrierHedge {
                 flat_out: base,
